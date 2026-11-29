@@ -136,7 +136,8 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
     commands
         .spawn((
             Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
-            BackgroundColor(Color::srgba(0.4, 0.65, 0.1, 0.0)),
+            // Edge vignette (set in update_hud): the fart cloud closes in from the sides, the track ahead stays readable.
+            bevy::ui::BackgroundGradient(vec![]),
             BlindOverlay,
             DespawnOnExit(GameState::Race),
         ))
@@ -500,7 +501,7 @@ fn update_hud(
     mut texts: Query<(&HudText, &mut Text, &mut TextColor, Option<&Shadow>)>,
     mut bars: Query<(&BarFill, &mut Node)>,
     mut hint: Query<&mut TextColor, (With<HintText>, Without<HudText>, Without<BlindText>)>,
-    mut blind: Query<&mut BackgroundColor, (With<BlindOverlay>, Without<TachSeg>, Without<StandRow>, Without<StandBadge>)>,
+    mut blind: Query<&mut bevy::ui::BackgroundGradient, With<BlindOverlay>>,
     mut blind_text: Query<&mut TextColor, (With<BlindText>, Without<HudText>, Without<HintText>)>,
     mut roulette: Local<(bool, f32)>,
 ) {
@@ -520,7 +521,26 @@ fn update_hud(
 
     let blind_a = (h.blind_t / 1.0).clamp(0.0, 1.0);
     for mut bg in &mut blind {
-        bg.0 = Color::srgba(0.4, 0.62, 0.1, 0.45 * blind_a);
+        use bevy::ui::{ColorStop, Gradient, RadialGradient, RadialGradientShape, UiPosition};
+        if blind_a <= 0.0 {
+            if !bg.0.is_empty() {
+                bg.0.clear();
+            }
+            continue;
+        }
+        // Thick green fog at the edges, clear in the middle; it creeps inward and wobbles while you're gassed.
+        let green = |a: f32| Color::srgba(0.38, 0.58, 0.1, a);
+        let wob = 3.0 * (t * 2.3).sin();
+        let inner = 64.0 - 22.0 * blind_a + wob;
+        bg.0 = vec![Gradient::Radial(RadialGradient::new(
+            UiPosition::CENTER,
+            RadialGradientShape::FarthestCorner,
+            vec![
+                ColorStop::new(green(0.0), Val::Percent(inner)),
+                ColorStop::new(green(0.55 * blind_a), Val::Percent(inner + 18.0)),
+                ColorStop::new(green(0.88 * blind_a), Val::Percent(100.0)),
+            ],
+        ))];
     }
     for mut c in &mut blind_text {
         c.0 = Color::srgba(0.12, 0.25, 0.0, blind_a);

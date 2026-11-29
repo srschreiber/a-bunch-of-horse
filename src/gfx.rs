@@ -30,7 +30,7 @@ impl Plugin for GfxPlugin {
         app.add_plugins(MaterialPlugin::<GrassMaterial>::default())
             .add_plugins(MaterialPlugin::<SkyMaterial>::default())
             .add_systems(Startup, setup_volumetrics)
-            .add_systems(Update, (swap_sky, sync_sky, swap_grass, follow_fog, lens_fx))
+            .add_systems(Update, (sun_for_state, swap_sky, sync_sky, swap_grass, follow_fog, lens_fx).chain())
             .add_systems(PostUpdate, sync_fill);
     }
 }
@@ -184,6 +184,24 @@ fn setup_volumetrics(mut commands: Commands, cams: Query<Entity, With<MainCamera
         Transform::from_scale(Vec3::new(520.0, 140.0, 520.0)),
         CamFog,
     ));
+}
+
+/// Menus: a low, golden sunset sun behind and right of the showroom horse (rim light, glowing sky).
+/// Race: the normal afternoon sun. The fill light always sits opposite the sun.
+fn sun_for_state(state: Res<State<GameState>>, mut lights: Query<(&mut Transform, &mut DirectionalLight)>) {
+    if !state.is_changed() {
+        return;
+    }
+    let race = *state.get() == GameState::Race;
+    let sun_dir = if race { crate::SUN_DIR } else { Vec3::new(0.55, 0.16, -0.82) };
+    for (mut tr, mut l) in &mut lights {
+        if l.shadow_maps_enabled {
+            *tr = Transform::from_translation(sun_dir * 100.0).looking_at(Vec3::ZERO, Vec3::Y);
+            l.color = if race { Color::srgb(1.0, 0.94, 0.84) } else { Color::srgb(1.0, 0.78, 0.52) };
+        } else {
+            *tr = Transform::from_translation(Vec3::new(-sun_dir.x, 0.6, -sun_dir.z) * 100.0).looking_at(Vec3::ZERO, Vec3::Y);
+        }
+    }
 }
 
 /// The sky fill light (the unshadowed DirectionalLight) follows the sun's brightness at 20%.

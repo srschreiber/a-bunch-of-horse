@@ -228,8 +228,10 @@ fn menu_scene(
     mut sel: ResMut<MenuSel>,
     sky: Res<SkyMat>,
 ) {
+    // Dusk: deep blue-violet overhead, warm glow on the horizon. The sun itself is moved low and
+    // behind the horse (gfx::sun_for_state), so the sky glows there and the horse gets a rim light.
     if let Some(mut m) = mats.get_mut(&sky.0) {
-        m.base_color = Color::srgb(0.98, 0.72, 0.42);
+        m.base_color = Color::srgb(0.6, 0.55, 0.68);
     }
     for (mut tr, mut proj) in &mut cam {
         *tr = Transform::from_xyz(0.0, 3.0, 10.0).looking_at(Vec3::new(0.0, 1.9, 0.0), Vec3::Y);
@@ -249,10 +251,23 @@ fn menu_scene(
         s.illuminance = 9000.0;
     }
     let scope = current_state_scope(&state);
+    // Pedestal: dark wood drum, a raked-sand top and a brass rim.
     commands.spawn((
-        Mesh3d(meshes.add(Cylinder::new(3.2, 0.3))),
-        MeshMaterial3d(mats.add(StandardMaterial { base_color: Color::srgb(0.55, 0.3, 0.2), ..default() })),
-        Transform::from_xyz(3.6, -0.15, 0.0),
+        Mesh3d(meshes.add(Cylinder::new(3.2, 0.3).mesh().resolution(96))),
+        MeshMaterial3d(mats.add(StandardMaterial { base_color: Color::srgb(0.3, 0.18, 0.1), perceptual_roughness: 0.55, ..default() })),
+        Transform::from_xyz(3.6, -0.17, 0.0),
+        scope.clone(),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Cylinder::new(2.95, 0.04).mesh().resolution(96))),
+        MeshMaterial3d(mats.add(StandardMaterial { base_color: Color::srgb(0.8, 0.64, 0.45), perceptual_roughness: 0.95, ..default() })),
+        Transform::from_xyz(3.6, -0.02, 0.0),
+        scope.clone(),
+    ));
+    commands.spawn((
+        Mesh3d(meshes.add(Torus::new(2.97, 3.13).mesh().major_resolution(96).minor_resolution(12))),
+        MeshMaterial3d(mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.72, 0.32), metallic: 1.0, perceptual_roughness: 0.3, ..default() })),
+        Transform::from_xyz(3.6, -0.02, 0.0),
         scope.clone(),
     ));
     // Debug: HORSE_BREED=<n> shows that breed in the showroom.
