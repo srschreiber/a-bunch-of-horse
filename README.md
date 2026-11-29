@@ -1,7 +1,7 @@
 # HORSE
 
 A silly roguelike kart racer with horses (and other ungulates), farts, and a large rider.
-Rust + Bevy 0.20.1 (with Solari ray tracing), native Windows build.
+Rust + Bevy 0.20.1, native Windows build.
 
 ## Run
 
@@ -23,6 +23,7 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | A / D | steer |
 | SPACE | jump (clear hurdles and cows) |
 | V | spur: speed kick. You bank 3 spur charges (the rowel icons) that refill one at a time; kick them back to back for a bigger chain boost. No harm to the horse. |
+| SHIFT during the countdown | **rearing start**: your horse rears up on its hind legs. Time it so the hooves come down right on GO for a big boost (within 0.1 s: perfect, 0.25 s: good). Too early does nothing; too late and you're still up on two legs while everyone leaves. One try per race |
 | SHIFT (hold) | carrot on a stick: your cowboy dangles a carrot off a fishing pole and the horse chases it. A big jet-style boost that burns the CARROT bar |
 | CTRL or right mouse (hold) | drift: hold through a turn, release for a boost. Three tiers like a kart racer: dirt (0.4 s), rock (1 s) and lava (1.7 s), each a bigger boost |
 | F or left mouse | fire your weapon: the flintlock pistol by default (35 damage, ~6.5 s reload), or whatever you equipped at the outfitter. The crosshair snaps to whoever you'd hit (red = locked + loaded) |
@@ -31,7 +32,6 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | Y | random redneck taunt (voiced) |
 | M | mute / unmute all sound |
 | F11 | toggle fullscreen / windowed (starts borderless fullscreen at native res) |
-| F7 | toggle ray-traced lighting (Solari GI + shadows; needs a ray-tracing GPU, starts off) |
 | Q | Cape Buffalo form: plow rivals, eat bear traps (recharges) |
 | C | Mule Kick: buck rivals right behind you (20 s recharge; the Mule Kick skill shortens it). The announcer reminds everyone never to stand behind a horse |
 | R | reset onto the track |
@@ -132,6 +132,16 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - `HORSE_HOST=<n>` / `HORSE_JOIN=<addr>`: with autoplay, host a lobby and start once n riders are in, or join one automatically. `HORSE_NAME` sets your online name.
 - `HORSE_ITEM_CYCLE=1`: item boxes hand out the new items in turn, for testing.
 - `HORSE_BREED=<index>`: start on that breed (7 = Seahorse). With autoplay, it races that breed.
-- `HORSE_SHOTS=<folder>`: saves a screenshot every 3 seconds (file names end in `_rt` or `_raster`).
-- `HORSE_RT=1`: start with ray tracing on. `HORSE_RT=0`: don't load Solari at all (original forward raster path). `HORSE_RT_FLIP=1` flips RT every 3 s so `HORSE_SHOTS` alternate RT / raster. `HORSE_RT_DI=<primary>,<secondary>`, `HORSE_RT_BOUNCES`, `HORSE_RT_RESTIR=0/1` tune Solari.
+- `HORSE_SHOTS=<folder>`: saves a screenshot every 3 seconds.
 - `HORSE_CLOSEUP=<yaw>` / `HORSE_CAM=x,y,z,tx,ty,tz`: freeze the showroom horse and move the menu camera (for rider close-ups). `HORSE_RIDER_DEMO=1` cycles random cowboy looks.
+- `HORSE_TIMESCALE=<x>`: run the game clock x times faster (balance testing).
+- `HORSE_LOWPOLY=1`: skip the load-time mesh smoothing (original low-poly look).
+
+## Tools
+
+- `tools/critic.ps1`: plays autoplay races sped up and reports balance (skill vs luck, grid, hazards, items, shortcuts). Findings so far are in [docs/CRITIC.md](docs/CRITIC.md).
+- `tools/make_voice.ps1`: regenerates the announcer lines in `assets/voice/` with Windows' built-in TTS (a slow, low, gravelly cowboy narrator). Catchphrases and taunts stay on the plain robot voice.
+
+## Looks
+
+The animal and rider models (Quaternius, CC0) are smoothed at load time: welded, given smooth normals and subdivided twice with curved PN triangles (16x the triangles, with skin weights carried along). Horse breeds get coat markings baked into vertex colours: zebra stripes, Mustang pinto patches, Clydesdale white stockings and blaze, Thoroughbred hind socks and star, Mini Horse dapples.

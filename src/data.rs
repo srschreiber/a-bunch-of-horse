@@ -226,6 +226,9 @@ pub struct HorseStats {
     /// Sponsor Deal level: shows the sponsor's logo on the horse.
     #[serde(default)]
     pub sponsor: u8,
+    /// AI riders only: driving skill 0..1 (racing line, corner speed, jump timing, item and boost smarts).
+    #[serde(default)]
+    pub ai_skill: f32,
 }
 
 fn one() -> f32 {
@@ -267,6 +270,7 @@ impl HorseStats {
             spur_max: 3,
             bounty: 1.0,
             sponsor: 0,
+            ai_skill: 0.6,
         }
     }
 }

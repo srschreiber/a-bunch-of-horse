@@ -105,6 +105,27 @@ fn auto_advance(
             }
         }
         GameState::Shop => {
+            // Shop like a sensible player: cash -> skill points first, then spread SP over the
+            // racing stats (top speed most), then money skills with what's left.
+            while run.money >= sp_price(run.sp_bought) + 150 {
+                run.money -= sp_price(run.sp_bought);
+                run.sp_bought += 1;
+                run.skill_points += 1;
+                println!("[horse] shop bought skill point");
+            }
+            let plan = [2usize, 11, 2, 7, 4, 2, 0, 11];
+            let mut k = 0;
+            while run.skill_points > 0 && k < 64 {
+                let i = plan[k % plan.len()];
+                k += 1;
+                let lvl = run.levels[i];
+                let c = upgrade_cost(i, lvl);
+                if lvl < UPGRADES[i].max && run.skill_points >= c {
+                    run.skill_points -= c;
+                    run.levels[i] += 1;
+                    println!("[horse] shop bought {} -> lv {}", UPGRADES[i].name, run.levels[i]);
+                }
+            }
             for i in 0..NUM_UPGRADES {
                 let lvl = run.levels[i];
                 if lvl >= UPGRADES[i].max {

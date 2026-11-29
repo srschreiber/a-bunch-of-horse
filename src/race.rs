@@ -202,6 +202,10 @@ pub fn drift_color(tier: u8) -> Color {
 }
 /// Spur charges you can bank.
 pub const SPUR_MAX: u8 = 3;
+/// Rearing start: how long the rear-up lasts, and how close to GO the landing must be.
+pub const REAR_TIME: f32 = 1.2;
+const REAR_PERFECT: f32 = 0.1;
+const REAR_GOOD: f32 = 0.25;
 /// Carrot-on-a-stick boost: speed-cap bonus, energy burned per second, energy needed to start.
 const CARROT_BONUS: f32 = 26.0;
 const CARROT_DRAIN: f32 = 38.0;
@@ -328,6 +332,12 @@ pub struct Horse {
     pub pad_t: f32,
     pub rocket_t: f32,
     pub nitrous_on: bool,
+    /// Rearing start: time left in the rear-up (Shift during the countdown; land it on GO).
+    pub rear_t: f32,
+    rear_used: bool,
+    rear_prev: bool,
+    /// AI: when (relative to GO) this horse will land its rear; 99 = doesn't try.
+    rear_aim: f32,
     pub blind_t: f32,
     pub trap_t: f32,
     pub fall_t: f32,
@@ -690,6 +700,9 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
         });
     }
     let mut ai_k = 0;
+    // Every field has a spread of riders, from hopeless to sharp, so skill decides more than luck.
+    let mut skills = [0.1f32, 0.3, 0.5, 0.7, 0.9];
+    skills.shuffle(&mut rng);
     for o in out.iter_mut() {
         if o.is_some() {
             continue;
@@ -706,6 +719,7 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
         st.max_energy += 15.0 * ri;
         st.spur_damage *= 0.9f32.powf(ri);
         st.buffalo_recharge = 45.0;
+        st.ai_skill = skills[ai_k % skills.len()];
         st.kick_recharge = if rng.gen_bool(0.5) { 24.0 } else { 0.0 };
         st.rider_weight = rng.gen_range(1.0..1.6);
         st.horse_weight = rng.gen_range(1.0..1.5) - 0.06 * ri;
@@ -851,6 +865,10 @@ fn setup_race(
                     pad_t: 0.0,
                     rocket_t: 0.0,
                     nitrous_on: false,
+                    rear_t: 0.0,
+                    rear_used: false,
+                    rear_prev: false,
+                    rear_aim: if rand::random::<f32>() < 0.5 - 0.4 * stats.ai_skill { 99.0 } else { (rand::random::<f32>() - 0.5) * (1.1 - stats.ai_skill) },
                     blind_t: 0.0,
                     trap_t: 0.0,
                     fall_t: 0.0,
@@ -1338,6 +1356,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
     // Rubber-band against the leading human.
     let player_prog = q.iter().filter(|h| h.human).map(|h| h.progress).fold(f32::MIN, f32::max).max(0.0);
     let progs: Vec<f32> = q.iter().map(|h| h.progress).collect();
+    let avg_top = q.iter().map(|h| h.stats.top_speed).sum::<f32>() / q.iter().count().max(1) as f32;
     let others: Vec<(Vec2, bool)> = q.iter().map(|h| (h.pos, h.fall_t > 0.0)).collect();
     let mut rng = rand::thread_rng();
     let hw = track.half_w;
@@ -1354,6 +1373,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         let h = &mut *h;
         let wsq = h.weight().sqrt();
         let skinny = h.weight() <= BRIDGE_LIMIT;
+        let sk = h.stats.ai_skill.clamp(0.0, 1.0);
         let b = &mut h.brain;
         b.timer -= dt;
         if b.timer <= 0.0 {
@@ -1371,7 +1391,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                     b.shortcut_lap = (h.lap, bi as i32);
                     let suits = match br.kind {
                         Shortcut::GoatTrail => skinny && h.buffalo_t <= 0.0,
-                        Shortcut::Highway => h.stats.top_speed >= 27.0,
+                        // quick for this field: faster than the average horse here
+                        Shortcut::Highway => h.stats.top_speed >= avg_top,
                     };
                     b.take = (suits && rng.gen_bool(0.7)).then_some(bi);
                 }
@@ -1415,6 +1436,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         let desired = heading_of(target - h.pos);
         let diff = wrap(desired - h.heading);
         let mut steer = (-diff * 2.5).clamp(-1.0, 1.0);
+        // weaker riders wander off the racing line
+        steer += ((race.time * 1.3 + b.seed).sin() * 0.6 + (race.time * 2.9 + b.seed * 1.7).sin() * 0.4) * 0.3 * (1.0 - sk);
         if h.blind_t > 0.0 {
             steer += (race.time * 6.0 + b.seed).sin() * 0.9;
         }
@@ -1428,7 +1451,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             let (_, ta) = path_at(d);
             let (_, tb) = path_at(d + 10.0);
             let curv = wrap(heading_of(tb) - heading_of(ta)).abs() / 10.0;
-            let safe = turn_rate * 0.85 / curv.max(1e-4);
+            // sharp riders carry more speed into bends
+            let safe = turn_rate * (0.64 + 0.3 * sk) / curv.max(1e-4);
             v_allow = v_allow.min((safe * safe + 2.0 * BRAKE_DECEL * 0.8 * d).sqrt());
         }
         let over = h.speed - v_allow;
@@ -1440,7 +1464,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             g > 8.0 && g < 60.0
         });
         // Drift through bends: start on a sharp corner, hold while still turning.
-        c.drift = on_br.is_none() && h.speed > 28.0 && lat.abs() < hw * 0.5 && (diff.abs() > 0.2 || (h.drifting && diff.abs() > 0.06));
+        c.drift = sk > 0.25 && on_br.is_none() && h.speed > 28.0 && lat.abs() < hw * 0.5 && (diff.abs() > 0.2 || (h.drifting && diff.abs() > 0.06));
         // Hurdles: jump so the peak lands on the hurdle, give or take this horse's timing error.
         let here = h.progress.rem_euclid(track.len);
         let lead = h.speed.max(5.0) * JUMP_TIME * 0.5 + b.jump_bias;
@@ -1458,11 +1482,13 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             if auto_log() && h.human {
                 println!("[horse] ai jump: {} speed={:.1} lead={:.1} trap={:.2} fall={:.2} jt={:.2}", h.name, h.speed, lead, h.trap_t, h.fall_t, h.jump_t);
             }
-            b.jump_bias = rng.gen_range(-1.0..1.0) * h.speed.max(5.0) * JUMP_TIME * 0.28;
+            b.jump_bias = rng.gen_range(-1.0..1.0) * h.speed.max(5.0) * JUMP_TIME * (0.42 - 0.3 * sk);
         }
         c.spur = h.spur_n > 0 && h.spur_t < 0.9 && rng.gen::<f32>() < dt * if over < -10.0 { 2.0 } else { 0.35 };
         // Carrot boost: dangle it in bursts once the energy bar is healthy.
-        if !b.nitro_hold && h.energy > 45.0 && rng.gen::<f32>() < dt * if over < -10.0 { 1.2 } else { 0.5 } {
+        // sharp riders save the carrot for straights; weak ones waste it in corners
+        let straight = over < -10.0 && diff.abs() < 0.15;
+        if !b.nitro_hold && h.energy > 45.0 && rng.gen::<f32>() < dt * if straight { 0.4 + 1.2 * sk } else { 0.6 * (1.0 - sk) } {
             b.nitro_hold = true;
         }
         if h.energy < 8.0 {
@@ -1490,13 +1516,20 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                     }) || rng.gen::<f32>() < dt * 0.1,
                     _ => rng.gen::<f32>() < dt * 0.6,
                 };
+                // weak riders fire items off at random instead of waiting for a target
+                if rng.gen::<f32>() > sk && rng.gen::<f32>() < dt * 1.5 {
+                    c.use_item = true;
+                }
                 if c.use_item {
                     b.item_timer = rng.gen_range(0.5..2.0);
                 }
             }
         }
         c.buffalo = h.buffalo_cd <= 0.0 && rng.gen::<f32>() < dt * 0.2;
-        c.shoot = h.gun_cd <= 0.0
+        // AI holds fire for the opening seconds: the pack is bunched up and humans start at the back.
+        let opening = race.time < 5.0;
+        c.shoot = !opening
+            && h.gun_cd <= 0.0
             && rng.gen::<f32>() < dt * 1.5
             && others.iter().any(|(p, down)| {
                 let d = *p - h.pos;
@@ -1507,7 +1540,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                 };
                 !*down && d.length() > lo && d.length() < hi && wrap(heading_of(d) - h.heading).abs() < cone
             });
-        c.kick = h.stats.kick_recharge > 0.0
+        c.kick = !opening
+            && h.stats.kick_recharge > 0.0
             && h.kick_cd <= 0.0
             && progs.iter().any(|&o| {
                 let g = h.progress - o;
@@ -1545,6 +1579,7 @@ fn horse_physics(
     mut shake: ResMut<CamShake>,
     mut q: Query<(Entity, &mut Horse)>,
     mut uses: ResMut<crate::items::ItemUses>,
+    auto: Res<AutoPlay>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let n = track.n() as i32;
@@ -1579,6 +1614,42 @@ fn horse_physics(
                 );
             }
         }
+        // ---- rearing start: Shift during the countdown rears the horse up; land it right on GO
+        if h.rear_t > 0.0 {
+            h.rear_t -= dt;
+            if h.rear_t <= 0.0 {
+                h.rear_t = 0.0;
+                // + = came down before GO, - = after
+                let off = if race.started { -race.time } else { race.countdown };
+                let (msg, col): (&str, Color) = if off.abs() <= REAR_PERFECT {
+                    h.pad_t = h.pad_t.max(2.2);
+                    h.speed = h.speed.max(st.top_speed * 0.75);
+                    ("PERFECT REAR START!", GOLD)
+                } else if off.abs() <= REAR_GOOD {
+                    h.pad_t = h.pad_t.max(1.0);
+                    h.speed = h.speed.max(st.top_speed * 0.45);
+                    ("GOOD START", GREEN)
+                } else if off > 0.0 {
+                    ("TOO EARLY. the horse sits back down, embarrassed.", WHITE)
+                } else {
+                    ("BOTCHED START. still rearing at GO, genius.", RED)
+                };
+                if h.human {
+                    callout.say_to(h.slot, msg, col, 1.4);
+                }
+                if auto_log() {
+                    println!("[horse] rear start {}: off={off:.2} {msg}", h.name);
+                }
+            }
+        }
+        if !race.started && !h.rear_used && race.countdown < 3.6 {
+            let go = if h.human && !auto.0 { ctl.nitrous && !h.rear_prev } else { race.countdown <= REAR_TIME + h.rear_aim };
+            if go {
+                h.rear_used = true;
+                h.rear_t = REAR_TIME;
+            }
+        }
+        h.rear_prev = ctl.nitrous;
         if !race.started {
             continue;
         }
@@ -1702,6 +1773,9 @@ fn horse_physics(
             // ---- items
             if ctl.use_item {
                 if let Some(item) = h.item.take() {
+                    if auto_log() {
+                        println!("[horse] item used: {} {:?} place={}", h.name, item, h.place);
+                    }
                     match item {
                         Item::BearTrap => {
                             let p = h.pos - fwd(h.heading) * (2.5 + st.scale);
@@ -1764,6 +1838,10 @@ fn horse_physics(
 
         // ---- speed
         let mut cap = st.top_speed * h.rubber;
+        // Old Highway: smooth asphalt, a real top-speed gain to pay for the longer way round.
+        if h.on.is_some_and(|bi| track.branches[bi].kind == Shortcut::Highway) {
+            cap *= 1.18;
+        }
         if h.spur_t > 0.0 {
             cap += 11.0 * st.spur_power;
         }
@@ -1799,6 +1877,11 @@ fn horse_physics(
         let slowed = h.trap_t > 0.0;
         if slowed {
             cap *= 0.5;
+        }
+        // botched rearing start: stuck on the hind legs until it comes down
+        if h.rear_t > 0.0 {
+            cap = 0.0;
+            h.speed = 0.0;
         }
         let boosting = h.drunk_t > 0.0 || h.lep_t > 0.0 || h.spur_t > 0.0 || h.nitrous_on || h.fart_t > 0.0 || h.pad_t > 0.0 || h.rocket_t > 0.0;
         let throttle = if h.rocket_t > 0.0 || h.lep_t > 0.0 { 1.0 } else { ctl.throttle };
@@ -1992,13 +2075,13 @@ fn horse_physics(
             if steep && into > WALL_CRASH_MIN && h.wall_cd <= 0.0 && h.fall_t <= 0.0 && h.invuln_t <= 0.0 {
                 h.wall_cd = 0.8;
                 let armour = if h.buffalo_t > 0.0 { 0.4 } else { 1.0 };
-                // AI rivals get crash assist (like every kart racer): less damage, no instant wipeouts.
-                let assist = if h.human { 1.0 } else { 0.3 };
+                // AI rivals get a little crash assist (less damage, a higher wipeout bar), but sloppy ones still pay.
+                let assist = if h.human { 1.0 } else { 0.7 };
                 let dmg = ((into - WALL_CRASH_MIN) * 3.2 + 8.0).min(140.0) * st.wall_damage * armour * assist;
                 h.health -= dmg;
                 h.speed *= (1.0 - 0.9 * into / h.speed.abs().max(1.0)).clamp(0.2, 0.9);
                 debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.0), 6 + (into as usize).min(20), 4.0 + into * 0.3);
-                let wipeout = h.health <= 0.0 || (h.human && into * armour > WALL_WIPEOUT / st.wall_damage.max(0.3));
+                let wipeout = h.health <= 0.0 || into * armour > WALL_WIPEOUT / st.wall_damage.max(0.3) * if h.human { 1.0 } else { 1.35 };
                 if h.human {
                     shake.add(h.slot, (0.4 + into * 0.04).min(1.6));
                     if !wipeout {
@@ -2853,6 +2936,8 @@ fn sync_anim(time: Res<Time>, mut q: Query<(&Horse, &mut Transform, &mut HorseAn
         a.kick = h.kick_anim;
         a.fat = h.weight();
         a.air = h.air();
+        // rearing: up fast, hold, drop down onto the front hooves at the end
+        a.rear = if h.rear_t > 0.0 { let u = 1.0 - h.rear_t / REAR_TIME; (u / 0.3).min(1.0) * ((1.0 - u) / 0.18).min(1.0) } else { 0.0 };
         a.lep = if h.lep_t > 0.0 { 1.0 } else { 0.0 };
         // spur_t starts at 1.4 per spur: the first 0.45 s drives the heel jab
         a.spur = ((h.spur_t - 0.95) / 0.45).clamp(0.0, 1.0);
@@ -3137,6 +3222,12 @@ fn check_finish(
         return;
     }
     race.finish_timer = Some(1e9);
+    if auto_log() {
+        // critic harness: one line per horse, in finishing order
+        for (i, h) in race.order.iter().filter_map(|e| q.get(*e).ok()).enumerate() {
+            println!("[horse] RESULT race={} place={} name={:?} player={} roster={} skill={:.1} time={:.1} combat={} falls={} hp={:.0} top={:.1}", run.race_index + 1, i + 1, h.name, h.is_player, h.roster_idx, if h.is_player { -1.0 } else { h.stats.ai_skill }, h.finished.unwrap_or(-1.0), h.score, h.falls, h.health, h.stats.top_speed);
+        }
+    }
     let standings: Vec<Standing> = race
         .order
         .iter()

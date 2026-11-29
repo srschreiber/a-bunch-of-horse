@@ -454,7 +454,7 @@ fn drive_anims(
             (DEATH, 1.4, false)
         } else if a.kick > 0.3 {
             (KICK, 1.6, false)
-        } else if a.fold > 0.5 || a.air > 0.15 {
+        } else if a.fold > 0.5 || a.air > 0.15 || a.rear > 0.3 {
             (JUMP, 1.6, true)
         } else if a.speed > 12.0 {
             (GALLOP, (a.speed / 32.0).clamp(0.7, 2.4), true)

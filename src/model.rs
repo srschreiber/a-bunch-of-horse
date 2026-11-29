@@ -66,6 +66,8 @@ pub struct HorseAnim {
     pub sponsor: u8,
     /// How much carrot is left (energy fraction): the carrot on the pole shrinks as you boost.
     pub carrot_len: f32,
+    /// 0..1: rearing up on the hind legs (start-line trick).
+    pub rear: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -402,6 +404,13 @@ pub fn animate_parts(
                 tr.translation = b.translation + Vec3::Y * y;
                 let jump_pitch = if a.air > 0.0 { -0.25 * (a.air / 1.9).min(1.0) } else { 0.0 };
                 tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch);
+                if a.rear > 0.0 {
+                    // rear up around the hind hooves
+                    let pivot = Vec3::new(0.0, 0.0, -1.5);
+                    let r = Quat::from_rotation_x(-0.95 * a.rear);
+                    tr.translation += pivot - r * pivot;
+                    tr.rotation = r * tr.rotation;
+                }
                 tr.scale = Vec3::splat(1.0 + 0.45 * a.buffalo);
             }
             PartKind::HorseGroup => {

@@ -118,7 +118,7 @@ fn main() {
         .insert_resource(AutoPlay(std::env::var("HORSE_AUTOPLAY").is_ok()))
         .init_resource::<model::ModelAssets>()
         .init_resource::<SkyMat>()
-        .add_systems(Startup, setup_global)
+        .add_systems(Startup, (setup_global, time_scale))
         .add_plugins((menus::MenusPlugin, race::RacePlugin, hud::HudPlugin, audio::AudioFxPlugin, net::NetPlugin, real::RealModelsPlugin, items::ItemsPlugin, speedfx::SpeedFxPlugin, pad::PadPlugin))
         .init_resource::<catchphrase::Catchphrase>()
         .init_resource::<catchphrase::PhraseBank>()
@@ -146,7 +146,7 @@ fn setup_global(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, sky_ma
         Msaa::Off,
         TemporalAntiAliasing::default(),
         ScreenSpaceAmbientOcclusion { quality_level: ScreenSpaceAmbientOcclusionQualityLevel::High, ..default() },
-        MotionBlur { shutter_angle: 0.6, samples: 3, ..default() },
+        MotionBlur { shutter_angle: 0.38, samples: 3, ..default() },
         // Soft shadow edges, resolved by TAA.
         bevy::light::ShadowFilteringMethod::Temporal,
         bevy::render::view::ColorGrading {
@@ -202,6 +202,14 @@ fn setup_global(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, sky_ma
         SkyDome,
         bevy::light::NotShadowCaster,
     ));
+}
+
+/// Debug: HORSE_TIMESCALE=<x> runs the game clock x times faster (critic / balance runs).
+fn time_scale(mut t: ResMut<Time<Virtual>>) {
+    if let Some(x) = std::env::var("HORSE_TIMESCALE").ok().and_then(|v| v.parse::<f32>().ok()) {
+        t.set_relative_speed(x);
+        t.set_max_delta(std::time::Duration::from_millis(400));
+    }
 }
 
 fn follow_sky(cam: Query<&Transform, (With<MainCamera>, Without<SkyDome>)>, mut sky: Query<&mut Transform, With<SkyDome>>) {
