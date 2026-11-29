@@ -400,6 +400,10 @@ fn recolor(
                 "Hair" => new.base_color = body.mane,
                 _ => {}
             }
+            if paint.is_some() {
+                // colour + markings live in the vertex colours
+                new.base_color = Color::WHITE;
+            }
         }
         if body.species == Species::Bull {
             // Cape buffalo: near-black hide, pale worn horns.

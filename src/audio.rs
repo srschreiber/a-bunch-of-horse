@@ -36,6 +36,8 @@ pub enum Sfx {
     Boom,
     Snap,
     Thud,
+    /// You ran into a hurdle / cow: "That's a bunch of horse."
+    Bunch,
 }
 
 /// Sounds requested by gameplay code that can't be inferred from horse state.
@@ -139,6 +141,7 @@ impl FromWorld for Sounds {
             voice!("lose"),
             voice!("finish"),
             voice!("kick"),
+            voice!("bunch"),
         ] {
             voice.insert(name, a.add(AudioSource { bytes: Arc::from(bytes) }));
         }
@@ -477,6 +480,7 @@ fn race_sounds(
             }
             Sfx::Snap => play(&mut commands, &sounds.snap, 0.8 * att, rng.gen_range(0.95..1.05)),
             Sfx::Thud => play(&mut commands, &sounds.thud, 0.7 * att, 1.0),
+            Sfx::Bunch => announce(&mut commands, "bunch", true, &mut ann),
         }
     }
 }

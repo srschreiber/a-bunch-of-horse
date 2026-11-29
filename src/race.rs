@@ -3707,6 +3707,9 @@ fn hurdle_hits(
             h.trap_t = h.trap_t.max(0.45);
             debris_burst(&mut commands, &fx, &ma, gv3(hd.pos, 0.8), 10, 8.0);
             sfx.0.push((Sfx::Snap, hd.pos));
+            if h.is_player {
+                sfx.0.push((Sfx::Bunch, hd.pos));
+            }
             if h.human {
                 shake.add(h.slot, 0.7);
                 callout.say_to(h.slot, pick(&["HURDLE: DEMOLISHED. (press SPACE to jump)", "you were supposed to jump that", "*clatter* OW", "that was a hurdle, not a suggestion"]), RED, 1.4);
@@ -3767,6 +3770,9 @@ fn cow_hits(
             h.trap_t = h.trap_t.max(0.6);
             debris_burst(&mut commands, &fx, &ma, gv3(cow.pos, 1.2), 14, 9.0);
             sfx.0.push((Sfx::Boom, cow.pos));
+            if h.is_player {
+                sfx.0.push((Sfx::Bunch, cow.pos));
+            }
             if h.human {
                 shake.add(h.slot, 1.2);
                 callout.say_to(h.slot, pick(&["YOU HIT A COW.", "MOO-RDER", "the cow did not consent to this", "cow: tipped. horse: hurt."]), RED, 1.8);

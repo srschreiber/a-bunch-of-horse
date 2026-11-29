@@ -12,7 +12,6 @@ mod model;
 mod net;
 mod race;
 mod real;
-mod rt;
 mod smooth;
 mod speedfx;
 #[cfg(feature = "steam")]
@@ -111,7 +110,6 @@ fn main() {
             ..default()
         }))
         .add_plugins(gfx::GfxPlugin)
-        .add_plugins(rt::RtPlugin)
         .insert_resource(DirectionalLightShadowMap { size: 4096 })
         .insert_resource(ClearColor(Color::srgb(0.55, 0.78, 0.98)))
         .insert_resource(GlobalAmbientLight { color: Color::srgb(0.8, 0.88, 1.0), brightness: 400.0, ..default() })
@@ -230,7 +228,6 @@ fn debug_shots(
     mut commands: Commands,
     time: Res<Time>,
     state: Res<State<GameState>>,
-    rt: Res<rt::Rt>,
     mut next_at: Local<f32>,
     mut n: Local<u32>,
 ) {
@@ -241,8 +238,7 @@ fn debug_shots(
     }
     *next_at = t + 3.0;
     *n += 1;
-    let mode = if rt.active() { "rt" } else { "raster" };
-    let path = format!("{dir}/shot_{:03}_{:?}_{mode}.png", *n, state.get());
+    let path = format!("{dir}/shot_{:03}_{:?}.png", *n, state.get());
     commands
         .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
         .observe(bevy::render::view::screenshot::save_to_disk(path));

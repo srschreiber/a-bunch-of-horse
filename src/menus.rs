@@ -234,6 +234,10 @@ fn menu_scene(
         Transform::from_xyz(3.6, -0.15, 0.0),
         scope.clone(),
     ));
+    // Debug: HORSE_BREED=<n> shows that breed in the showroom.
+    if let Some(n) = std::env::var("HORSE_BREED").ok().and_then(|v| v.parse::<usize>().ok()) {
+        sel.idx = n;
+    }
     let breed = if *state.get() == GameState::BreedSelect { BREEDS[sel.idx % BREEDS.len()] } else { run.breed };
     let weight = if *state.get() == GameState::BreedSelect { 1.6 } else { run.player_stats().rider_weight };
     let fat = if *state.get() == GameState::BreedSelect { 1.8 } else { run.player_stats().horse_weight };

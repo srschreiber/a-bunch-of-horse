@@ -1,10 +1,11 @@
 //! Hardware ray-traced lighting via Bevy Solari: ray-traced direct light + shadows and
 //! multi-bounce global illumination, with the sky as the light source for rays that escape.
 //!
-//! - Solari is loaded whenever the GPU supports ray queries (RX 9070 XT does, on Vulkan/DX12), but RT
-//!   starts OFF: without a denoiser (DLSS Ray Reconstruction is NVIDIA-only) Solari is visibly noisy at
-//!   racing speed, so the shadow-mapped raster look stays the default.
-//! - `F7` toggles RT at runtime. `HORSE_RT=1` starts with RT on.
+//! - Solari is loaded whenever the GPU supports ray queries (RX 9070 XT does, on Vulkan/DX12), and RT
+//!   starts ON on such GPUs. Unsupported GPUs fall back to the raster path automatically.
+//! - The player turns it off with `F7` or the "RAY TRACING" button on the menu screens; the choice is
+//!   saved to %APPDATA%/Horse/raytracing.txt.
+//! - `HORSE_RT=1` / `HORSE_RT=off` force it on/off for this run (ignoring the saved choice).
 //! - `HORSE_RT=0` skips Solari entirely: the original forward raster path.
 //!
 //! Solari can only trace `StandardMaterial` meshes with POSITION/NORMAL/UV_0/TANGENT and u32
@@ -59,11 +60,17 @@ impl Plugin for RtPlugin {
             app.add_plugins(SolariPlugins);
         }
         bevy::asset::embedded_asset!(app, "shaders/haze.wesl");
-        app.insert_resource(Rt { enabled, supported: false, on: env == "1" || env == "on" })
+        let on = match env.as_str() {
+            "1" | "on" => true,
+            "off" => false,
+            _ => saved_on().unwrap_or(true),
+        };
+        app.insert_resource(Rt { enabled, supported: false, on })
             .init_resource::<SkyCube>()
             .add_plugins(MaterialPlugin::<HazeMaterial>::default())
-            .add_systems(Startup, spawn_haze.after(crate::setup_global))
+            .add_systems(Startup, (spawn_haze.after(crate::setup_global), spawn_rt_button))
             .add_systems(Update, (toggle_rt, apply_camera, update_sky_cube, make_proxies, sync_proxies).chain())
+            .add_systems(Update, update_rt_button.after(toggle_rt))
             .add_systems(PostUpdate, sync_haze.before(bevy::transform::TransformSystems::Propagate));
     }
 
@@ -83,15 +90,102 @@ impl Plugin for RtPlugin {
     }
 }
 
-fn toggle_rt(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut rt: ResMut<Rt>, mut flip_at: Local<f32>) {
+// ------------------------------------------------------------ player setting
+
+fn settings_path() -> std::path::PathBuf {
+    let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| ".".into());
+    base.join("Horse").join("raytracing.txt")
+}
+
+fn saved_on() -> Option<bool> {
+    std::fs::read_to_string(settings_path()).ok().map(|s| s.trim() != "off")
+}
+
+fn save_on(on: bool) {
+    let p = settings_path();
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let _ = std::fs::write(p, if on { "on" } else { "off" });
+}
+
+#[derive(Component)]
+struct RtButton;
+#[derive(Component)]
+struct RtLabel;
+
+const RT_GOLD: Color = Color::srgb(1.0, 0.8, 0.22);
+
+/// Small "RAY TRACING: ON (F7)" chip in the top-right corner of the menu screens.
+#[allow(deprecated)]
+fn spawn_rt_button(mut commands: Commands, server: Res<AssetServer>) {
+    let font: Handle<Font> = server.load("fonts/BebasNeue-Regular.ttf");
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                top: Val::Px(12.0),
+                right: Val::Px(14.0),
+                padding: UiRect::axes(Val::Px(12.0), Val::Px(4.0)),
+                border: UiRect::all(Val::Px(2.0)),
+                border_radius: BorderRadius::all(Val::Px(6.0)),
+                ..default()
+            },
+            BackgroundColor(Color::srgba(0.03, 0.03, 0.05, 0.62)),
+            BorderColor::all(RT_GOLD.with_alpha(0.6)),
+            Interaction::default(),
+            bevy::ui::FocusPolicy::Block,
+            GlobalZIndex(50),
+            Visibility::Hidden,
+            RtButton,
+        ))
+        .with_child((Text::new(""), TextFont { font: font.into(), font_size: FontSize::Px(22.0), ..default() }, TextColor(Color::WHITE), RtLabel));
+}
+
+#[allow(deprecated)]
+fn update_rt_button(
+    rt: Res<Rt>,
+    state: Res<State<crate::GameState>>,
+    mut btn: Query<(&mut Visibility, &Interaction, &mut BorderColor), With<RtButton>>,
+    mut label: Query<(&mut Text, &mut TextColor), With<RtLabel>>,
+) {
+    let show = rt.enabled && rt.supported && *state.get() != crate::GameState::Race;
+    for (mut vis, i, mut border) in &mut btn {
+        let v = if show { Visibility::Inherited } else { Visibility::Hidden };
+        if *vis != v {
+            *vis = v;
+        }
+        border.set_all(if *i == Interaction::None { RT_GOLD.with_alpha(0.6) } else { Color::WHITE });
+    }
+    for (mut t, mut c) in &mut label {
+        let s = format!("RAY TRACING: {}  (F7)", if rt.on { "ON" } else { "OFF" });
+        if t.0 != s {
+            t.0 = s;
+        }
+        c.0 = if rt.on { RT_GOLD } else { Color::srgb(0.75, 0.75, 0.78) };
+    }
+}
+
+#[allow(deprecated)]
+fn toggle_rt(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    mut rt: ResMut<Rt>,
+    mut flip_at: Local<f32>,
+    clicks: Query<&Interaction, (Changed<Interaction>, With<RtButton>)>,
+) {
     // Test aid: HORSE_RT_FLIP=1 flips RT every 3 s (about 2 s before each 3 s HORSE_SHOTS capture), so shots alternate RT / raster.
     let flip = std::env::var("HORSE_RT_FLIP").is_ok() && time.elapsed_secs() >= *flip_at;
     if flip {
         *flip_at = time.elapsed_secs() + 3.0;
     }
-    if keys.just_pressed(KeyCode::F7) || flip {
+    let by_player = keys.just_pressed(KeyCode::F7) || clicks.iter().any(|i| *i == Interaction::Pressed);
+    if by_player || flip {
         if rt.enabled && rt.supported {
             rt.on = !rt.on;
+            if by_player {
+                save_on(rt.on);
+            }
             info!("[horse] ray tracing {}", if rt.on { "ON" } else { "OFF" });
         } else {
             info!("[horse] ray tracing unavailable (solari={}, gpu_support={})", rt.enabled, rt.supported);
