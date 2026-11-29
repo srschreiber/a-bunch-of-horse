@@ -1,0 +1,3819 @@
+//! The race itself: horse sim, AI, pickups, traps, farts, abilities, camera, effects.
+
+use std::f32::consts::{PI, TAU};
+
+use bevy::prelude::*;
+use rand::seq::SliceRandom;
+use rand::{Rng, SeedableRng};
+use serde::{Deserialize, Serialize};
+
+use crate::data::*;
+use crate::model::*;
+use crate::track::*;
+use crate::audio::{Sfx, SfxQueue};
+use crate::net::Net;
+use crate::{AutoPlay, GameState, MainCamera, SkyMat};
+
+pub const FALL_TIME: f32 = 2.6;
+pub const NUM_RACERS: usize = 6;
+/// Global pace multiplier: everything goes this much faster than the breed stats say.
+pub const PACE: f32 = 1.5;
+
+pub struct RacePlugin;
+
+impl Plugin for RacePlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<RaceState>()
+            .init_resource::<Callout>()
+            .init_resource::<Feed>()
+            .init_resource::<CamShake>()
+            .add_systems(Startup, init_fx)
+            .add_systems(OnEnter(GameState::Race), setup_race)
+            .init_resource::<NextRoster>()
+            .configure_sets(
+                Update,
+                (RaceSet::Input, RaceSet::Net, RaceSet::Sim, RaceSet::Visual).chain().run_if(in_state(GameState::Race)),
+            )
+            .add_systems(Update, (countdown, player_input, ai_control).chain().in_set(RaceSet::Input))
+            .add_systems(
+                Update,
+                (
+                    crate::items::pre_physics,
+                    horse_physics,
+                    crate::items::apply_item_uses,
+                    crate::items::item_sim,
+                    hurdle_hits,
+                    cow_hits,
+                    horse_collisions,
+                    interactions,
+                    guns,
+                    flies_and_poop,
+                    score_points,
+                )
+                    .chain()
+                    .in_set(RaceSet::Sim)
+                    .run_if(is_authority),
+            )
+            .add_systems(
+                Update,
+                (
+                    update_standings,
+                    check_finish.run_if(is_authority),
+                    fly_visuals,
+                    sync_anim,
+                    crate::items::spin_visual,
+                    crate::items::item_visuals,
+                    effects,
+                    camera_follow,
+                    host_snapshot,
+                )
+                    .chain()
+                    .in_set(RaceSet::Visual),
+            )
+            .add_systems(Update, (host_apply_inputs, client_send_input, client_apply_snapshot, crate::items::client_items).chain().in_set(RaceSet::Net))
+            .add_systems(Update, (bounce_spectators, animate_pickups, animate_hurdles).run_if(in_state(GameState::Race)));
+    }
+}
+
+/// Race frame order. The net layer slots in between input and simulation.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RaceSet {
+    Input,
+    Net,
+    Sim,
+    Visual,
+}
+
+/// Offline and the host run the simulation; clients only render snapshots.
+pub fn is_authority(net: Res<Net>) -> bool {
+    !net.is_client()
+}
+
+// ============================================================ types
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Item {
+    BearTrap,
+    BeanCan,
+    GoldenCarrot,
+    FlySwarm,
+    PoopBomb,
+    /// Rare, only for riders outside the top 3: rainbow farts, huge speed, drives itself.
+    Leprechaun,
+    /// Rope the nearest rival ahead: you slingshot forward, they get yanked back.
+    Lasso,
+    /// A dust devil runs down the track ahead and launches anyone it catches.
+    Tornado,
+    /// Back-of-the-pack only: a herd of buffalo tramples everyone between you and the leader.
+    Stampede,
+    /// Fire-breath boosts (charges left); each leaves a burning patch behind.
+    GhostPepper(u8),
+    /// Three haybales dropped behind you.
+    Haybale,
+    /// Homes in on the leader and explodes (jump to dodge).
+    Pigeon,
+    /// Huge speed, drunken steering.
+    Moonshine,
+    /// Back-of-the-pack: everyone else turns into a slow, stubborn mule for a while.
+    MuleCurse,
+    /// Heat-seeking battering ram: charges down the track at the rider just ahead of you.
+    Ram,
+}
+
+impl Item {
+    pub fn label(self) -> &'static str {
+        match self {
+            Item::BearTrap => "BEAR TRAP",
+            Item::BeanCan => "CAN OF BEANS",
+            Item::GoldenCarrot => "GOLDEN CARROT",
+            Item::FlySwarm => "JAR OF FLIES",
+            Item::PoopBomb => "EXPLOSIVE POOP",
+            Item::Leprechaun => "DANCING LEPRECHAUN",
+            Item::Lasso => "LASSO",
+            Item::Tornado => "TORNADO IN A JAR",
+            Item::Stampede => "STAMPEDE",
+            Item::GhostPepper(3) => "GHOST PEPPER x3",
+            Item::GhostPepper(2) => "GHOST PEPPER x2",
+            Item::GhostPepper(_) => "GHOST PEPPER",
+            Item::Haybale => "HAYBALE WALL",
+            Item::Pigeon => "DYNAMITE PIGEON",
+            Item::Moonshine => "MOONSHINE",
+            Item::MuleCurse => "MULE CURSE",
+            Item::Ram => "BATTERING RAM",
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Control {
+    pub throttle: f32,
+    pub steer: f32,
+    pub spur: bool,
+    pub nitrous: bool,
+    pub use_item: bool,
+    pub buffalo: bool,
+    pub kick: bool,
+    pub reset: bool,
+    pub shoot: bool,
+    pub drift: bool,
+    pub jump: bool,
+}
+
+pub const RELOAD_TIME: f32 = 6.5;
+pub const GUN_DAMAGE: f32 = 35.0;
+/// Seconds between shots for each weapon (WEAPON_NAMES order).
+pub fn reload_time(weapon: u8) -> f32 {
+    match weapon {
+        1 => 5.0,
+        2 => 2.2,
+        3 | 4 => 7.0,
+        _ => RELOAD_TIME,
+    }
+}
+/// Speed into the rail (m/s) before it counts as a crash, and the hit that throws you off outright.
+const WALL_CRASH_MIN: f32 = 11.0;
+/// Hits shallower than this (radians between travel and the rail) are scrapes: speed loss only.
+const WALL_GLANCE: f32 = 0.3;
+const WALL_WIPEOUT: f32 = 30.0;
+const BULLET_SPEED: f32 = 170.0;
+/// Hurdle jumps: airtime, peak height, and how high you must be to clear a hurdle.
+pub const JUMP_TIME: f32 = 0.75;
+const LEP_TIME: f32 = 6.0;
+
+/// Drift charge tier from how long you've held it: 0 none, 1 dirt, 2 rock, 3 lava.
+pub fn drift_tier(t: f32) -> u8 {
+    if t >= 1.7 {
+        3
+    } else if t >= 1.0 {
+        2
+    } else if t >= 0.4 {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn drift_color(tier: u8) -> Color {
+    match tier {
+        1 => Color::srgb(0.75, 0.55, 0.32),
+        2 => Color::srgb(0.72, 0.74, 0.78),
+        _ => Color::srgb(1.0, 0.38, 0.08),
+    }
+}
+/// Spur charges you can bank.
+pub const SPUR_MAX: u8 = 3;
+/// Carrot-on-a-stick boost: speed-cap bonus, energy burned per second, energy needed to start.
+const CARROT_BONUS: f32 = 26.0;
+const CARROT_DRAIN: f32 = 38.0;
+const CARROT_MIN: f32 = 15.0;
+/// Leprechaun top-speed bonus (buffalo is +6, butt rocket +48).
+const LEP_BONUS: f32 = 46.0;
+/// Once a leprechaun rider climbs into the top 3, the jig ends within this many seconds.
+const LEP_TOP3_GRACE: f32 = 2.0;
+const BRAKE_DECEL: f32 = 48.0;
+const JUMP_PEAK: f32 = 1.9;
+const HURDLE_CLEAR: f32 = 0.5;
+const HURDLE_DAMAGE: f32 = 18.0;
+/// Where the hurdle rows sit, as fractions of the lap.
+const HURDLE_ROWS: [f32; 1] = [0.55];
+
+/// A cow grazing on the racing line. Jump it or go around; hit it and it's knocked over (stays down) and you hurt.
+#[derive(Component)]
+pub struct RoadCow {
+    pub index: usize,
+    pos: Vec2,
+    pub down: bool,
+}
+const COW_R: f32 = 2.4;
+const COW_CLEAR: f32 = 0.9;
+const COW_DAMAGE: f32 = 38.0;
+
+/// One section of a hurdle row. Rows span the whole track; knocked sections stay down for the race.
+#[derive(Component)]
+pub struct Hurdle {
+    pub index: usize,
+    /// Distance along the track (same units as Track::cum).
+    s: f32,
+    pos: Vec2,
+    tan: Vec2,
+    /// Lateral extent of this section from the row centre.
+    lo: f32,
+    hi: f32,
+    pub down: bool,
+    yaw: f32,
+    fall: f32,
+}
+
+#[derive(Component)]
+pub struct Bullet {
+    pub id: u32,
+    owner: Entity,
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    dmg: f32,
+}
+
+/// A lobbed weapon riding the poop-bomb physics: 3 = dynamite, 4 = stun grenade.
+#[derive(Component)]
+pub struct Thrown(pub u8);
+
+pub const SABRE_DAMAGE: f32 = 60.0;
+
+#[derive(Default)]
+pub struct Brain {
+    lane: f32,
+    lane_target: f32,
+    timer: f32,
+    nitro_hold: bool,
+    item_timer: f32,
+    seed: f32,
+    stuck: f32,
+    /// Per-horse jump timing error (m), re-rolled after each jump.
+    jump_bias: f32,
+    /// Shortcut decision: (lap, branch) last decided, and the branch being aimed for.
+    shortcut_lap: (i32, i32),
+    take: Option<usize>,
+}
+
+#[derive(Component)]
+pub struct Horse {
+    pub name: String,
+    /// The horse this screen follows (camera, HUD, audio).
+    pub is_player: bool,
+    /// Driven by a person (locally or over the network) rather than the AI.
+    pub human: bool,
+    /// Human player slot (0 = host / single player, 1.. = network clients, 255 = AI).
+    pub slot: u8,
+    /// Position in the race roster; network snapshots are ordered by this.
+    pub roster_idx: usize,
+    /// Bonus bookkeeping: [farts on rivals, traps sprung, shots/poop hits].
+    pub dealt: [u32; 3],
+    pub falls: u32,
+    pub breed: Breed,
+    pub stats: HorseStats,
+    pub ctl: Control,
+    brain: Brain,
+    pub pos: Vec2,
+    pub heading: f32,
+    pub speed: f32,
+    pub idx: usize,
+    pub lap: i32,
+    pub progress: f32,
+    pub finished: Option<f32>,
+    pub place: usize,
+    pub health: f32,
+    pub energy: f32,
+    pub gas: f32,
+    pub spur_t: f32,
+    /// Time until the next spur charge comes back.
+    pub spur_cd: f32,
+    /// Spur charges in the bank (up to SPUR_MAX), so you can kick back to back.
+    pub spur_n: u8,
+    /// Airborne timer (counts down from JUMP_TIME).
+    pub jump_t: f32,
+    /// Dancing leprechaun active.
+    pub lep_t: f32,
+    /// On a shortcut (branch index) and where along it.
+    pub on: Option<usize>,
+    pub bidx: usize,
+    bridge_done: bool,
+    /// Last (lap, branch) we warned this rider about.
+    warned: (i32, i32),
+    /// Lap-relative progress last frame, for hurdle crossing.
+    prev_prog: f32,
+    /// Can't take another wall-crash hit until this runs out.
+    wall_cd: f32,
+    pub fart_t: f32,
+    pub pad_t: f32,
+    pub rocket_t: f32,
+    pub nitrous_on: bool,
+    pub blind_t: f32,
+    pub trap_t: f32,
+    pub fall_t: f32,
+    pub(crate) invuln_t: f32,
+    /// Who last hurt this horse (and for how much longer that counts), for scoring.
+    hit_by: Option<Entity>,
+    hit_by_t: f32,
+    prev_health: f32,
+    prev_down: bool,
+    /// Mule Curse: turned into a slow mule until this runs out.
+    pub mule_t: f32,
+    /// Race points: damage dealt to rivals, knockdowns, and the finishing bonus.
+    pub score: u32,
+    score_frac: f32,
+    fresh_hit: bool,
+    hit_cd: f32,
+    pub item: Option<Item>,
+    pub buffalo_t: f32,
+    pub buffalo_cd: f32,
+    pub kick_cd: f32,
+    kick_now: bool,
+    pub(crate) kick_anim: f32,
+    rubber: f32,
+    puff_t: f32,
+    /// In-race weight from eating (gas food adds, farting burns).
+    pub fat_extra: f32,
+    pub gun_cd: f32,
+    fire_now: bool,
+    shoot_anim: f32,
+    pub drifting: bool,
+    drift_dir: f32,
+    pub drift_t: f32,
+    /// Direction of travel; lags `heading` while drifting so the horse slides sideways.
+    move_h: f32,
+    /// Swarmed by flies: steering goes haywire.
+    pub flies_t: f32,
+    swarm_now: bool,
+    poop_now: bool,
+    /// Spinning out (tornado, trample, pigeon): no steering.
+    pub spin_t: f32,
+    /// Moonshine: big speed, wobbly steering.
+    pub drunk_t: f32,
+    /// Slipstream charge (negative = cooldown).
+    pub draft_t: f32,
+}
+
+#[derive(Component)]
+pub struct Fly {
+    target: Entity,
+    phase: f32,
+    r: f32,
+}
+
+#[derive(Component)]
+pub struct Poop {
+    pub id: u32,
+    owner: Entity,
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    /// Heat-seeking: the rival it locked onto at launch (host only).
+    target: Option<Entity>,
+}
+
+/// Poop bombs lock onto the nearest rival within this many metres.
+const POOP_LOCK: f32 = 70.0;
+
+impl Horse {
+    /// Height above the ground mid-jump.
+    pub fn air(&self) -> f32 {
+        if self.jump_t <= 0.0 {
+            return 0.0;
+        }
+        let x = 1.0 - self.jump_t / JUMP_TIME;
+        4.0 * JUMP_PEAK * x * (1.0 - x)
+    }
+    pub fn weight(&self) -> f32 {
+        self.stats.horse_weight + self.fat_extra
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct RaceState {
+    pub countdown: f32,
+    pub time: f32,
+    pub started: bool,
+    pub finish_timer: Option<f32>,
+    pub farts_on_rivals: u32,
+    pub traps_sprung: u32,
+    pub shots_hit: u32,
+    pub falls: u32,
+    last_count: i32,
+    pub map_name: String,
+    pub player: Option<Entity>,
+    pub order: Vec<Entity>,
+    next_id: u32,
+    /// When the first human crossed the line (MP: everyone else gets a grace period).
+    first_human_finish: Option<f32>,
+}
+
+impl RaceState {
+    pub fn alloc_id(&mut self) -> u32 {
+        self.next_id += 1;
+        self.next_id
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct Callout {
+    pub text: String,
+    pub t: f32,
+    pub color: Color,
+    /// Which human slot this screen belongs to.
+    pub local_slot: u8,
+    /// Callouts meant for other (networked) players: (slot, text, color, secs). Drained by the net layer.
+    pub remote: Vec<(u8, String, Color, f32)>,
+}
+
+impl Callout {
+    pub fn say(&mut self, s: impl Into<String>, c: Color, t: f32) {
+        self.text = s.into();
+        self.color = c;
+        self.t = t;
+    }
+
+    /// Show a message to one specific human (255 = AI: dropped).
+    pub fn say_to(&mut self, slot: u8, s: impl Into<String>, c: Color, t: f32) {
+        if slot == self.local_slot {
+            self.say(s, c, t);
+        } else if slot != 255 {
+            self.remote.push((slot, s.into(), c, t));
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct Feed {
+    pub lines: Vec<(String, f32)>,
+    /// New lines this frame, for broadcasting to clients.
+    pub out: Vec<String>,
+}
+
+impl Feed {
+    pub fn push(&mut self, s: impl Into<String>) {
+        let s = s.into();
+        self.out.push(s.clone());
+        self.lines.push((s, 6.0));
+        if self.lines.len() > 6 {
+            self.lines.remove(0);
+        }
+    }
+}
+
+/// Camera shake: .0 local amount, .1 local slot, .2 pending shake for networked players by slot.
+#[derive(Resource, Default)]
+pub struct CamShake(pub f32, pub u8, pub [f32; 8]);
+
+impl CamShake {
+    pub fn add(&mut self, slot: u8, a: f32) {
+        if slot == self.1 {
+            self.0 += a;
+        } else if (slot as usize) < 8 {
+            self.2[slot as usize] += a;
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum PickupKind {
+    Beans,
+    Corn,
+    Burrito,
+    Cabbage,
+    Carrot,
+    ItemBox,
+    BoostPad,
+}
+
+#[derive(Component)]
+pub struct Pickup {
+    pub index: usize,
+    kind: PickupKind,
+    pos: Vec2,
+    active: bool,
+    respawn: f32,
+    base_y: f32,
+    yaw: f32,
+}
+
+#[derive(Component)]
+pub struct Trap {
+    pub id: u32,
+    owner: Entity,
+    pos: Vec2,
+    arm: f32,
+}
+
+#[derive(Component)]
+pub struct Cloud {
+    owner: Entity,
+    pos: Vec2,
+    y: f32,
+    r: f32,
+    max_r: f32,
+    life: f32,
+    blind: f32,
+    hit: Vec<Entity>,
+}
+
+/// One billowing lobe of a fart cloud (child of the Cloud).
+#[derive(Component)]
+pub struct CloudPuff {
+    dir: Vec3,
+    phase: f32,
+    size: f32,
+}
+
+#[derive(Component)]
+pub struct Dust {
+    vel: Vec3,
+    life: f32,
+    max_life: f32,
+    size: f32,
+    gravity: f32,
+}
+
+#[derive(Component)]
+pub struct Streak {
+    life: f32,
+}
+
+#[derive(Resource)]
+pub struct FxAssets {
+    pub(crate) dust: Handle<StandardMaterial>,
+    pub(crate) debris: Handle<StandardMaterial>,
+    pub(crate) cloud: Handle<StandardMaterial>,
+    pub(crate) streak: Handle<StandardMaterial>,
+    pub(crate) metal: Handle<StandardMaterial>,
+    pub(crate) teeth: Handle<StandardMaterial>,
+    pub(crate) fire: Handle<StandardMaterial>,
+    pub(crate) smoke: Handle<StandardMaterial>,
+    pub(crate) spark2: Handle<StandardMaterial>,
+    pub(crate) poop: Handle<StandardMaterial>,
+    pub(crate) fly: Handle<StandardMaterial>,
+    pub(crate) clods: Vec<Handle<StandardMaterial>>,
+    pub(crate) puff: Handle<StandardMaterial>,
+    pub(crate) cloud2: Handle<StandardMaterial>,
+    pub(crate) stink: Handle<StandardMaterial>,
+    pub(crate) rainbow: Vec<Handle<StandardMaterial>>,
+    pub(crate) gold: Handle<StandardMaterial>,
+    pub blood: Vec<Handle<StandardMaterial>>,
+    pub(crate) dynamite: Handle<StandardMaterial>,
+    pub(crate) steel: Handle<StandardMaterial>,
+    pub(crate) stone: Handle<StandardMaterial>,
+    pub(crate) lava: Handle<StandardMaterial>,
+}
+
+fn init_fx(mut commands: Commands, mut mats: ResMut<Assets<StandardMaterial>>) {
+    let unlit = |c: Color| StandardMaterial { base_color: c, unlit: true, alpha_mode: AlphaMode::Blend, ..default() };
+    commands.insert_resource(FxAssets {
+        dust: mats.add(unlit(Color::srgba(0.75, 0.62, 0.45, 0.7))),
+        dynamite: mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.08, 0.05), perceptual_roughness: 0.5, ..default() }),
+        stone: mats.add(StandardMaterial { base_color: Color::srgb(0.5, 0.5, 0.52), perceptual_roughness: 0.9, ..default() }),
+        lava: mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.35, 0.05), emissive: LinearRgba::rgb(18.0, 4.0, 0.3), ..default() }),
+        steel: mats.add(StandardMaterial { base_color: Color::srgb(0.35, 0.38, 0.36), metallic: 0.8, perceptual_roughness: 0.4, ..default() }),
+        clods: [Color::srgb(0.42, 0.27, 0.14), Color::srgb(0.55, 0.38, 0.2), Color::srgb(0.33, 0.22, 0.12)]
+            .into_iter()
+            .map(|c| mats.add(StandardMaterial { base_color: c, perceptual_roughness: 0.95, ..default() }))
+            .collect(),
+        // lit, soft, semi-transparent dust so it picks up sun + shadow instead of glowing
+        puff: mats.add(StandardMaterial {
+            base_color: Color::srgba(0.78, 0.66, 0.5, 0.2),
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 1.0,
+            ..default()
+        }),
+        debris: mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.95, 0.9), ..default() }),
+        smoke: mats.add(unlit(Color::srgba(0.85, 0.85, 0.85, 0.6))),
+        poop: mats.add(StandardMaterial { base_color: Color::srgb(0.36, 0.22, 0.1), perceptual_roughness: 0.3, ..default() }),
+        fly: mats.add(StandardMaterial { base_color: Color::srgb(0.02, 0.02, 0.02), unlit: true, ..default() }),
+        spark2: mats.add(StandardMaterial {
+            base_color: Color::srgb(0.3, 0.6, 1.0),
+            emissive: LinearRgba::rgb(1.0, 4.0, 12.0),
+            unlit: true,
+            ..default()
+        }),
+        cloud: mats.add(StandardMaterial { base_color: Color::srgba(0.5, 0.72, 0.18, 0.32), alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, emissive: LinearRgba::rgb(0.05, 0.1, 0.0), ..default() }),
+        cloud2: mats.add(StandardMaterial { base_color: Color::srgba(0.66, 0.68, 0.22, 0.26), alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, ..default() }),
+        stink: mats.add(unlit(Color::srgba(0.75, 0.9, 0.2, 0.75))),
+        rainbow: [[1.0, 0.1, 0.1], [1.0, 0.55, 0.0], [1.0, 0.95, 0.1], [0.15, 0.9, 0.2], [0.15, 0.45, 1.0], [0.6, 0.2, 0.95]]
+            .into_iter()
+            .map(|c| mats.add(StandardMaterial { base_color: Color::srgba(c[0], c[1], c[2], 0.85), emissive: LinearRgba::rgb(c[0] * 3.0, c[1] * 3.0, c[2] * 3.0), unlit: true, alpha_mode: AlphaMode::Blend, ..default() }))
+            .collect(),
+        gold: mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.85, 0.2), emissive: LinearRgba::rgb(6.0, 4.5, 0.6), unlit: true, ..default() }),
+        blood: [[0.55, 0.0, 0.02], [0.75, 0.02, 0.04], [0.4, 0.0, 0.0]]
+            .into_iter()
+            .map(|c| mats.add(StandardMaterial { base_color: Color::srgb(c[0], c[1], c[2]), perceptual_roughness: 0.2, reflectance: 0.6, ..default() }))
+            .collect(),
+        streak: mats.add(unlit(Color::srgba(1.0, 1.0, 1.0, 0.55))),
+        metal: mats.add(StandardMaterial { base_color: Color::srgb(0.25, 0.25, 0.27), metallic: 0.8, ..default() }),
+        teeth: mats.add(StandardMaterial { base_color: Color::srgb(0.8, 0.8, 0.85), metallic: 0.9, ..default() }),
+        fire: mats.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.6, 0.1),
+            emissive: LinearRgba::rgb(10.0, 3.0, 0.3),
+            unlit: true,
+            ..default()
+        }),
+    });
+}
+
+fn pick<'a>(xs: &[&'a str]) -> &'a str {
+    xs.choose(&mut rand::thread_rng()).copied().unwrap_or("")
+}
+
+fn wrap(a: f32) -> f32 {
+    (a + PI).rem_euclid(TAU) - PI
+}
+
+fn fwd(h: f32) -> Vec2 {
+    Vec2::new(h.sin(), h.cos())
+}
+
+const GOLD: Color = Color::srgb(1.0, 0.85, 0.2);
+const GREEN: Color = Color::srgb(0.5, 1.0, 0.3);
+const RED: Color = Color::srgb(1.0, 0.3, 0.25);
+const WHITE: Color = Color::srgb(1.0, 1.0, 1.0);
+
+// ============================================================ setup
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct RosterEntry {
+    pub name: String,
+    pub breed: Breed,
+    pub stats: HorseStats,
+    pub look: RiderLook,
+    pub human: bool,
+    pub slot: u8,
+}
+
+/// Roster for the next race. The net layer fills it (host builds, clients receive); offline builds its own.
+#[derive(Resource, Default)]
+pub struct NextRoster(pub Option<Vec<RosterEntry>>);
+
+/// Humans fill the back of the grid (they have to earn it), AI rivals fill the rest.
+pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_index: usize) -> Vec<RosterEntry> {
+    let mut rng = rand::thread_rng();
+    let mut names: Vec<&str> = RIVAL_NAMES.to_vec();
+    names.shuffle(&mut rng);
+    let ri = race_index as f32;
+    let grid_for_humans = [4usize, 5, 2, 3, 0, 1];
+    let mut out: Vec<Option<RosterEntry>> = vec![None; NUM_RACERS];
+    for (k, (name, breed, stats, slot, look)) in humans.iter().take(NUM_RACERS).enumerate() {
+        out[grid_for_humans[k]] = Some(RosterEntry {
+            name: name.clone(),
+            breed: *breed,
+            stats: *stats,
+            look: look.sanitized(),
+            human: true,
+            slot: *slot,
+        });
+    }
+    let mut ai_k = 0;
+    for o in out.iter_mut() {
+        if o.is_some() {
+            continue;
+        }
+        let breed = *BREEDS.choose(&mut rng).unwrap();
+        let mut st = HorseStats::base(breed);
+        // Rivals are about your match at the start and keep upgrading through the season
+        // (skills are cheap now, so they have to keep pace).
+        // Same 60%-and-climb scale the player's Top Speed stat uses.
+        st.top_speed *= 0.63 + 0.055 * ri;
+        st.accel *= 1.0 + 0.06 * ri;
+        st.handling *= 1.0 + 0.05 * ri;
+        st.max_health += 15.0 * ri;
+        st.max_energy += 15.0 * ri;
+        st.spur_damage *= 0.9f32.powf(ri);
+        st.buffalo_recharge = 45.0;
+        st.kick_recharge = if rng.gen_bool(0.5) { 24.0 } else { 0.0 };
+        st.rider_weight = rng.gen_range(1.0..1.6);
+        st.horse_weight = rng.gen_range(1.0..1.5) - 0.06 * ri;
+        // From race 2 they start showing up armed and armoured.
+        if race_index >= 1 && rng.gen_bool((0.25 + 0.15 * ri as f64).min(0.85)) {
+            st.weapon = *[1u8, 2, 3, 4].choose(&mut rng).unwrap();
+        }
+        if race_index >= 2 && rng.gen_bool(0.4) {
+            st.armor = [0.4, 0.8];
+        }
+        if race_index >= 2 && rng.gen_bool(0.5) {
+            st.spur_max = 4;
+        }
+        *o = Some(RosterEntry {
+            name: names[ai_k % names.len()].to_string(),
+            breed,
+            stats: st,
+            look: RiderLook::random(&mut rng),
+            human: false,
+            slot: 255,
+        });
+        ai_k += 1;
+    }
+    out.into_iter().map(|o| o.unwrap()).collect()
+}
+
+fn setup_race(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    run: Res<Run>,
+    ma: Res<ModelAssets>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut clear: ResMut<ClearColor>,
+    mut ambient: ResMut<GlobalAmbientLight>,
+    mut fog: Query<&mut DistanceFog>,
+    mut sun: Query<&mut DirectionalLight>,
+    mut images: ResMut<Assets<Image>>,
+    sky: Res<SkyMat>,
+    (net, mut next_roster, mut shake): (Res<Net>, ResMut<NextRoster>, ResMut<CamShake>),
+) {
+    let map = map_for(run.race_index);
+    let track = Track::generate(&map);
+    spawn_track(&mut commands, &mut meshes, &mut mats, &mut images, &ma, &track, &map);
+    if let Some(mut m) = mats.get_mut(&sky.0) {
+        m.base_color = map.sky;
+    }
+    spawn_pickups(&mut commands, &ma, &mut mats, &track);
+    spawn_hurdles(&mut commands, &ma, &mut mats, &track);
+    spawn_cows(&mut commands, &track);
+
+    clear.0 = map.sky;
+    ambient.brightness = 400.0 * map.light;
+    ambient.color = Color::srgb(0.8, 0.88, 1.0);
+    for mut f in &mut fog {
+        f.color = map.sky.mix(&Color::srgb(0.75, 0.8, 0.9), 0.5);
+        f.falloff = crate::haze();
+    }
+    for mut s in &mut sun {
+        s.illuminance = 11000.0 * map.light;
+    }
+
+    let local_slot = net.local_slot();
+    let roster = next_roster
+        .0
+        .take()
+        .unwrap_or_else(|| build_roster(&[("YOU".to_string(), run.breed, run.player_stats(), 0, run.look)], run.race_index));
+    callout.local_slot = local_slot;
+    callout.remote.clear();
+    *shake = CamShake(0.0, local_slot, [0.0; 8]);
+    let mut rng = rand::thread_rng();
+    let mut player_e = None;
+    for (slot, r) in roster.iter().enumerate() {
+        let row = slot / 2;
+        let col = slot % 2;
+        let s = 32.0 - row as f32 * 8.0 - col as f32 * 2.0;
+        let lat = if col == 0 { -4.0 } else { 4.0 };
+        let (p, t) = track.point_at(s);
+        let pos = p + normal(t) * lat;
+        let is_player = r.human && r.slot == local_slot;
+        let (breed, stats, name, shirt, weight) = (r.breed, r.stats, r.name.clone(), r.look, r.stats.rider_weight);
+        let heading = heading_of(t);
+        let idx = track.nearest_global(pos);
+        let root = commands
+            .spawn((
+                Transform::from_translation(gv3(pos, 0.0))
+                    .with_rotation(Quat::from_rotation_y(heading))
+                    .with_scale(Vec3::splat(stats.scale)),
+                Visibility::default(),
+                HorseAnim::default(),
+                Horse {
+                    name,
+                    is_player,
+                    human: r.human,
+                    slot: if r.human { r.slot } else { 255 },
+                    roster_idx: slot,
+                    dealt: [0; 3],
+                    falls: 0,
+                    breed,
+                    stats,
+                    ctl: Control::default(),
+                    brain: Brain {
+                        lane: lat,
+                        lane_target: lat,
+                        timer: rng.gen_range(1.0..3.0),
+                        seed: rng.gen_range(0.0..100.0),
+                        item_timer: 1.0,
+                        ..default()
+                    },
+                    pos,
+                    heading,
+                    speed: 0.0,
+                    idx,
+                    lap: 0,
+                    progress: s,
+                    finished: None,
+                    place: slot + 1,
+                    health: stats.max_health,
+                    energy: stats.max_energy * 0.5,
+                    gas: 0.0,
+                    spur_t: 0.0,
+                    spur_cd: 0.0,
+                    spur_n: stats.spur_max,
+                    hit_by: None,
+                    hit_by_t: 0.0,
+                    prev_health: stats.max_health,
+                    prev_down: false,
+                    score: 0,
+                    mule_t: 0.0,
+                    score_frac: 0.0,
+                    fresh_hit: false,
+                    jump_t: 0.0,
+                    lep_t: 0.0,
+                    on: None,
+                    bidx: 0,
+                    bridge_done: false,
+                    warned: (-9, -9),
+                    prev_prog: -1.0,
+                    wall_cd: 0.0,
+                    fart_t: 0.0,
+                    pad_t: 0.0,
+                    rocket_t: 0.0,
+                    nitrous_on: false,
+                    blind_t: 0.0,
+                    trap_t: 0.0,
+                    fall_t: 0.0,
+                    invuln_t: 0.0,
+                    hit_cd: 0.0,
+                    item: None,
+                    buffalo_t: 0.0,
+                    buffalo_cd: if r.human { 8.0 } else { rng.gen_range(12.0..30.0) },
+                    kick_cd: 5.0,
+                    kick_now: false,
+                    kick_anim: 0.0,
+                    rubber: 1.0,
+                    puff_t: 0.0,
+                    fat_extra: 0.0,
+                    gun_cd: if r.human { 2.0 } else { rng.gen_range(4.0..10.0) },
+                    fire_now: false,
+                    shoot_anim: 0.0,
+                    drifting: false,
+                    drift_dir: 0.0,
+                    drift_t: 0.0,
+                    move_h: heading,
+                    flies_t: 0.0,
+                    swarm_now: false,
+                    poop_now: false,
+                    spin_t: 0.0,
+                    drunk_t: 0.0,
+                    draft_t: 0.0,
+                },
+                DespawnOnExit(GameState::Race),
+            ))
+            .id();
+        spawn_horse_model(&mut commands, root, &ma, &mut mats, breed, &shirt, weight, spur_size(&stats));
+        if is_player {
+            player_e = Some(root);
+        }
+    }
+    commands.insert_resource(track);
+    *race = RaceState {
+        countdown: 3.99,
+        map_name: map.name.to_string(),
+        player: player_e,
+        last_count: 99,
+        ..default()
+    };
+    callout.say(format!("RACE {} / {}: {}", run.race_index + 1, RACES_PER_RUN, map.name), WHITE, 2.0);
+    feed.lines.clear();
+}
+
+fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<StandardMaterial>, track: &Track) {
+    let m = |mats: &mut Assets<StandardMaterial>, c: Color| mats.add(StandardMaterial { base_color: c, ..default() });
+    let can = m(mats, Color::srgb(0.6, 0.22, 0.12));
+    let label = m(mats, Color::srgb(0.95, 0.9, 0.7));
+    let corn = m(mats, Color::srgb(1.0, 0.85, 0.15));
+    let leaf = m(mats, Color::srgb(0.2, 0.7, 0.2));
+    let burrito = m(mats, Color::srgb(0.88, 0.75, 0.5));
+    let cabbage = m(mats, Color::srgb(0.6, 0.9, 0.45));
+    let carrot = m(mats, Color::srgb(1.0, 0.5, 0.1));
+    let boxm = mats.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.55, 0.1),
+        emissive: LinearRgba::rgb(0.8, 0.35, 0.0),
+        ..default()
+    });
+    let qm = m(mats, Color::srgb(1.0, 1.0, 1.0));
+    let pad = mats.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.9, 0.1),
+        emissive: LinearRgba::rgb(2.0, 1.6, 0.0),
+        ..default()
+    });
+    let chev = m(mats, Color::srgb(0.9, 0.2, 0.1));
+
+    // Seeded from the track so every networked peer gets the same pickups in the same order.
+    let mut rng = rand::rngs::StdRng::seed_from_u64((track.len * 1000.0) as u64);
+    let mut s = 70.0;
+    let mut k = 0;
+    let mut index = 0;
+    while s < track.len - 25.0 {
+        let (p, t) = track.point_at(s);
+        let n = normal(t);
+        let mut items: Vec<(PickupKind, f32)> = vec![];
+        match k % 6 {
+            0 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
+            1 => items.extend([-6.0, 0.0, 6.0].map(|l| (PickupKind::ItemBox, l))),
+            4 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
+            2 => items.push((PickupKind::Carrot, rng.gen_range(-6.0..6.0))),
+            3 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
+            _ => items.extend([(PickupKind::Carrot, -4.0), (PickupKind::Carrot, 4.0)]),
+        }
+        for (kind, lat) in items {
+            let pos = p + n * lat;
+            let yaw = heading_of(t);
+            let base_y = match kind {
+                PickupKind::BoostPad => 0.04,
+                PickupKind::ItemBox => 1.4,
+                _ => 1.0,
+            };
+            let mut e = commands.spawn((
+                Transform::from_translation(gv3(pos, base_y)).with_rotation(Quat::from_rotation_y(yaw)),
+                Visibility::default(),
+                Pickup { index, kind, pos, active: true, respawn: 0.0, base_y, yaw },
+                DespawnOnExit(GameState::Race),
+            ));
+            index += 1;
+            let sc = |x: f32, y: f32, z: f32| Transform::from_scale(Vec3::new(x, y, z));
+            e.with_children(|c| match kind {
+                PickupKind::Beans => {
+                    sh(c, &ma.cyl, &can, sc(0.8, 1.0, 0.8));
+                    sh(c, &ma.cyl, &label, sc(0.84, 0.5, 0.84));
+                }
+                PickupKind::Corn => {
+                    sh(c, &ma.sphere, &corn, sc(0.55, 1.4, 0.55));
+                    sh(c, &ma.cube, &leaf, sc(0.12, 1.0, 0.6).with_translation(Vec3::new(0.25, -0.2, 0.0)));
+                }
+                PickupKind::Burrito => sh(c, &ma.sphere, &burrito, sc(0.75, 0.75, 1.6)),
+                PickupKind::Cabbage => sh(c, &ma.sphere, &cabbage, sc(1.1, 1.0, 1.1)),
+                PickupKind::Carrot => {
+                    sh(c, &ma.cone, &carrot, sc(0.45, 1.3, 0.45).with_rotation(Quat::from_rotation_x(PI)));
+                    sh(c, &ma.cube, &leaf, sc(0.3, 0.5, 0.1).with_translation(Vec3::new(0.0, 0.85, 0.0)));
+                }
+                PickupKind::ItemBox => {
+                    sh(c, &ma.cube, &boxm, sc(1.3, 1.3, 1.3));
+                    sh(c, &ma.cube, &qm, sc(0.25, 0.6, 1.35).with_translation(Vec3::new(0.0, 0.1, 0.0)));
+                    sh(c, &ma.cube, &qm, sc(1.35, 0.6, 0.25).with_translation(Vec3::new(0.0, 0.1, 0.0)));
+                }
+                PickupKind::BoostPad => {
+                    sh(c, &ma.cube, &pad, sc(3.6, 0.06, 4.6));
+                    for z in [-1.2, 0.3] {
+                        for s in [-1.0f32, 1.0] {
+                            sh(
+                                c,
+                                &ma.cube,
+                                &chev,
+                                sc(0.35, 0.08, 1.6)
+                                    .with_translation(Vec3::new(0.55 * s, 0.01, z))
+                                    .with_rotation(Quat::from_rotation_y(-0.7 * s)),
+                            );
+                        }
+                    }
+                }
+            });
+        }
+        s += rng.gen_range(45.0..62.0);
+        k += 1;
+    }
+}
+
+fn spawn_cows(commands: &mut Commands, track: &Track) {
+    // Seeded like the pickups so networked peers see the same cows.
+    let mut rng = rand::rngs::StdRng::seed_from_u64((track.len * 7.0) as u64 + 3);
+    let hurdle_s: Vec<f32> = HURDLE_ROWS.iter().map(|f| f * track.len).collect();
+    let mut placed: Vec<f32> = vec![];
+    let mut index = 0;
+    let mut tries = 0;
+    while index < 2 && tries < 200 {
+        tries += 1;
+        let s = rng.gen_range(0.1..0.95) * track.len;
+        if hurdle_s.iter().chain(placed.iter()).any(|h| (h - s).abs() < 45.0) {
+            continue;
+        }
+        placed.push(s);
+        let (p, t) = track.point_at(s);
+        let lat = rng.gen_range(-0.6..0.6) * track.half_w;
+        let pos = p + normal(t) * lat;
+        let yaw = heading_of(t) + rng.gen_range(0.9..2.2) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
+        let cow = commands
+            .spawn((
+                Transform::from_translation(gv3(pos, 0.0)).with_rotation(Quat::from_rotation_y(yaw)),
+                Visibility::default(),
+                HorseAnim { graze: true, pop: -1.0, ..default() },
+                RoadCow { index, pos, down: false },
+                DespawnOnExit(GameState::Race),
+            ))
+            .id();
+        commands.entity(cow).with_children(|c| {
+            let t = Transform::IDENTITY;
+            c.spawn((
+                t,
+                Visibility::default(),
+                Part { root: cow, kind: PartKind::HorseGroup },
+                PartBase(t),
+                crate::real::WantsReal { breed: Breed::Mustang, coat: Color::WHITE, mane: Color::BLACK, species: Some(crate::real::Species::Cow) },
+            ));
+        });
+        index += 1;
+    }
+}
+
+fn spawn_hurdles(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<StandardMaterial>, track: &Track) {
+    let white = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.95, 0.92), perceptual_roughness: 0.5, ..default() });
+    let red = mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.1, 0.08), perceptual_roughness: 0.5, ..default() });
+    let hw = track.half_w;
+    let sections = ((2.0 * hw) / 3.4).ceil().max(1.0) as usize;
+    let w = 2.0 * hw / sections as f32;
+    let mut index = 0;
+    // A few rows per lap, deterministic so every networked peer agrees.
+    for frac in HURDLE_ROWS {
+        let s = track.len * frac;
+        let (p, t) = track.point_at(s);
+        let n = normal(t);
+        let yaw = heading_of(t);
+        for k in 0..sections {
+            let lo = -hw + k as f32 * w;
+            let hi = lo + w;
+            let pos = p + n * (lo + hi) * 0.5;
+            commands
+                .spawn((
+                    Transform::from_translation(gv3(pos, 0.0)).with_rotation(Quat::from_rotation_y(yaw)),
+                    Visibility::default(),
+                    Hurdle { index, s, pos, tan: t, lo, hi, down: false, yaw, fall: 0.0 },
+                    DespawnOnExit(GameState::Race),
+                ))
+                .with_children(|c| {
+                    for x in [-0.45f32, 0.45] {
+                        sh(c, &ma.cyl, &white, Transform::from_xyz(x * w, 0.6, 0.0).with_scale(Vec3::new(0.14, 1.2, 0.14)));
+                        sh(c, &ma.cube, &white, Transform::from_xyz(x * w, 0.04, 0.0).with_scale(Vec3::new(0.18, 0.08, 1.1)));
+                    }
+                    // striped top rail + plain lower rail
+                    let stripes = 6;
+                    for i in 0..stripes {
+                        let sx = 0.9 * w / stripes as f32;
+                        let x = -0.45 * w + (i as f32 + 0.5) * sx;
+                        sh(c, &ma.cube, if i % 2 == 0 { &red } else { &white }, Transform::from_xyz(x, 1.1, 0.0).with_scale(Vec3::new(sx, 0.16, 0.1)));
+                    }
+                    sh(c, &ma.cube, &white, Transform::from_xyz(0.0, 0.62, 0.0).with_scale(Vec3::new(0.9 * w, 0.08, 0.06)));
+                });
+            index += 1;
+        }
+    }
+}
+
+fn sh(c: &mut ChildSpawnerCommands, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform) {
+    c.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), t));
+}
+
+pub(crate) fn spawn_trap(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, id: u32, owner: Entity, pos: Vec2) {
+    commands
+        .spawn((
+            Transform::from_translation(gv3(pos, 0.05)),
+            Visibility::default(),
+            Trap { id, owner, pos, arm: 0.7 },
+            DespawnOnExit(GameState::Race),
+        ))
+        .with_children(|c| {
+            c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(fx.metal.clone()), Transform::from_scale(Vec3::new(1.8, 0.12, 1.8))));
+            for k in 0..10 {
+                let a = k as f32 / 10.0 * TAU;
+                c.spawn((
+                    Mesh3d(ma.cone.clone()),
+                    MeshMaterial3d(fx.teeth.clone()),
+                    Transform::from_xyz(a.cos() * 0.8, 0.25, a.sin() * 0.8).with_scale(Vec3::new(0.18, 0.4, 0.18)),
+                ));
+            }
+        });
+}
+
+fn spawn_cloud(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, owner: Entity, pos: Vec2, max_r: f32, life: f32, blind: f32) {
+    let y = (max_r * 0.4).max(1.0) + ground(pos);
+    let mut rng = rand::thread_rng();
+    // Collision stays a simple circle (Cloud::r); the look is a clump of lobes that billow and waft.
+    commands
+        .spawn((
+            Transform::from_translation(v3(pos, y)),
+            Visibility::default(),
+            Cloud { owner, pos, y, r: 0.5, max_r, life, blind, hit: vec![] },
+            DespawnOnExit(GameState::Race),
+        ))
+        .with_children(|c| {
+            let n = 7 + (max_r as usize).min(5);
+            for k in 0..n {
+                let dir = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(-0.35..0.7), rng.gen_range(-1.0..1.0)).normalize_or_zero() * rng.gen_range(0.2..0.75);
+                c.spawn((
+                    Mesh3d(ma.sphere.clone()),
+                    MeshMaterial3d(if k % 3 == 0 { fx.cloud2.clone() } else { fx.cloud.clone() }),
+                    Transform::from_scale(Vec3::splat(0.01)),
+                    CloudPuff { dir, phase: rng.gen_range(0.0..TAU), size: rng.gen_range(0.65..1.05) },
+                ));
+            }
+        });
+}
+
+pub(crate) fn spawn_dust(commands: &mut Commands, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, p: Vec3, vel: Vec3, size: f32, life: f32, gravity: f32) {
+    commands.spawn((
+        Mesh3d(mesh.clone()),
+        MeshMaterial3d(mat.clone()),
+        Transform::from_translation(p).with_scale(Vec3::splat(size)),
+        Dust { vel, life, max_life: life, size, gravity },
+        DespawnOnExit(GameState::Race),
+    ));
+}
+
+pub(crate) fn debris_burst(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, at: Vec3, n: usize, power: f32) {
+    let mut rng = rand::thread_rng();
+    for _ in 0..n {
+        let v = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(0.6..1.5), rng.gen_range(-1.0..1.0)) * power;
+        spawn_dust(commands, &ma.cube, &fx.debris, at, v, rng.gen_range(0.2..0.5), 1.4, 25.0);
+    }
+}
+
+// ============================================================ sim
+
+fn auto_log() -> bool {
+    std::env::var("HORSE_AUTOPLAY").is_ok()
+}
+
+/// Points per point of damage dealt to a rival, and for knocking one off their horse.
+pub const PTS_PER_DMG: f32 = 3.0;
+pub const PTS_KNOCKDOWN: u32 = 150;
+/// Flat bonus for landing any hit (shot, kick, haybale, trap, ram...).
+pub const PTS_HIT: u32 = 60;
+/// Finishing bonus by place.
+pub const PLACE_POINTS: [u32; 6] = [3000, 2200, 1600, 1100, 700, 400];
+/// Race points convert to cash at this rate.
+pub const POINTS_PER_DOLLAR: u32 = 5;
+
+impl Horse {
+    /// Remember who's hurting us, so the damage that follows scores for them.
+    pub(crate) fn tag_hit(&mut self, by: Option<Entity>) {
+        if by.is_some() {
+            // a new hit (not the same attacker still burning you) earns a flat bonus on top of damage
+            if self.hit_by_t <= 0.0 || self.hit_by != by {
+                self.fresh_hit = true;
+            }
+            self.hit_by = by;
+            self.hit_by_t = 1.0;
+        }
+    }
+}
+
+/// Authority: turn damage dealt to rivals into race points for whoever dealt it.
+fn score_points(time: Res<Time>, race: Res<RaceState>, mut q: Query<(Entity, &mut Horse)>) {
+    let dt = time.delta_secs().min(0.05);
+    let mut gains: Vec<(Entity, f32)> = vec![];
+    for (e, mut h) in &mut q {
+        let drop = h.prev_health - h.health.max(0.0);
+        let down = h.fall_t > 0.0;
+        if let Some(by) = h.hit_by.filter(|b| *b != e && h.hit_by_t > 0.0) {
+            if drop > 0.0 && race.started {
+                gains.push((by, drop * PTS_PER_DMG));
+            }
+            if down && !h.prev_down {
+                gains.push((by, PTS_KNOCKDOWN as f32));
+            }
+            if h.fresh_hit && race.started {
+                gains.push((by, PTS_HIT as f32));
+            }
+        }
+        h.fresh_hit = false;
+        h.prev_health = h.health.max(0.0);
+        h.prev_down = down;
+        h.hit_by_t = (h.hit_by_t - dt).max(0.0);
+    }
+    for (by, pts) in gains {
+        if let Ok((_, mut a)) = q.get_mut(by) {
+            if a.finished.is_none() {
+                a.score_frac += pts * a.stats.bounty;
+                let whole = a.score_frac.floor();
+                a.score += whole as u32;
+                a.score_frac -= whole;
+            }
+        }
+    }
+}
+
+pub(crate) fn knock_down(h: &mut Horse, race: &mut RaceState, callout: &mut Callout, feed: &mut Feed) {
+    if h.fall_t > 0.0 {
+        return;
+    }
+    h.fall_t = FALL_TIME;
+    h.health = 0.0;
+    h.nitrous_on = false;
+    h.spur_t = 0.0;
+    h.rocket_t = 0.0;
+    h.buffalo_t = 0.0;
+    h.drifting = false;
+    h.falls += 1;
+    let _ = &race;
+    if h.human {
+        callout.say_to(h.slot,
+            pick(&[
+                "HORSE.EXE HAS STOPPED WORKING",
+                "NEIGH-VER AGAIN",
+                "horse has left the chat",
+                "it's fine. it's just resting its eyes.",
+                "should've stuck to carrots, cowboy",
+                "BONK. horse is now a table.",
+            ]),
+            RED,
+            2.6,
+        );
+    } else {
+        feed.push(format!("{} fell over. {}", h.name, pick(&["Tragic.", "Classic.", "lol.", "Horse is fine.", "Rider is not."])));
+    }
+}
+
+fn reset_to_track(h: &mut Horse, track: &Track) {
+    h.on = None;
+    let i = h.idx;
+    h.pos = track.pts[i] + normal(track.tan[i]) * h.brain.lane.clamp(-3.0, 3.0) * if h.human { 0.0 } else { 1.0 };
+    h.heading = heading_of(track.tan[i]);
+    h.move_h = h.heading;
+    h.drifting = false;
+    h.speed = 0.0;
+    h.invuln_t = 1.5;
+    h.trap_t = 0.0;
+    h.blind_t = 0.0;
+    h.brain.stuck = 0.0;
+}
+
+fn countdown(
+    time: Res<Time>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+) {
+    let dt = time.delta_secs();
+    for l in feed.lines.iter_mut() {
+        l.1 -= dt;
+    }
+    feed.lines.retain(|l| l.1 > 0.0);
+    if race.started {
+        race.time += dt;
+        return;
+    }
+    race.countdown -= dt;
+    let c = race.countdown.ceil() as i32;
+    if c != race.last_count && c <= 3 {
+        race.last_count = c;
+        if c >= 1 {
+            callout.say(c.to_string(), GOLD, 1.0);
+        }
+    }
+    if race.countdown <= 0.0 {
+        race.started = true;
+        callout.say("NEIGH!!! GO GO GO!", GREEN, 1.3);
+    }
+}
+
+fn player_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    auto: Res<AutoPlay>,
+    pads: Query<&Gamepad>,
+    mut q: Query<&mut Horse>,
+) {
+    if auto.0 {
+        return;
+    }
+    let pad = crate::pad::read_race(&pads).unwrap_or_default();
+    for mut h in &mut q {
+        if !h.is_player || h.finished.is_some() {
+            continue;
+        }
+        let any = |k: &[KeyCode]| keys.any_pressed(k.iter().copied());
+        let up = any(&[KeyCode::KeyW, KeyCode::ArrowUp]);
+        let down = any(&[KeyCode::KeyS, KeyCode::ArrowDown]);
+        let left = any(&[KeyCode::KeyA, KeyCode::ArrowLeft]) as i32 as f32;
+        let right = any(&[KeyCode::KeyD, KeyCode::ArrowRight]) as i32 as f32;
+        // keyboard + controller, whichever is doing something
+        let kb_throttle = if up { 1.0 } else if down { -1.0 } else { 0.0 };
+        let kb_steer = right - left;
+        h.ctl = Control {
+            throttle: if kb_throttle != 0.0 { kb_throttle } else { pad.throttle },
+            steer: if kb_steer != 0.0 { kb_steer } else { pad.steer },
+            spur: keys.just_pressed(KeyCode::KeyV) || pad.spur,
+            jump: keys.just_pressed(KeyCode::Space) || pad.jump,
+            nitrous: any(&[KeyCode::ShiftLeft, KeyCode::ShiftRight]) || pad.carrot,
+            use_item: keys.just_pressed(KeyCode::KeyE) || pad.item,
+            shoot: keys.just_pressed(KeyCode::KeyF) || mouse.just_pressed(MouseButton::Left) || pad.shoot,
+            drift: any(&[KeyCode::ControlLeft, KeyCode::ControlRight]) || mouse.pressed(MouseButton::Right) || pad.drift,
+            buffalo: keys.just_pressed(KeyCode::KeyQ) || pad.buffalo,
+            kick: keys.just_pressed(KeyCode::KeyC) || pad.kick,
+            reset: keys.just_pressed(KeyCode::KeyR) || pad.reset,
+        };
+    }
+}
+
+fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Res<AutoPlay>, net: Res<Net>, mut q: Query<&mut Horse>, hurdles: Query<&Hurdle>, cows: Query<&RoadCow>) {
+    let cow_pos: Vec<Vec2> = cows.iter().filter(|c| !c.down).map(|c| c.pos).collect();
+    let rows: Vec<f32> = {
+        let mut v: Vec<f32> = hurdles.iter().filter(|h| !h.down).map(|h| h.s).collect();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v.dedup();
+        v
+    };
+    let dt = time.delta_secs().min(0.05);
+    // Rubber-band against the leading human.
+    let player_prog = q.iter().filter(|h| h.human).map(|h| h.progress).fold(f32::MIN, f32::max).max(0.0);
+    let progs: Vec<f32> = q.iter().map(|h| h.progress).collect();
+    let others: Vec<(Vec2, bool)> = q.iter().map(|h| (h.pos, h.fall_t > 0.0)).collect();
+    let mut rng = rand::thread_rng();
+    let hw = track.half_w;
+    for mut h in &mut q {
+        let local_auto = h.is_player && auto.0;
+        // Clients only ever drive their own horse (and only in autoplay); the host drives everything else.
+        if net.is_client() && !local_auto {
+            continue;
+        }
+        if h.human && h.finished.is_none() && !local_auto {
+            h.rubber = 1.0;
+            continue;
+        }
+        let h = &mut *h;
+        let wsq = h.weight().sqrt();
+        let skinny = h.weight() <= BRIDGE_LIMIT;
+        let b = &mut h.brain;
+        b.timer -= dt;
+        if b.timer <= 0.0 {
+            b.lane_target = rng.gen_range(-hw * 0.6..hw * 0.6);
+            b.timer = rng.gen_range(1.5..4.0);
+        }
+        b.lane += (b.lane_target - b.lane) * dt * 0.8;
+        let (along, lat) = track.project(h.pos, h.idx);
+        let s_main = track.cum[h.idx] + along;
+        // Shortcuts: once per lap, decide whether this build should take the one coming up.
+        if h.on.is_none() {
+            for (bi, br) in track.branches.iter().enumerate() {
+                let to_mouth = br.s_a - s_main;
+                if (0.0..160.0).contains(&to_mouth) && b.shortcut_lap != (h.lap, bi as i32) {
+                    b.shortcut_lap = (h.lap, bi as i32);
+                    let suits = match br.kind {
+                        Shortcut::GoatTrail => skinny && h.buffalo_t <= 0.0,
+                        Shortcut::Highway => h.stats.top_speed >= 27.0,
+                    };
+                    b.take = (suits && rng.gen_bool(0.7)).then_some(bi);
+                }
+            }
+        }
+        let on_br = h.on.map(|bi| &track.branches[bi]);
+        let s_br0 = on_br.map(|br| br.cum[h.bidx] + br.project(h.pos, h.bidx).0).unwrap_or(0.0);
+        let path_at = |d: f32| -> (Vec2, Vec2) {
+            match on_br {
+                Some(br) => {
+                    let s = s_br0 + d;
+                    if s <= br.len {
+                        br.point_at(s)
+                    } else {
+                        track.point_at(br.s_b + (s - br.len))
+                    }
+                }
+                None => track.point_at(s_main + d),
+            }
+        };
+        // Heading for a shortcut mouth: aim off the side of the track into the gap.
+        let mut lane_now = b.lane;
+        if let (None, Some(bi)) = (h.on, b.take) {
+            let br = &track.branches[bi];
+            let to_mouth = br.s_a - s_main;
+            if (-(2.0 * br.half_w + 6.0)..90.0).contains(&to_mouth) {
+                lane_now = br.side * (hw + 10.0);
+            }
+        }
+        if on_br.is_some() {
+            lane_now = 0.0;
+        } else if lat.abs() > hw * 0.55 && lane_now.abs() <= hw {
+            // Fences hurt now: drift back toward the middle when running wide.
+            b.lane = b.lane * 0.9 + lat * 0.1 - lat.signum() * hw * 0.1;
+            b.lane_target = b.lane_target.clamp(-hw * 0.3, hw * 0.3);
+            lane_now = b.lane;
+        }
+        let look = 8.0 + h.speed.abs() * if on_br.is_some() { 0.25 } else { 0.45 };
+        let (p, t) = path_at(look);
+        let target = p + normal(t) * lane_now;
+        let desired = heading_of(target - h.pos);
+        let diff = wrap(desired - h.heading);
+        let mut steer = (-diff * 2.5).clamp(-1.0, 1.0);
+        if h.blind_t > 0.0 {
+            steer += (race.time * 6.0 + b.seed).sin() * 0.9;
+        }
+        // Brake for corners: how fast can this horse turn vs. how much the track bends in the next second?
+        let st = h.stats;
+        let turn_rate = st.handling * (1.0 - 0.35 * (h.speed.abs() / (70.0 * PACE)).clamp(0.0, 1.0)) / wsq * if h.drifting { 1.7 } else { 1.0 } * if h.rocket_t > 0.0 { 0.65 } else { 1.0 } * if h.buffalo_t > 0.0 { 0.8 } else { 1.0 };
+        // For each bend in the next ~2 s: the fastest we can be going now and still brake down to its corner speed.
+        let mut v_allow = f32::MAX;
+        for k in 0..10 {
+            let d = 3.0 + k as f32 * (h.speed.abs() * 0.22).max(5.0);
+            let (_, ta) = path_at(d);
+            let (_, tb) = path_at(d + 10.0);
+            let curv = wrap(heading_of(tb) - heading_of(ta)).abs() / 10.0;
+            let safe = turn_rate * 0.85 / curv.max(1e-4);
+            v_allow = v_allow.min((safe * safe + 2.0 * BRAKE_DECEL * 0.8 * d).sqrt());
+        }
+        let over = h.speed - v_allow;
+        let throttle = if over > 4.0 { -1.0 } else if over > 0.0 || (diff.abs() > 0.45 && h.speed > 30.0) { 0.0 } else { 1.0 };
+        let mut c = Control { throttle, steer: steer.clamp(-1.0, 1.0), ..default() };
+        // AI: poop bombs and flies get used when someone is ahead
+        let rival_ahead = progs.iter().any(|&o| {
+            let g = o - h.progress;
+            g > 8.0 && g < 60.0
+        });
+        // Drift through bends: start on a sharp corner, hold while still turning.
+        c.drift = on_br.is_none() && h.speed > 28.0 && lat.abs() < hw * 0.5 && (diff.abs() > 0.2 || (h.drifting && diff.abs() > 0.06));
+        // Hurdles: jump so the peak lands on the hurdle, give or take this horse's timing error.
+        let here = h.progress.rem_euclid(track.len);
+        let lead = h.speed.max(5.0) * JUMP_TIME * 0.5 + b.jump_bias;
+        let cow_ahead = cow_pos.iter().any(|cp| {
+            let rel = *cp - h.pos;
+            let ahead = rel.dot(fwd(h.move_h));
+            let side = rel.dot(normal(fwd(h.move_h))).abs();
+            ahead > 0.0 && ahead < lead && side < COW_R + 1.0
+        });
+        if h.jump_t <= 0.0 && h.trap_t <= 0.0 && (cow_ahead || rows.iter().any(|&s| {
+            let d = (s - here).rem_euclid(track.len);
+            d > 0.0 && d < lead
+        })) {
+            c.jump = true;
+            if auto_log() && h.human {
+                println!("[horse] ai jump: {} speed={:.1} lead={:.1} trap={:.2} fall={:.2} jt={:.2}", h.name, h.speed, lead, h.trap_t, h.fall_t, h.jump_t);
+            }
+            b.jump_bias = rng.gen_range(-1.0..1.0) * h.speed.max(5.0) * JUMP_TIME * 0.28;
+        }
+        c.spur = h.spur_n > 0 && h.spur_t < 0.9 && rng.gen::<f32>() < dt * if over < -10.0 { 2.0 } else { 0.35 };
+        // Carrot boost: dangle it in bursts once the energy bar is healthy.
+        if !b.nitro_hold && h.energy > 45.0 && rng.gen::<f32>() < dt * if over < -10.0 { 1.2 } else { 0.5 } {
+            b.nitro_hold = true;
+        }
+        if h.energy < 8.0 {
+            b.nitro_hold = false;
+        }
+        c.nitrous = b.nitro_hold;
+        if let Some(item) = h.item {
+            b.item_timer -= dt;
+            if b.item_timer <= 0.0 {
+                c.use_item = match item {
+                    Item::PoopBomb => rival_ahead && rng.gen::<f32>() < dt * 3.0,
+                    Item::Leprechaun => true,
+                    Item::Lasso => rival_ahead,
+                    Item::Tornado => rival_ahead || rng.gen::<f32>() < dt * 0.3,
+                    Item::Haybale => progs.iter().any(|&o| {
+                        let g = h.progress - o;
+                        g > 4.0 && g < 30.0
+                    }) || rng.gen::<f32>() < dt * 0.15,
+                    Item::Stampede | Item::Pigeon | Item::Moonshine | Item::GhostPepper(_) | Item::MuleCurse => true,
+                    Item::Ram => rival_ahead || rng.gen::<f32>() < dt * 0.5,
+                    Item::FlySwarm => rival_ahead || rng.gen::<f32>() < dt * 0.3,
+                    Item::BearTrap => progs.iter().any(|&o| {
+                        let g = h.progress - o;
+                        g > 5.0 && g < 35.0
+                    }) || rng.gen::<f32>() < dt * 0.1,
+                    _ => rng.gen::<f32>() < dt * 0.6,
+                };
+                if c.use_item {
+                    b.item_timer = rng.gen_range(0.5..2.0);
+                }
+            }
+        }
+        c.buffalo = h.buffalo_cd <= 0.0 && rng.gen::<f32>() < dt * 0.2;
+        c.shoot = h.gun_cd <= 0.0
+            && rng.gen::<f32>() < dt * 1.5
+            && others.iter().any(|(p, down)| {
+                let d = *p - h.pos;
+                let (lo, hi, cone) = match h.stats.weapon {
+                    1 => (1.0, 22.0, 0.4),
+                    2 => (0.5, 4.0, 1.6),
+                    _ => (2.0, 45.0, 0.3),
+                };
+                !*down && d.length() > lo && d.length() < hi && wrap(heading_of(d) - h.heading).abs() < cone
+            });
+        c.kick = h.stats.kick_recharge > 0.0
+            && h.kick_cd <= 0.0
+            && progs.iter().any(|&o| {
+                let g = h.progress - o;
+                g > 1.0 && g < 9.0
+            });
+        if race.started && h.speed.abs() < 3.0 && h.trap_t <= 0.0 && h.fall_t <= 0.0 {
+            b.stuck += dt;
+            if b.stuck > 2.5 {
+                c.reset = true;
+            }
+        } else {
+            b.stuck = 0.0;
+        }
+        h.ctl = c;
+        h.rubber = if h.human {
+            1.0
+        } else {
+            let gap = player_prog - h.progress;
+            // Ease off hard when ahead of the human; only a gentle push when behind.
+            (1.0 + (gap / 350.0).clamp(-0.03, 0.08)) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn horse_physics(
+    mut commands: Commands,
+    time: Res<Time>,
+    track: Res<Track>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut shake: ResMut<CamShake>,
+    mut q: Query<(Entity, &mut Horse)>,
+    mut uses: ResMut<crate::items::ItemUses>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let n = track.n() as i32;
+    let mut rng = rand::thread_rng();
+    let mut finished_count = q.iter().filter(|(_, h)| h.finished.is_some()).count();
+    for (e, mut h) in &mut q {
+        let h = &mut *h;
+        let st = h.stats;
+        let ctl = h.ctl;
+        h.kick_now = false;
+        h.kick_anim = (h.kick_anim - dt * 3.0).max(0.0);
+        h.shoot_anim = (h.shoot_anim - dt * 2.5).max(0.0);
+        h.fire_now = false;
+        h.swarm_now = false;
+        h.poop_now = false;
+        if race.started {
+            h.gun_cd = (h.gun_cd - dt).max(0.0);
+        }
+        if race.started && h.fall_t <= 0.0 && ctl.shoot {
+            if h.gun_cd <= 0.0 && h.trap_t <= 0.0 {
+                h.gun_cd = reload_time(st.weapon);
+                h.fire_now = true;
+                h.shoot_anim = 1.0;
+                if h.human {
+                    shake.add(h.slot, 0.5);
+                }
+            } else if h.human && h.gun_cd > 0.0 {
+                callout.say_to(h.slot, 
+                    pick(&["still reloading (it's a flintlock)", "*pours powder* *tamps* *tamps*", "patience, it's 1780"]),
+                    WHITE,
+                    0.8,
+                );
+            }
+        }
+        if !race.started {
+            continue;
+        }
+        for t in [
+            &mut h.spur_t,
+            &mut h.spur_cd,
+            &mut h.fart_t,
+            &mut h.pad_t,
+            &mut h.rocket_t,
+            &mut h.blind_t,
+            &mut h.trap_t,
+            &mut h.invuln_t,
+            &mut h.hit_cd,
+            &mut h.wall_cd,
+            &mut h.jump_t,
+            &mut h.lep_t,
+            &mut h.buffalo_t,
+            &mut h.buffalo_cd,
+            &mut h.kick_cd,
+            &mut h.flies_t,
+            &mut h.spin_t,
+            &mut h.drunk_t,
+            &mut h.mule_t,
+        ] {
+            *t = (*t - dt).max(0.0);
+        }
+        // Leprechaun is a catch-up ride, not a win button: in the top 3 it starts winding down.
+        if h.lep_t > LEP_TOP3_GRACE && h.place <= 3 {
+            h.lep_t = LEP_TOP3_GRACE;
+            h.invuln_t = h.invuln_t.min(LEP_TOP3_GRACE);
+            if h.human {
+                callout.say_to(h.slot, "the leprechaun is getting tired...", GREEN, 1.2);
+            }
+        }
+
+        if h.fall_t > 0.0 {
+            h.fall_t -= dt;
+            h.speed *= (1.0 - 2.5 * dt).max(0.0);
+            if h.fall_t <= 0.0 {
+                h.fall_t = 0.0;
+                h.health = st.max_health * 0.6;
+                reset_to_track(h, &track);
+                if h.human {
+                    callout.say_to(h.slot, "back on the horse! (literally)", WHITE, 1.2);
+                }
+            }
+        } else {
+            if ctl.reset {
+                reset_to_track(h, &track);
+            }
+            let was_full = h.energy >= st.max_energy;
+            h.energy = (h.energy + st.energy_regen / st.rider_weight * dt).min(st.max_energy);
+            if h.human && !was_full && h.energy >= st.max_energy && !ctl.nitrous {
+                callout.say_to(h.slot, "CARROT 100% CHARGED  [SHIFT]", Color::srgb(1.0, 0.6, 0.15), 1.1);
+            }
+            h.health = (h.health + st.health_regen * dt).min(st.max_health);
+
+            // ---- jump (hurdles)
+            if ctl.jump && h.jump_t <= 0.0 && h.trap_t <= 0.0 {
+                h.jump_t = JUMP_TIME;
+            }
+
+            // ---- spurs: a bank of charges that refill one at a time; no harm to the horse.
+            if h.spur_n < st.spur_max && h.spur_cd <= 0.0 {
+                h.spur_n += 1;
+                if h.spur_n < st.spur_max {
+                    h.spur_cd = st.spur_cooldown;
+                } else if h.human {
+                    callout.say_to(h.slot, "SPURS 100% CHARGED  [V]", GOLD, 1.1);
+                }
+            }
+            if ctl.spur && h.spur_n == 0 && h.human {
+                callout.say_to(h.slot, format!("out of spurs ({:.1}s)", h.spur_cd), WHITE, 0.6);
+            }
+            // A short gap between kicks so a stack doesn't vanish on one key-mash frame.
+            if ctl.spur && h.spur_n > 0 && h.spur_t < 1.15 {
+                let chain = h.spur_t > 0.0;
+                if h.spur_n == st.spur_max {
+                    h.spur_cd = st.spur_cooldown;
+                }
+                h.spur_n -= 1;
+                h.spur_t = 1.4;
+                h.speed += if chain { 9.5 } else { 8.0 } * st.spur_power * PACE;
+                spur_fx(&mut commands, &fx, &ma, h.pos, h.heading);
+                if h.human {
+                    shake.add(h.slot, if chain { 0.4 } else { 0.25 });
+                    callout.say_to(h.slot,
+                        if chain {
+                            pick(&["DOUBLE SPUR!", "YEEHAW YEEHAW!", "HYAH! HYAH!", "GIDDY UP AGAIN!"])
+                        } else {
+                            pick(&["YEEHAW!", "GIDDY UP!", "SPUR'D!", "HYAH!", "*jingle jingle*"])
+                        },
+                        GOLD,
+                        0.8,
+                    );
+                }
+            }
+
+            // ---- abilities
+            if ctl.buffalo && h.buffalo_cd <= 0.0 && h.fall_t <= 0.0 {
+                h.buffalo_t = st.buffalo_time;
+                h.buffalo_cd = st.buffalo_recharge;
+                h.speed += 6.0 * PACE;
+                debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.5), 14, 8.0);
+                if h.human {
+                    shake.add(h.slot, 0.8);
+                    callout.say_to(h.slot, "CAPE BUFFALO MODE: PLOW EVERYTHING", RED, 1.8);
+                } else {
+                    feed.push(format!("{} has become a CAPE BUFFALO. run.", h.name));
+                }
+            }
+            if ctl.kick && st.kick_recharge > 0.0 && h.kick_cd <= 0.0 {
+                h.kick_cd = st.kick_recharge;
+                h.kick_now = true;
+                h.kick_anim = 1.0;
+                if h.human {
+                    callout.say_to(h.slot, "MULE KICK!", GOLD, 1.0);
+                }
+            }
+
+            // ---- items
+            if ctl.use_item {
+                if let Some(item) = h.item.take() {
+                    match item {
+                        Item::BearTrap => {
+                            let p = h.pos - fwd(h.heading) * (2.5 + st.scale);
+                            let id = race.alloc_id();
+                            spawn_trap(&mut commands, &fx, &ma, id, e, p);
+                            if h.human {
+                                callout.say_to(h.slot, "bear trap deployed (no bears were harmed)", WHITE, 1.0);
+                            }
+                        }
+                        Item::BeanCan => eat(PickupKind::Beans, h, e, &mut commands, &fx, &ma, &mut callout, &mut shake),
+                        Item::FlySwarm => {
+                            h.swarm_now = true;
+                            if h.human {
+                                callout.say_to(h.slot, "JAR OF FLIES: opened. everyone else: BZZZZZZ", GREEN, 1.4);
+                            } else {
+                                feed.push(format!("{} released the flies", h.name));
+                            }
+                        }
+                        Item::PoopBomb => {
+                            h.poop_now = true;
+                            h.kick_anim = 1.0;
+                            if h.human {
+                                callout.say_to(h.slot, pick(&["EXPLOSIVE POOP: LAUNCHED", "FIRE IN THE HOLE (literally)", "*plop* ...*fwoosh*"]), Color::srgb(0.8, 0.5, 0.2), 1.2);
+                            }
+                        }
+                        Item::Leprechaun => {
+                            h.lep_t = LEP_TIME;
+                            h.invuln_t = h.invuln_t.max(LEP_TIME);
+                            h.speed += 20.0 * PACE;
+                            h.trap_t = 0.0;
+                            if h.human {
+                                shake.add(h.slot, 1.0);
+                                callout.say_to(h.slot, "A DANCING LEPRECHAUN!! hold onto your hat (it drives now)", GREEN, 2.0);
+                            } else {
+                                feed.push(format!("{} summoned a dancing leprechaun. RUN.", h.name));
+                            }
+                        }
+                        Item::GoldenCarrot => {
+                            h.energy = st.max_energy;
+                            h.health = (h.health + 40.0).min(st.max_health);
+                            if h.human {
+                                callout.say_to(h.slot, "GOLDEN CARROT: horse feels legally invincible", GOLD, 1.4);
+                            }
+                        }
+                        other => uses.0.push((e, other)),
+                    }
+                }
+            }
+
+            // ---- carrot on a stick (hold Shift): the horse chases it, burning energy fast.
+            let can_start = h.nitrous_on || h.energy >= CARROT_MIN;
+            h.nitrous_on = ctl.nitrous && can_start && h.energy > 0.0 && h.trap_t <= 0.0 && h.spin_t <= 0.0;
+            if h.nitrous_on {
+                h.energy = (h.energy - CARROT_DRAIN * dt).max(0.0);
+                if h.human && h.energy <= 0.0 {
+                    callout.say_to(h.slot, pick(&["horse ate the carrot", "*CHOMP* (carrot gone)", "out of carrot"]), WHITE, 0.8);
+                }
+            }
+        }
+
+        // ---- speed
+        let mut cap = st.top_speed * h.rubber;
+        if h.spur_t > 0.0 {
+            cap += 11.0 * st.spur_power;
+        }
+        if h.nitrous_on {
+            cap += CARROT_BONUS;
+        }
+        if h.fart_t > 0.0 {
+            cap += 18.0;
+        }
+        if h.pad_t > 0.0 {
+            cap += 14.0;
+        }
+        if h.rocket_t > 0.0 {
+            cap += 48.0;
+        }
+        if h.buffalo_t > 0.0 {
+            cap += 6.0;
+        }
+        if h.lep_t > 0.0 {
+            cap += LEP_BONUS;
+        }
+        if h.drunk_t > 0.0 {
+            cap += 30.0;
+        }
+        if h.health < st.max_health * 0.25 {
+            cap *= 0.9;
+        }
+        if h.mule_t > 0.0 {
+            cap = cap.min(st.top_speed * 0.62);
+        }
+        cap *= PACE;
+        // Hit by a trap / kick / shot / poop: slowed hard for a moment, never fully stopped.
+        let slowed = h.trap_t > 0.0;
+        if slowed {
+            cap *= 0.5;
+        }
+        let boosting = h.drunk_t > 0.0 || h.lep_t > 0.0 || h.spur_t > 0.0 || h.nitrous_on || h.fart_t > 0.0 || h.pad_t > 0.0 || h.rocket_t > 0.0;
+        let throttle = if h.rocket_t > 0.0 || h.lep_t > 0.0 { 1.0 } else { ctl.throttle };
+        if h.rocket_t > 0.0 {
+            h.fat_extra = (h.fat_extra - 0.06 * dt).max(0.0);
+        }
+        let w = h.weight();
+        if h.fall_t <= 0.0 {
+            if throttle > 0.0 {
+                let target = cap * throttle;
+                if h.speed < target {
+                    // Hills change how fast you pick up speed, not your top speed:
+                    // climbing is a slog, running downhill you fly up to speed.
+                    let fh = fwd(h.heading);
+                    let grade = if h.jump_t > 0.0 { 0.0 } else { (ground(h.pos + fh * 2.0) - ground(h.pos - fh * 2.0)) / 4.0 };
+                    let hill = (1.0 - grade * 6.0).clamp(0.3, 2.2);
+                    h.speed += st.accel * PACE / w.powf(0.8) * if boosting { 3.0 } else { 1.0 } * hill * dt;
+                    h.speed = h.speed.min(target);
+                } else {
+                    h.speed = (h.speed - if slowed { 40.0 } else { 14.0 } * dt).max(target);
+                }
+            } else if throttle < 0.0 {
+                h.speed = (h.speed - BRAKE_DECEL * dt).max(-6.0);
+            } else {
+                let s = h.speed.signum();
+                h.speed = (h.speed.abs() - 8.0 * dt).max(0.0) * s;
+            }
+
+
+            // ---- steering
+            let mut turn = st.handling * (1.0 - 0.35 * (h.speed.abs() / (70.0 * PACE)).clamp(0.0, 1.0));
+            turn /= w.sqrt();
+            if h.rocket_t > 0.0 {
+                turn *= 0.65;
+            }
+            if h.buffalo_t > 0.0 {
+                turn *= 0.8;
+            }
+            // ---- drift: hold to slide, release for a mini-boost scaled by drift time
+            let can_drift = ctl.drift && h.speed > 18.0 && h.trap_t <= 0.0 && h.rocket_t <= 0.0;
+            if can_drift && !h.drifting && ctl.steer != 0.0 {
+                h.drifting = true;
+                h.drift_dir = ctl.steer.signum();
+                h.drift_t = 0.0;
+            }
+            if h.drifting && !can_drift {
+                h.drifting = false;
+                // Mario Kart style: the longer you hold, the bigger the tier (blue, orange, purple).
+                let tier = drift_tier(h.drift_t);
+                if tier > 0 {
+                    let (kick, pad, msg) = match tier {
+                        1 => (9.0, 0.8, "DIRT DRIFT BOOST"),
+                        2 => (14.0, 1.25, "ROCK DRIFT BOOST!"),
+                        _ => (20.0, 1.8, "LAVA DRIFT BOOST!! (hooves on fire)"),
+                    };
+                    h.speed += kick * PACE;
+                    h.pad_t = h.pad_t.max(pad);
+                    if h.human {
+                        shake.add(h.slot, 0.2 + 0.2 * tier as f32);
+                        callout.say_to(h.slot, msg, drift_color(tier), 0.9);
+                    }
+                }
+                h.drift_t = 0.0;
+            }
+            let steer = if h.drifting {
+                h.drift_t += dt;
+                h.speed -= 3.0 * dt;
+                // Steer into the drift to pivot hard (tight hairpins); counter-steer to widen it.
+                turn *= 1.7;
+                (h.drift_dir * 0.45 + ctl.steer * 0.85).clamp(-1.5, 1.5)
+            } else {
+                ctl.steer
+            };
+            let dir = if h.speed >= 0.0 { 1.0 } else { -1.0 };
+            let grip = ((h.speed.abs() + 2.0) / 8.0).min(1.0);
+            h.heading -= steer * turn * dt * dir * grip;
+        }
+
+        // Leprechaun: on rails. It knows the way (it's magic).
+        if h.lep_t > 0.0 && h.fall_t <= 0.0 {
+            let (al, _) = track.project(h.pos, h.idx);
+            let (p, _) = track.point_at(track.cum[h.idx] + al + 12.0 + h.speed.abs() * 0.15);
+            let want = heading_of(p - h.pos);
+            h.heading += wrap(want - h.heading) * (10.0 * dt).min(1.0);
+            h.move_h = h.heading;
+            h.drifting = false;
+        }
+        // Travel direction chases the facing direction: instantly with grip, lazily mid-drift.
+        let grip_rate = if h.drifting { 2.5 } else { 14.0 };
+        let slip = wrap(h.heading - h.move_h);
+        h.move_h += slip * (grip_rate * dt).min(1.0);
+        let slip = wrap(h.heading - h.move_h).clamp(-0.7, 0.7);
+        h.move_h = h.heading - slip;
+        let f = fwd(h.move_h);
+        h.pos += f * h.speed * dt;
+
+        // ---- track (main loop or a shortcut)
+        let mut contact: Option<(f32, f32, Vec2, Vec2)> = None; // (lat, lim, normal, tangent) of the path we're on
+        let mut along_main = 0.0;
+        let ni = if let Some(bi) = h.on {
+            let br = &track.branches[bi];
+            let k = br.nearest(h.pos, h.bidx);
+            h.bidx = k;
+            let (al, lat) = br.project(h.pos, k);
+            let s_br = br.cum[k] + al;
+            contact = Some((lat, br.half_w - 0.9 * st.scale, normal(br.tan[k]), br.tan[k]));
+            // the rickety bridge: skinny horses only
+            if br.kind == Shortcut::GoatTrail && !h.bridge_done && s_br > br.len * 0.48 && h.fall_t <= 0.0 {
+                h.bridge_done = true;
+                let w = h.weight() + if h.buffalo_t > 0.0 { 2.0 } else { 0.0 };
+                if w > BRIDGE_LIMIT {
+                    if h.human {
+                        callout.say_to(h.slot, format!("THE BRIDGE BROKE. (limit {:.1}, your horse: {:.1})", BRIDGE_LIMIT, w), RED, 2.6);
+                    } else {
+                        feed.push(format!("{} broke the goat trail bridge. Too much horse.", h.name));
+                    }
+                    debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 0.5), 18, 9.0);
+                    knock_down(h, &mut race, &mut callout, &mut feed);
+                } else if h.human {
+                    callout.say_to(h.slot, "bridge holds. (barely)", GOLD, 1.0);
+                }
+            }
+            let ms = br.main_s(s_br, track.len);
+            if k + 2 >= br.n() {
+                // out the far end: back on the main track
+                h.on = None;
+                track.nearest(h.pos, track.cum.partition_point(|&c| c <= br.s_b).min(track.n() - 1))
+            } else {
+                along_main = 0.0;
+                track.cum.partition_point(|&c| c <= ms).saturating_sub(1)
+            }
+        } else {
+            track.nearest(h.pos, h.idx)
+        };
+        let delta = ni as i32 - h.idx as i32;
+        if delta < -n / 2 {
+            h.lap += 1;
+            if h.human && h.lap < LAPS && h.lap > 0 {
+                callout.say_to(h.slot, 
+                    if h.lap == LAPS - 1 { "FINAL LAP! (spur responsibly)".to_string() } else { format!("LAP {} / {}", h.lap + 1, LAPS) },
+                    WHITE,
+                    1.5,
+                );
+            }
+        } else if delta > n / 2 {
+            h.lap -= 1;
+        }
+        h.idx = ni;
+        let (mut along, mut lat, mut lim, mut nn, mut tan_here) = {
+            let (a, l) = track.project(h.pos, ni);
+            (a, l, track.half_w - 0.9 * st.scale, normal(track.tan[ni]), track.tan[ni])
+        };
+        if let (Some((bl, blim, bn, bt)), Some(_)) = (contact, h.on) {
+            lat = bl;
+            lim = blim;
+            nn = bn;
+            tan_here = bt;
+            along = along_main;
+        } else if lat.abs() > lim && h.fall_t <= 0.0 {
+            // Off the edge into a shortcut mouth? Take it.
+            let s_here = track.cum[ni] + along;
+            if let Some(bi) = track.branch_mouth(s_here, lat.signum()) {
+                let br = &track.branches[bi];
+                if (s_here - br.s_a).abs() < 2.0 * br.half_w + 10.0 {
+                    h.on = Some(bi);
+                    h.bidx = br.nearest(h.pos, 0);
+                    if auto_log() {
+                        println!("[horse] {} took the {}", h.name, br.kind.name());
+                    }
+                    h.bridge_done = false;
+                    if h.human {
+                        callout.say_to(h.slot, format!("{}: {}", br.kind.name(), br.kind.blurb()), GOLD, 2.2);
+                    }
+                    let (_, bl) = br.project(h.pos, h.bidx);
+                    lat = bl;
+                    lim = br.half_w - 0.9 * st.scale;
+                    nn = normal(br.tan[h.bidx]);
+                    tan_here = br.tan[h.bidx];
+                } else {
+                    // the exit mouth: open fence, but it's one-way, so keep the rail
+                }
+            }
+        }
+        let _ = &tan_here;
+        if lat.abs() > lim {
+            h.pos -= nn * (lat - lat.signum() * lim);
+            // ---- wall crash: how fast we were going INTO the rail. Glancing scrapes just slow you;
+            // hitting it square hurts a lot, and a big enough hit throws you off (fall + reset to track).
+            let into = (f.dot(nn * lat.signum()) * h.speed).max(0.0);
+            let steep = wrap(heading_of(f) - heading_of(tan_here)).abs().min(PI - wrap(heading_of(f) - heading_of(tan_here)).abs()) > WALL_GLANCE;
+            if steep && into > WALL_CRASH_MIN && h.wall_cd <= 0.0 && h.fall_t <= 0.0 && h.invuln_t <= 0.0 {
+                h.wall_cd = 0.8;
+                let armour = if h.buffalo_t > 0.0 { 0.4 } else { 1.0 };
+                // AI rivals get crash assist (like every kart racer): less damage, no instant wipeouts.
+                let assist = if h.human { 1.0 } else { 0.3 };
+                let dmg = ((into - WALL_CRASH_MIN) * 3.2 + 8.0).min(140.0) * st.wall_damage * armour * assist;
+                h.health -= dmg;
+                h.speed *= (1.0 - 0.9 * into / h.speed.abs().max(1.0)).clamp(0.2, 0.9);
+                debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.0), 6 + (into as usize).min(20), 4.0 + into * 0.3);
+                let wipeout = h.health <= 0.0 || (h.human && into * armour > WALL_WIPEOUT / st.wall_damage.max(0.3));
+                if h.human {
+                    shake.add(h.slot, (0.4 + into * 0.04).min(1.6));
+                    if !wipeout {
+                        callout.say_to(h.slot, format!("{}  -{:.0}", pick(&["WALL!", "CRUNCH!", "THE FENCE WON", "OOF. FENCE.", "*rail noises*"]), dmg), RED, 1.0);
+                    }
+                }
+                if auto_log() {
+                    println!("[horse] wall hit: {} into={:.1} dmg={:.0} wipeout={} speed={:.1} lat={:.1} lim={:.1} ang={:.2} idx={} drift={} hp={:.0}", h.name, into, dmg, wipeout, h.speed, lat, lim, wrap(heading_of(f) - heading_of(tan_here)), ni, h.drifting, h.health);
+                }
+                if wipeout {
+                    knock_down(h, &mut race, &mut callout, &mut feed);
+                    if h.human {
+                        callout.say_to(h.slot, pick(&["WIPEOUT! horse vs fence: fence wins", "you hugged the wall too hard", "CRASHED. walls are not shortcuts."]), RED, 2.4);
+                    } else {
+                        feed.push(format!("{} ate the fence", h.name));
+                    }
+                }
+            }
+            // Scraping the rail costs real speed: clean lines win races.
+            h.speed *= (1.0 - 4.5 * dt).max(0.0);
+            let t = tan_here;
+            let th = if f.dot(t) >= 0.0 { heading_of(t) } else { heading_of(-t) };
+            h.heading += wrap(th - h.heading) * (3.0 * dt).min(1.0);
+            h.move_h += wrap(th - h.move_h) * (3.0 * dt).min(1.0);
+            if h.human && h.speed > 15.0 {
+                shake.add(h.slot, 0.6 * dt);
+                if rng.gen::<f32>() < dt * 2.0 {
+                    debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.0), 3, 5.0);
+                }
+            }
+        }
+        // Heads-up for upcoming shortcuts.
+        if h.human && h.on.is_none() {
+            let s_here = track.cum[ni];
+            for (bi, br) in track.branches.iter().enumerate() {
+                let d = br.s_a - s_here;
+                if (60.0..170.0).contains(&d) && h.warned != (h.lap, bi as i32) {
+                    h.warned = (h.lap, bi as i32);
+                    let dir = if br.side > 0.0 { "LEFT" } else { "RIGHT" };
+                    callout.say_to(h.slot, format!("{} AHEAD ON THE {}: {}", br.kind.name(), dir, br.kind.blurb()), GOLD, 2.2);
+                }
+            }
+        }
+        h.progress = match h.on {
+            Some(bi) => {
+                let br = &track.branches[bi];
+                h.lap as f32 * track.len + br.main_s(br.cum[h.bidx] + br.project(h.pos, h.bidx).0, track.len)
+            }
+            None => h.lap as f32 * track.len + track.cum[ni] + along,
+        };
+
+        if h.finished.is_none() && h.lap >= LAPS {
+            h.finished = Some(race.time);
+            finished_count += 1;
+            if h.human {
+                let msg = match finished_count {
+                    1 => "1st!!! glue factory: postponed",
+                    2 => "2nd! a respectable amount of horse",
+                    3 => "3rd! bronze is just brown gold",
+                    6 => "last... the glue factory called",
+                    _ => "finished! the horse would like to sit down",
+                };
+                callout.say_to(h.slot, format!("FINISH - {msg}"), GOLD, 4.0);
+            } else {
+                feed.push(format!("{} finished {}", h.name, ordinal(finished_count)));
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eat(
+    kind: PickupKind,
+    h: &mut Horse,
+    e: Entity,
+    commands: &mut Commands,
+    fx: &FxAssets,
+    ma: &ModelAssets,
+    callout: &mut Callout,
+    shake: &mut CamShake,
+) {
+    let p = h.human;
+    match kind {
+        PickupKind::Beans => {
+            h.fart_t = 1.2;
+            h.speed += 14.0 * PACE * h.stats.fart_scale;
+            let at = h.pos - fwd(h.heading) * 3.0;
+            spawn_cloud(commands, fx, ma, e, at, 4.5 * h.stats.fart_scale, 5.0, 2.8);
+            if p {
+                shake.add(h.slot, 0.6);
+                callout.say_to(h.slot, pick(&["BEAN BLAST!  *pfffrrrrrt*", "FART-ASSISTED ACCELERATION", "beans beans the magical fruit"]), GREEN, 1.3);
+            }
+        }
+
+        PickupKind::Carrot => {
+            h.energy = h.stats.max_energy;
+            h.health = (h.health + 20.0).min(h.stats.max_health);
+            if p {
+                callout.say_to(h.slot, "carrot! +energy +health", GOLD, 0.9);
+            }
+        }
+        _ => {}
+    }
+    // You are what you eat. Beans mostly leave as gas, burritos stay.
+    let gain = match kind {
+        PickupKind::Beans => 0.01,
+        PickupKind::Corn => 0.02,
+        PickupKind::Burrito => 0.08,
+        PickupKind::Cabbage => 0.03,
+        PickupKind::Carrot => -0.02,
+        _ => 0.0,
+    };
+    h.fat_extra = (h.fat_extra + gain).clamp(0.0, 0.6);
+}
+
+fn horse_collisions(
+    mut commands: Commands,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut shake: ResMut<CamShake>,
+    mut q: Query<(Entity, &mut Horse)>,
+) {
+    // Mule kicks
+    let kickers: Vec<(Entity, Vec2, f32, String, bool)> = q
+        .iter()
+        .filter(|(_, h)| h.kick_now)
+        .map(|(e, h)| (e, h.pos, h.progress, h.name.clone(), h.human))
+        .collect();
+    for (ke, kp, kprog, kname, kplayer) in &kickers {
+        for (_, mut h) in &mut q {
+            let gap = kprog - h.progress;
+            if gap > 0.5 && gap < 12.0 && h.pos.distance(*kp) < 12.0 && h.fall_t <= 0.0 {
+                h.speed *= 0.45;
+                h.trap_t = 0.8;
+                h.tag_hit(Some(*ke));
+                h.health -= 12.0 * h.stats.armor[1];
+                debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 2.0), 8, 9.0);
+                if h.human {
+                    shake.add(h.slot, 1.0);
+                    callout.say_to(h.slot, format!("{kname} MULE KICKED YOU"), RED, 1.5);
+                } else if *kplayer {
+                    feed.push(format!("{kname} kicked {} into next week", h.name));
+                }
+                if h.health <= 0.0 {
+                    knock_down(&mut h, &mut race, &mut callout, &mut feed);
+                }
+            }
+        }
+    }
+
+    // Bumping + buffalo plowing
+    let mut combos = q.iter_combinations_mut();
+    while let Some([(ea, mut a), (eb, mut b)]) = combos.fetch_next() {
+        if a.fall_t > 0.0 || b.fall_t > 0.0 {
+            continue;
+        }
+        let ra = 1.0 * a.stats.scale * if a.buffalo_t > 0.0 || a.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let rb = 1.0 * b.stats.scale * if b.buffalo_t > 0.0 || b.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let d = b.pos - a.pos;
+        let dist = d.length();
+        if dist >= ra + rb || dist < 1e-4 {
+            continue;
+        }
+        let nrm = d / dist;
+        let overlap = ra + rb - dist;
+        let (ab, bb) = (a.buffalo_t > 0.0 || a.lep_t > 0.0, b.buffalo_t > 0.0 || b.lep_t > 0.0);
+        if ab != bb {
+            let (plow, victim, pe) = if ab { (&mut a, &mut b, ea) } else { (&mut b, &mut a, eb) };
+            if victim.hit_cd <= 0.0 && victim.invuln_t <= 0.0 {
+                victim.hit_cd = 1.5;
+                victim.speed *= 0.5;
+                victim.trap_t = 0.7;
+                victim.tag_hit(Some(pe));
+                victim.health -= 15.0 * victim.stats.armor[1];
+                let side = if ab { nrm } else { -nrm };
+                victim.pos += side * 3.5;
+                debris_burst(&mut commands, &fx, &ma, gv3(victim.pos, 2.0), 12, 10.0);
+                if victim.human {
+                    shake.add(victim.slot, 1.2);
+                    callout.say_to(victim.slot, format!("PLOWED by {} ({})", plow.name, if plow.lep_t > 0.0 { "a leprechaun" } else { "a buffalo" }), RED, 1.5);
+                } else if plow.human {
+                    shake.add(plow.slot, 0.5);
+                    callout.say_to(plow.slot, pick(&["PLOWED!", "OUTTA THE WAY", "BUFFALO'D", "moo? (aggressive)"]), RED, 0.9);
+                } else {
+                    feed.push(format!("{} got plowed by {}", victim.name, plow.name));
+                }
+                if victim.health <= 0.0 {
+                    knock_down(victim, &mut race, &mut callout, &mut feed);
+                }
+            }
+            continue;
+        }
+        a.pos -= nrm * overlap * 0.5;
+        b.pos += nrm * overlap * 0.5;
+        let avg = (a.speed + b.speed) * 0.5;
+        a.speed = a.speed * 0.9 + avg * 0.1;
+        b.speed = b.speed * 0.9 + avg * 0.1;
+        if overlap > 0.2 {
+            shake.add(a.slot, 0.15);
+            shake.add(b.slot, 0.15);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn interactions(
+    mut commands: Commands,
+    time: Res<Time>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut shake: ResMut<CamShake>,
+    mut horses: Query<(Entity, &mut Horse)>,
+    mut pickups: Query<(&mut Pickup, &mut Visibility)>,
+    mut traps: Query<(Entity, &mut Trap)>,
+    mut clouds: Query<&mut Cloud>,
+    mut sfx: ResMut<SfxQueue>,
+) {
+    let dt = time.delta_secs();
+    let mut credit: Vec<(Entity, u8)> = vec![];
+    let mut rng = rand::thread_rng();
+
+    for (mut pk, mut vis) in &mut pickups {
+        if !pk.active {
+            pk.respawn -= dt;
+            if pk.respawn <= 0.0 {
+                pk.active = true;
+                *vis = Visibility::Inherited;
+            }
+            continue;
+        }
+        for (e, mut h) in &mut horses {
+            if h.fall_t > 0.0 {
+                continue;
+            }
+            let r = if pk.kind == PickupKind::BoostPad { 2.8 } else { 1.4 + 0.7 * h.stats.scale };
+            if h.pos.distance(pk.pos) > r {
+                continue;
+            }
+            let h = &mut *h;
+            match pk.kind {
+                PickupKind::BoostPad => {
+                    if h.pad_t < 0.8 {
+                        h.speed += 12.0 * PACE;
+                        if h.human {
+                            shake.add(h.slot, 0.4);
+                            callout.say_to(h.slot, pick(&["BOOST!", "ZOOM", "YEEHAW (pad edition)"]), GOLD, 0.7);
+                        }
+                    }
+                    h.pad_t = 1.3;
+                }
+                PickupKind::ItemBox => {
+                    if h.item.is_none() {
+                        // Position-weighted: the further back, the bigger the toys.
+                        let it = crate::items::roll_item(h.place, &mut rng);
+                        h.item = Some(it);
+                        if h.human {
+                            callout.say_to(h.slot, format!("got: {}  [E]", it.label()), WHITE, 1.0);
+                        }
+                    }
+                }
+                k => eat(k, h, e, &mut commands, &fx, &ma, &mut callout, &mut shake),
+            }
+            if pk.kind != PickupKind::BoostPad {
+                pk.active = false;
+                pk.respawn = if pk.kind == PickupKind::ItemBox { 3.0 } else { 7.0 };
+                *vis = Visibility::Hidden;
+                break;
+            }
+        }
+    }
+
+    for (te, mut trap) in &mut traps {
+        trap.arm -= dt;
+        for (e, mut h) in &mut horses {
+            if h.fall_t > 0.0 || h.invuln_t > 0.0 || h.air() > 0.6 || (e == trap.owner && trap.arm > 0.0) {
+                continue;
+            }
+            if h.pos.distance(trap.pos) > 1.2 + 0.6 * h.stats.scale {
+                continue;
+            }
+            commands.entity(te).despawn();
+            sfx.0.push((Sfx::Snap, trap.pos));
+            let h = &mut *h;
+            if h.buffalo_t > 0.0 {
+                debris_burst(&mut commands, &fx, &ma, gv3(trap.pos, 0.5), 10, 7.0);
+                if h.human {
+                    callout.say_to(h.slot, "CRUNCH. buffalo ate the bear trap", GOLD, 1.0);
+                }
+                break;
+            }
+            h.trap_t = 0.9;
+            h.speed *= 0.6;
+            h.tag_hit(Some(trap.owner));
+            h.health -= 10.0 * h.stats.armor[1];
+            if e != trap.owner {
+                credit.push((trap.owner, 1));
+            }
+            feed.push(format!("{} got bear-trapped", h.name));
+            if h.human {
+                shake.add(h.slot, 1.0);
+                callout.say_to(h.slot, "SNAP!  bear trap. (no bears involved)", RED, 1.4);
+            }
+            if h.health <= 0.0 {
+                knock_down(h, &mut race, &mut callout, &mut feed);
+            }
+            break;
+        }
+    }
+
+    for mut c in &mut clouds {
+        for (e, mut h) in &mut horses {
+            if e == c.owner || h.buffalo_t > 0.0 || h.pos.distance(c.pos) > c.r + 0.8 {
+                continue;
+            }
+            if !c.hit.contains(&e) {
+                c.hit.push(e);
+                if c.blind >= 2.0 {
+                    credit.push((c.owner, 0));
+                    feed.push(format!("{} got farted on", h.name));
+                }
+            }
+            h.blind_t = h.blind_t.max(c.blind);
+        }
+    }
+    apply_credit(&mut horses, &credit);
+}
+
+/// Bonus-money bookkeeping per horse: 0 = fart on rival, 1 = trap sprung, 2 = shot/poop hit.
+fn apply_credit(horses: &mut Query<(Entity, &mut Horse)>, credit: &[(Entity, u8)]) {
+    for (owner, kind) in credit {
+        if let Ok((_, mut o)) = horses.get_mut(*owner) {
+            o.dealt[*kind as usize] += 1;
+        }
+    }
+}
+
+/// Who the flintlock would hit right now: nearest standing rival in a forward cone. Shared with the HUD crosshair.
+pub fn aim_target(me: Entity, pos: Vec2, heading: f32, targets: &[(Entity, Vec2, bool)]) -> Option<(Entity, Vec2)> {
+    let mut best: Option<(f32, Entity, Vec2)> = None;
+    for (te, tp, down) in targets {
+        if *te == me || *down {
+            continue;
+        }
+        let d = *tp - pos;
+        let dist = d.length();
+        if dist < 1.0 || dist > AIM_RANGE || wrap(heading_of(d) - heading).abs() > AIM_CONE {
+            continue;
+        }
+        if best.map_or(true, |(bd, _, _)| dist < bd) {
+            best = Some((dist, *te, *tp));
+        }
+    }
+    best.map(|(_, e, p)| (e, p))
+}
+
+pub const AIM_RANGE: f32 = 80.0;
+pub const AIM_CONE: f32 = 0.4;
+
+/// Flintlock pistols: spawn a ball toward the best target in a forward cone, fly it, apply hits.
+#[allow(clippy::too_many_arguments)]
+fn guns(
+    mut commands: Commands,
+    time: Res<Time>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut shake: ResMut<CamShake>,
+    mut horses: Query<(Entity, &mut Horse)>,
+    mut bullets: Query<(Entity, &mut Bullet, &mut Transform)>,
+    mut sfx: ResMut<SfxQueue>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let targets: Vec<(Entity, Vec2, bool)> = horses.iter().map(|(e, h)| (e, h.pos, h.fall_t > 0.0)).collect();
+    let mut sabre_swings: Vec<Entity> = vec![];
+
+    for (e, h) in &horses {
+        if !h.fire_now {
+            continue;
+        }
+        let f = fwd(h.heading);
+        let side = Vec2::new(-f.y, f.x);
+        // Gun is in the rider's right hand.
+        let muzzle2 = h.pos + f * 1.6 * h.stats.scale - side * 0.5 * h.stats.scale;
+        let muzzle = gv3(muzzle2, 3.1 * h.stats.scale);
+        let aim = match aim_target(e, h.pos, h.heading, &targets) {
+            Some((_, tp)) => (gv3(tp, 2.0) - muzzle).normalize(),
+            None => v3(f, 0.0).normalize(),
+        };
+        let carry = v3(f, 0.0) * h.speed.max(0.0);
+        match h.stats.weapon {
+            // Scattergun: a fan of buckshot that dies out after ~30 m.
+            1 => {
+                for k in -3..=3 {
+                    let a = Quat::from_rotation_y(k as f32 * 0.07) * aim;
+                    let id = race.alloc_id();
+                    let be = spawn_bullet(&mut commands, &fx, &ma, id, e, muzzle, a * BULLET_SPEED + carry);
+                    commands.entity(be).insert(Bullet { id, owner: e, pos: muzzle, vel: a * BULLET_SPEED + carry, life: 0.22, dmg: 14.0 }).insert(Transform::from_translation(muzzle).with_scale(Vec3::splat(0.2)));
+                }
+                muzzle_fx(&mut commands, &fx, &ma, muzzle, aim);
+                muzzle_fx(&mut commands, &fx, &ma, muzzle, aim);
+                if h.human {
+                    callout.say_to(h.slot, pick(&["KA-BOOM (buckshot)", "*CHK-CHK* BLAM", "SCATTERGUN!"]), GOLD, 0.7);
+                }
+            }
+            // Sabre: one big swing at anyone right alongside.
+            2 => sabre_swings.push(e),
+            // Dynamite / stun grenade: lobbed ahead, homes a little, goes off.
+            3 | 4 => {
+                let id = race.alloc_id();
+                let target = aim_target(e, h.pos, h.heading, &targets).map(|(t, _)| t);
+                let lob = v3(f, 0.0) * (h.speed.max(0.0) + 34.0 * PACE) + Vec3::Y * 13.0;
+                spawn_poop(&mut commands, &fx, &ma, id, e, muzzle, lob, target, h.stats.weapon);
+                if h.human {
+                    callout.say_to(h.slot, if h.stats.weapon == 3 { "DYNAMITE! (lit, thrown, regretted)" } else { "FLASHBANG OUT!" }, GOLD, 0.8);
+                }
+            }
+            _ => {
+                let id = race.alloc_id();
+                spawn_bullet(&mut commands, &fx, &ma, id, e, muzzle, aim * BULLET_SPEED + carry);
+                muzzle_fx(&mut commands, &fx, &ma, muzzle, aim);
+                if h.human {
+                    callout.say_to(h.slot, pick(&["BANG!", "*KA-BLAM*", "PEW (historically accurate)", "BANG! (reload: forever)"]), GOLD, 0.7);
+                }
+            }
+        }
+    }
+
+    // Sabre swings: massive damage, arm's reach only (beside or just ahead).
+    for se in sabre_swings {
+        let Ok((_, sh)) = horses.get(se) else { continue };
+        let (sp, shd, sname, shuman, sslot) = (sh.pos, sh.heading, sh.name.clone(), sh.human, sh.slot);
+        let f = fwd(shd);
+        let mut hits = 0;
+        for (e, mut h) in &mut horses {
+            if e == se || h.fall_t > 0.0 || h.invuln_t > 0.0 {
+                continue;
+            }
+            let rel = h.pos - sp;
+            if rel.length() > 4.2 * h.stats.scale.max(1.0) || rel.dot(f) < -1.5 {
+                continue;
+            }
+            let h = &mut *h;
+            hits += 1;
+            h.tag_hit(Some(se));
+            h.health -= SABRE_DAMAGE * h.stats.armor[1];
+            h.speed *= 0.5;
+            h.spin_t = h.spin_t.max(0.6);
+            h.trap_t = h.trap_t.max(0.5);
+            debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 2.5), 14, 9.0);
+            sfx.0.push((Sfx::Thud, h.pos));
+            if h.human {
+                shake.add(h.slot, 1.4);
+                callout.say_to(h.slot, format!("SABRED by {sname}!"), RED, 1.4);
+            }
+            feed.push(format!("{} sabred {}. en garde.", sname, h.name));
+            if h.health <= 0.0 {
+                knock_down(h, &mut race, &mut callout, &mut feed);
+            }
+        }
+        if shuman {
+            shake.add(sslot, 0.6);
+            callout.say_to(sslot, if hits > 0 { "SHING! (direct hit)" } else { "*swish* (missed, get closer)" }, if hits > 0 { GOLD } else { WHITE }, 0.7);
+        }
+    }
+
+    let mut credit: Vec<(Entity, u8)> = vec![];
+    for (be, mut b, mut tr) in &mut bullets {
+        b.life -= dt;
+        let step = b.vel * dt;
+        let from = b.pos;
+        b.pos += step;
+        tr.translation = b.pos;
+        if b.life <= 0.0 {
+            commands.entity(be).despawn();
+            continue;
+        }
+        // swept hit test (bullets move ~3 units per frame)
+        let mut hit = None;
+        for (e, h) in &horses {
+            if e == b.owner || h.fall_t > 0.0 || h.invuln_t > 0.0 {
+                continue;
+            }
+            let r = 1.3 * h.stats.scale * if h.buffalo_t > 0.0 { 1.6 } else { 1.0 };
+            let a = Vec2::new(from.x, from.z);
+            let s = Vec2::new(step.x, step.z);
+            let t = ((h.pos - a).dot(s) / s.length_squared().max(1e-4)).clamp(0.0, 1.0);
+            if (a + s * t).distance(h.pos) < r {
+                hit = Some(e);
+                break;
+            }
+        }
+        let Some(victim) = hit else { continue };
+        commands.entity(be).despawn();
+        sfx.0.push((Sfx::Thud, Vec2::new(b.pos.x, b.pos.z)));
+        let shooter_name = horses.get(b.owner).map(|(_, h)| h.name.clone()).unwrap_or_default();
+        if let Ok((_, mut h)) = horses.get_mut(victim) {
+            let h = &mut *h;
+            let buff = h.buffalo_t > 0.0;
+            h.tag_hit(Some(b.owner));
+            h.health -= if buff { b.dmg * 0.4 } else { b.dmg } * h.stats.armor[0];
+            h.speed *= 0.7;
+            h.trap_t = h.trap_t.max(0.35);
+            debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 2.5), 10, 7.0);
+            if h.human {
+                shake.add(h.slot, 1.2);
+                callout.say_to(h.slot, 
+                    if buff {
+                        format!("{shooter_name} shot your buffalo. it is ANGRY now")
+                    } else {
+                        format!("SHOT BY {shooter_name}! {}", pick(&["(flesh wound)", "(horse is upset)", "(rude)", "(it's 1780 out here)"]))
+                    },
+                    RED,
+                    1.5,
+                );
+            }
+            feed.push(format!("{} shot {}. {}", shooter_name, h.name, pick(&["yeehaw.", "outlaw behaviour.", "the sheriff is concerned.", ""])));
+            if h.health <= 0.0 {
+                knock_down(h, &mut race, &mut callout, &mut feed);
+            }
+        }
+        credit.push((b.owner, 2));
+    }
+    apply_credit(&mut horses, &credit);
+}
+
+/// Jar of Flies (swarms every other horse) and Explosive Poop (lobbed forward, goes boom). Host/offline only.
+#[allow(clippy::too_many_arguments)]
+fn flies_and_poop(
+    mut commands: Commands,
+    time: Res<Time>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut shake: ResMut<CamShake>,
+    mut horses: Query<(Entity, &mut Horse)>,
+    mut poops: Query<(Entity, &mut Poop, &mut Transform, Option<&Thrown>)>,
+    mut sfx: ResMut<SfxQueue>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let t = time.elapsed_secs();
+
+    // --- releases
+    let swarmers: Vec<(Entity, String)> = horses.iter().filter(|(_, h)| h.swarm_now).map(|(e, h)| (e, h.name.clone())).collect();
+    for (owner, owner_name) in &swarmers {
+        for (e, mut h) in &mut horses {
+            if e == *owner || h.fall_t > 0.0 {
+                continue;
+            }
+            h.flies_t = 4.5;
+            if h.human {
+                shake.add(h.slot, 0.3);
+                callout.say_to(h.slot, format!("BZZZZZ - {owner_name} unleashed FLIES (can't see!)"), Color::srgb(0.2, 0.2, 0.2), 1.6);
+            }
+        }
+    }
+    let bombers: Vec<(Entity, Vec2, f32, f32, f32)> = horses
+        .iter()
+        .filter(|(_, h)| h.poop_now)
+        .map(|(e, h)| (e, h.pos, h.heading, h.speed, h.stats.scale))
+        .collect();
+    for (owner, pos, heading, speed, scale) in bombers {
+        let f = fwd(heading);
+        let start = gv3(pos - f * 1.6 * scale, 2.0 * scale);
+        let id = race.alloc_id();
+        // Auto-aim: lock onto the closest rival within range, ahead or behind.
+        let target = horses
+            .iter()
+            .filter(|(e, h)| *e != owner && h.fall_t <= 0.0 && h.finished.is_none())
+            .map(|(e, h)| (e, h.pos.distance(pos)))
+            .filter(|(_, d)| *d < POOP_LOCK)
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .map(|(e, _)| e);
+        spawn_poop(&mut commands, &fx, &ma, id, owner, start, v3(f, 0.0) * (speed.max(0.0) + 42.0 * PACE) + Vec3::Y * 15.0, target, 0);
+        if let (Some(tg), Ok((_, oh))) = (target, horses.get(owner)) {
+            if oh.human {
+                let name = horses.get(tg).map(|(_, h)| h.name.clone()).unwrap_or_default();
+                callout.say_to(oh.slot, format!("POOP LOCKED ON: {name}"), Color::srgb(0.8, 0.5, 0.2), 1.0);
+            }
+        }
+    }
+
+    // --- poop flight + explosion
+    let mut credit: Vec<(Entity, u8)> = vec![];
+    for (pe, mut pp, mut tr, thrown) in &mut poops {
+        let kind = thrown.map(|t| t.0).unwrap_or(0);
+        pp.life -= dt;
+        // Heat-seeking: steer at where the target will be; no gravity while it has a lock.
+        let lock = pp.target.and_then(|tg| horses.get(tg).ok()).filter(|(_, h)| h.fall_t <= 0.0).map(|(_, h)| (h.pos, h.heading, h.speed));
+        if let Some((tpos, th, tsp)) = lock {
+            let lead = tpos + fwd(th) * tsp.max(0.0) * 0.12;
+            let aim = gv3(lead, 1.6);
+            let to = aim - pp.pos;
+            let spd = pp.vel.length().max(tsp.abs() + 25.0);
+            let want = to.normalize_or(Vec3::Y) * spd;
+            let k = (6.0 * dt).min(1.0);
+            pp.vel = pp.vel.lerp(want, k);
+            pp.life = pp.life.max(0.5);
+        } else {
+            pp.vel.y -= 32.0 * dt;
+        }
+        let step = pp.vel * dt;
+        pp.pos += step;
+        tr.translation = pp.pos;
+        tr.rotation = Quat::from_rotation_y(t * 9.0);
+        let p2 = Vec2::new(pp.pos.x, pp.pos.z);
+        let direct = horses
+            .iter()
+            .any(|(e, h)| e != pp.owner && h.fall_t <= 0.0 && pp.pos.y - ground(p2) < 4.0 && h.pos.distance(p2) < 1.6 * h.stats.scale);
+        if !(direct || pp.pos.y - ground(p2) <= 0.3 || pp.life <= 0.0) {
+            continue;
+        }
+        commands.entity(pe).despawn();
+        sfx.0.push((Sfx::Boom, p2));
+        let radius = match kind {
+            3 => 9.0,
+            4 => 10.0,
+            _ => 7.0,
+        };
+        match kind {
+            3 => {
+                poop_blast_fx(&mut commands, &fx, &ma, p2);
+                debris_burst(&mut commands, &fx, &ma, gv3(p2, 1.0), 26, 16.0);
+            }
+            4 => debris_burst(&mut commands, &fx, &ma, gv3(p2, 1.5), 18, 12.0),
+            _ => {
+                poop_blast_fx(&mut commands, &fx, &ma, p2);
+                spawn_cloud(&mut commands, &fx, &ma, pp.owner, p2, 5.0, 3.0, 1.6);
+            }
+        }
+        let owner_name = horses.get(pp.owner).map(|(_, h)| h.name.clone()).unwrap_or_default();
+        for (e, mut h) in &mut horses {
+            let d = h.pos.distance(p2);
+            if h.fall_t > 0.0 || d > radius {
+                if h.human && d < 30.0 {
+                    shake.add(h.slot, 0.4);
+                }
+                continue;
+            }
+            let h = &mut *h;
+            let k = 1.0 - d / radius;
+            h.tag_hit(Some(pp.owner));
+            match kind {
+                3 => {
+                    h.speed *= 0.35;
+                    h.trap_t = h.trap_t.max(0.6 * k + 0.3);
+                    h.jump_t = JUMP_TIME;
+                    h.health -= (40.0 * k + 10.0) * h.stats.armor[1];
+                }
+                4 => {
+                    // dazed: slowed hard, wobbling, eyes full of flash
+                    h.speed *= 0.5;
+                    h.trap_t = h.trap_t.max(1.6 * k + 0.6);
+                    h.spin_t = h.spin_t.max(0.8);
+                    h.blind_t = h.blind_t.max(1.0 * k + 0.3);
+                    h.health -= 6.0 * h.stats.armor[1];
+                }
+                _ => {
+                    h.speed *= 0.55;
+                    h.trap_t = h.trap_t.max(0.5 * k + 0.2);
+                    h.health -= (18.0 * k + 4.0) * h.stats.armor[1];
+                }
+            }
+            let away = (h.pos - p2).normalize_or(fwd(h.heading));
+            h.pos += away * 3.0 * k;
+            if h.human {
+                shake.add(h.slot, 1.5);
+                callout.say_to(
+                    h.slot,
+                    match (kind, e == pp.owner) {
+                        (_, true) => "you got caught in your own blast".to_string(),
+                        (3, _) => format!("DYNAMITE! courtesy of {owner_name}"),
+                        (4, _) => format!("FLASHBANGED by {owner_name}! (dazed)"),
+                        _ => format!("POOPSPLOSION! courtesy of {owner_name}"),
+                    },
+                    Color::srgb(0.8, 0.5, 0.2),
+                    1.6,
+                );
+            }
+            if e != pp.owner {
+                credit.push((pp.owner, 2));
+                feed.push(match kind {
+                    3 => format!("{} got dynamited by {}", h.name, owner_name),
+                    4 => format!("{} got flashbanged by {}", h.name, owner_name),
+                    _ => format!("{} ate {}'s explosive poop", h.name, owner_name),
+                });
+            }
+            if h.health <= 0.0 {
+                knock_down(h, &mut race, &mut callout, &mut feed);
+            }
+        }
+    }
+    apply_credit(&mut horses, &credit);
+}
+
+/// Visual side of the flies (runs on clients too): spawn a swarm on anyone with flies, buzz it around their face.
+fn fly_visuals(
+    mut commands: Commands,
+    time: Res<Time>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    horses: Query<(Entity, &Horse)>,
+    mut flies: Query<(Entity, &mut Fly, &mut Transform)>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let t = time.elapsed_secs();
+    let mut rng = rand::thread_rng();
+    for (e, h) in &horses {
+        if h.flies_t > 0.3 && h.fall_t <= 0.0 && !flies.iter().any(|(_, f, _)| f.target == e) {
+            for _ in 0..16 {
+                commands.spawn((
+                    Mesh3d(ma.sphere.clone()),
+                    MeshMaterial3d(fx.fly.clone()),
+                    Transform::from_translation(gv3(h.pos, 3.0)).with_scale(Vec3::splat(0.14)),
+                    Fly { target: e, phase: rng.gen_range(0.0..TAU), r: rng.gen_range(0.6..2.2) },
+                    DespawnOnExit(GameState::Race),
+                ));
+            }
+        }
+    }
+    for (fe, mut fly, mut tr) in &mut flies {
+        let Ok((_, h)) = horses.get(fly.target) else {
+            commands.entity(fe).despawn();
+            continue;
+        };
+        if h.flies_t <= 0.0 || h.fall_t > 0.0 {
+            commands.entity(fe).despawn();
+            continue;
+        }
+        fly.phase += dt * rng.gen_range(8.0..16.0);
+        let f = fwd(h.heading);
+        let center = gv3(h.pos + f * 1.8 * h.stats.scale, 3.3 * h.stats.scale);
+        let p = fly.phase;
+        let off = Vec3::new((p * 1.3).sin() * fly.r, (p * 2.1).cos() * 0.8 + (t * 30.0 + p).sin() * 0.1, (p * 0.9).cos() * fly.r);
+        tr.translation = center + off;
+    }
+}
+
+pub(crate) fn poop_blast_fx(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, p2: Vec2) {
+    let mut rng = rand::thread_rng();
+    let at = gv3(p2, 0.8);
+    for _ in 0..30 {
+        let v = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(0.5..1.8), rng.gen_range(-1.0..1.0)) * 14.0;
+        spawn_dust(commands, &ma.sphere, &fx.poop, at, v, rng.gen_range(0.3..0.7), 1.6, 28.0);
+    }
+    for _ in 0..8 {
+        let v = Vec3::new(rng.gen_range(-6.0..6.0), rng.gen_range(2.0..8.0), rng.gen_range(-6.0..6.0));
+        spawn_dust(commands, &ma.cube, &fx.fire, at, v, 0.5, 0.3, 0.0);
+    }
+}
+
+pub(crate) fn muzzle_fx(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, muzzle: Vec3, aim: Vec3) {
+    let mut rng = rand::thread_rng();
+    // muzzle flash + big ol' cloud of black-powder smoke
+    for _ in 0..4 {
+        let v = aim * 10.0 + Vec3::new(rng.gen_range(-2.0..2.0), rng.gen_range(-1.0..2.0), rng.gen_range(-2.0..2.0));
+        spawn_dust(commands, &ma.cube, &fx.fire, muzzle, v, 0.3, 0.15, 0.0);
+    }
+    for _ in 0..7 {
+        let v = Vec3::new(rng.gen_range(-1.5..1.5), rng.gen_range(0.5..2.0), rng.gen_range(-1.5..1.5)) - Vec3::new(aim.x, 0.0, aim.z) * 3.0;
+        spawn_dust(commands, &ma.sphere, &fx.smoke, muzzle, v, rng.gen_range(0.7..1.3), 1.4, 0.0);
+    }
+}
+
+pub(crate) fn spawn_bullet(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, id: u32, owner: Entity, pos: Vec3, vel: Vec3) -> Entity {
+    commands.spawn((
+        Mesh3d(ma.sphere.clone()),
+        MeshMaterial3d(fx.fire.clone()),
+        Transform::from_translation(pos).with_scale(Vec3::splat(0.35)),
+        Bullet { id, owner, pos, vel, life: 0.7, dmg: GUN_DAMAGE },
+        DespawnOnExit(GameState::Race),
+    )).id()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn spawn_poop(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, id: u32, owner: Entity, start: Vec3, vel: Vec3, target: Option<Entity>, kind: u8) -> Entity {
+    let mut ec = commands
+        .spawn((
+            Transform::from_translation(start),
+            Visibility::default(),
+            Poop { id, owner, pos: start, vel, life: 3.0, target },
+            DespawnOnExit(GameState::Race),
+        ))
+        ;
+    ec.with_children(|c| {
+        match kind {
+            // a bundle of red dynamite sticks with a sparking fuse
+            3 => {
+                for (x, z) in [(-0.18f32, 0.0f32), (0.18, 0.0), (0.0, 0.2)] {
+                    c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(fx.dynamite.clone()), Transform::from_xyz(x, 0.4, z).with_scale(Vec3::new(0.32, 0.9, 0.32))));
+                }
+                c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(fx.fire.clone()), Transform::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::splat(0.22))));
+            }
+            // a dull grey canister with a bright pin
+            4 => {
+                c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(fx.steel.clone()), Transform::from_xyz(0.0, 0.35, 0.0).with_scale(Vec3::new(0.45, 0.7, 0.45))));
+                c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(fx.spark2.clone()), Transform::from_xyz(0.0, 0.8, 0.0).with_scale(Vec3::splat(0.16))));
+            }
+            // soft-serve swirl, the internationally recognised shape
+            _ => {
+                for (y, s) in [(0.0, 1.0), (0.35, 0.75), (0.62, 0.5), (0.82, 0.25)] {
+                    c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(fx.poop.clone()), Transform::from_xyz(0.0, y, 0.0).with_scale(Vec3::new(s, s * 0.6, s))));
+                }
+                c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(fx.fire.clone()), Transform::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::splat(0.18))));
+            }
+        }
+    });
+    if kind > 0 {
+        ec.insert(Thrown(kind));
+    }
+    ec.id()
+}
+fn sync_anim(time: Res<Time>, mut q: Query<(&Horse, &mut Transform, &mut HorseAnim)>) {
+    let dt = time.delta_secs();
+    let k = |rate: f32| (rate * dt).min(1.0);
+    for (h, mut tr, mut a) in &mut q {
+        tr.translation = gv3(h.pos, 0.0);
+        // Pitch with the hill: nose up climbing, down on the descent.
+        let fh = fwd(h.heading);
+        let grade = (ground(h.pos + fh * 1.6) - ground(h.pos - fh * 1.6)) / 3.2;
+        tr.rotation = Quat::from_rotation_y(h.heading) * Quat::from_rotation_x(-grade.atan());
+        tr.scale = Vec3::splat(h.stats.scale);
+        a.speed = h.speed.abs();
+        let rate = if h.buffalo_t > 0.0 { 0.35 } else { 0.5 };
+        a.phase += dt * (h.speed.abs() * rate).min(26.0);
+        let fold = if h.rocket_t > 0.0 { 1.0 } else { 0.0 };
+        a.fold += (fold - a.fold) * k(7.0);
+        let fall = if h.fall_t > 0.0 { 1.0 } else { 0.0 };
+        a.fall += (fall - a.fall) * k(6.0);
+        a.pop = if h.fall_t > 0.0 { 1.0 - h.fall_t / FALL_TIME } else { -1.0 };
+        let lean = if h.drifting { h.drift_dir * 0.3 } else { h.ctl.steer * (h.speed / 40.0).clamp(0.0, 1.0) * 0.14 };
+        a.shoot = h.shoot_anim;
+        a.lean += (lean - a.lean) * k(6.0);
+        a.nitro = h.nitrous_on;
+        a.sponsor = h.stats.sponsor;
+        a.carrot_len = h.energy / h.stats.max_energy.max(1.0);
+        let mule = if h.mule_t > 0.0 { 1.0 } else { 0.0 };
+        a.mule += (mule - a.mule) * k(10.0);
+        let want = if h.nitrous_on { 1.0 } else { 0.0 };
+        a.carrot += (want - a.carrot) * k(if h.nitrous_on { 9.0 } else { 5.0 });
+        let bf = if h.buffalo_t > 0.0 { 1.0 } else { 0.0 };
+        a.buffalo += (bf - a.buffalo) * k(8.0);
+        a.kick = h.kick_anim;
+        a.fat = h.weight();
+        a.air = h.air();
+        a.lep = if h.lep_t > 0.0 { 1.0 } else { 0.0 };
+        // spur_t starts at 1.4 per spur: the first 0.45 s drives the heel jab
+        a.spur = ((h.spur_t - 0.95) / 0.45).clamp(0.0, 1.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn effects(
+    mut commands: Commands,
+    time: Res<Time>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut horses: Query<(Entity, &mut Horse)>,
+    mut dust: Query<(Entity, &mut Dust, &mut Transform)>,
+    mut clouds: Query<(Entity, &mut Cloud, &mut Transform), (Without<Dust>, Without<CloudPuff>)>,
+    mut streaks: Query<(Entity, &mut Streak), (Without<Dust>, Without<Cloud>)>,
+    mut puffs: Query<(&CloudPuff, &ChildOf, &mut Transform), (Without<Dust>, Without<Cloud>)>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let mut rng = rand::thread_rng();
+
+    for (e, mut h) in &mut horses {
+        let f = fwd(h.heading);
+        let sp = h.speed.abs();
+        let back = h.pos - f * 1.6 * h.stats.scale;
+        let side = Vec2::new(-f.y, f.x);
+        let sc = h.stats.scale;
+        let rate = if h.buffalo_t > 0.0 { 40.0 } else { 14.0 } * (sp / 30.0).min(1.6);
+        let running = sp > 6.0 && h.fall_t <= 0.0 && h.rocket_t <= 0.0;
+        // Billowing dust trail behind the horse
+        if running && rng.gen::<f32>() < rate * dt {
+            let p = back + side * rng.gen_range(-0.8..0.8) * sc;
+            let v = Vec3::new(rng.gen_range(-1.5..1.5), rng.gen_range(1.0..3.5), rng.gen_range(-1.5..1.5)) - v3(f, 0.0) * (2.0 + sp * 0.05);
+            let size = if h.buffalo_t > 0.0 { 1.1 } else { 0.55 } * sc;
+            spawn_dust(&mut commands, &ma.sphere, &fx.puff, gv3(p, 0.4), v, size, rng.gen_range(0.6..1.0), 0.0);
+        }
+        // Dirt clods flung up and back from each hoof
+        if running {
+            let n = (sp * 0.09 * 60.0 * dt * if h.buffalo_t > 0.0 { 2.0 } else { 1.0 }) as usize + (rng.gen::<f32>() < 0.5) as usize;
+            for _ in 0..n {
+                let front = rng.gen_bool(0.5);
+                let along = if front { 1.1 } else { -1.1 } * sc;
+                let p = h.pos + f * along + side * if rng.gen_bool(0.5) { 0.4 } else { -0.4 } * sc;
+                let v = Vec3::new(rng.gen_range(-2.5..2.5), rng.gen_range(3.0..7.0) + sp * 0.06, rng.gen_range(-2.5..2.5)) - v3(f, 0.0) * (3.0 + sp * 0.22);
+                let m = &fx.clods[rng.gen_range(0..fx.clods.len())];
+                spawn_dust(&mut commands, &ma.rock, m, gv3(p, 0.15), v, rng.gen_range(0.09..0.22) * sc, rng.gen_range(0.5..0.9), 30.0);
+            }
+        }
+        // Drift: big rooster-tail of dirt off the outside hooves
+        if h.drifting && sp > 10.0 {
+            let n = (90.0 * dt) as usize + 1;
+            for _ in 0..n {
+                let out = side * h.drift_dir * 0.8 * sc;
+                let p = back + out;
+                let v = v3(side * h.drift_dir, 0.0) * rng.gen_range(4.0..9.0)
+                    + Vec3::new(rng.gen_range(-1.5..1.5), rng.gen_range(3.0..8.0), rng.gen_range(-1.5..1.5))
+                    - v3(f, 0.0) * sp * 0.15;
+                let m = &fx.clods[rng.gen_range(0..fx.clods.len())];
+                spawn_dust(&mut commands, &ma.rock, m, gv3(p, 0.2), v, rng.gen_range(0.1..0.25) * sc, rng.gen_range(0.5..0.9), 28.0);
+                if rng.gen_bool(0.5) {
+                    spawn_dust(&mut commands, &ma.sphere, &fx.puff, gv3(p, 0.5), v * 0.3, rng.gen_range(0.6..1.0) * sc, 0.8, 0.0);
+                }
+            }
+        }
+        let tier = drift_tier(h.drift_t);
+        if h.drifting && tier > 0 && rng.gen::<f32>() < (30.0 + 20.0 * tier as f32) * dt {
+            // tier 1: dirt clods, tier 2: chunks of rock, tier 3: lava gobs that glow
+            for s in [-1.0f32, 1.0] {
+                let p = back + side * 0.5 * s;
+                let v = Vec3::new(rng.gen_range(-3.0..3.0), rng.gen_range(2.5..6.0), rng.gen_range(-3.0..3.0)) - v3(f, 0.0) * 4.0;
+                match tier {
+                    1 => {
+                        let m = &fx.clods[rng.gen_range(0..fx.clods.len())];
+                        spawn_dust(&mut commands, &ma.rock, m, gv3(p, 0.2), v, rng.gen_range(0.14..0.24), 0.5, 22.0);
+                    }
+                    2 => spawn_dust(&mut commands, &ma.rock, &fx.stone, gv3(p, 0.2), v * 1.2, rng.gen_range(0.2..0.34), 0.6, 26.0),
+                    _ => {
+                        spawn_dust(&mut commands, &ma.sphere, &fx.lava, gv3(p, 0.25), v * 1.1, rng.gen_range(0.2..0.36), 0.55, 18.0);
+                        if rng.gen_bool(0.4) {
+                            spawn_dust(&mut commands, &ma.sphere, &fx.smoke, gv3(p, 0.8), v * 0.3, 0.6, 0.8, -0.5);
+                        }
+                    }
+                }
+            }
+        }
+        if h.lep_t > 0.0 && h.fall_t <= 0.0 && rng.gen::<f32>() < 70.0 * dt {
+            // A proper rainbow ribbon out the back: six stacked bands, plus gold sparkles.
+            for (k, m) in fx.rainbow.iter().enumerate() {
+                let p = gv3(back - f * 0.6, 2.2 - k as f32 * 0.28);
+                spawn_dust(&mut commands, &ma.sphere, m, p, Vec3::new(0.0, 0.4, 0.0), 0.42, 1.1, -0.3);
+            }
+            let v = Vec3::new(rng.gen_range(-3.0..3.0), rng.gen_range(1.0..5.0), rng.gen_range(-3.0..3.0));
+            spawn_dust(&mut commands, &ma.cube, &fx.gold, gv3(back, 1.5), v, 0.14, 0.7, 6.0);
+        }
+        h.puff_t -= dt;
+        if h.puff_t <= 0.0 {
+            if h.rocket_t > 0.0 {
+                h.puff_t = 0.12;
+                spawn_cloud(&mut commands, &fx, &ma, e, back - f * 2.0, 2.6 * h.stats.fart_scale, 3.0, 2.0);
+                for _ in 0..3 {
+                    let v = -v3(f, 0.0) * 12.0 + Vec3::new(rng.gen_range(-2.0..2.0), rng.gen_range(0.0..2.0), rng.gen_range(-2.0..2.0));
+                    spawn_dust(&mut commands, &ma.cube, &fx.fire, gv3(back, 1.3), v, 0.35, 0.35, 0.0);
+                }
+            } else if h.nitrous_on {
+                // Chasing the carrot: big dust plumes kicked off the back hooves, plus drool. Mostly dust.
+                h.puff_t = 0.09;
+                let p = back + side * rng.gen_range(-0.9..0.9) * sc;
+                let v = -v3(f, 0.0) * rng.gen_range(4.0..8.0) + Vec3::new(rng.gen_range(-2.5..2.5), rng.gen_range(1.0..3.0), rng.gen_range(-2.5..2.5));
+                spawn_dust(&mut commands, &ma.sphere, &fx.puff, gv3(p, 0.4), v, rng.gen_range(0.5..0.8) * sc, rng.gen_range(0.35..0.55), 0.0);
+                if rng.gen_bool(0.3) {
+                    let v = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(0.0..1.5), rng.gen_range(-1.0..1.0)) - v3(f, 0.0) * 3.0;
+                    spawn_dust(&mut commands, &ma.sphere, &fx.streak, gv3(h.pos + f * 2.3 * sc, 2.6 * sc), v, 0.08, 0.5, 18.0);
+                }
+            }
+        }
+
+        if h.is_player && h.speed > 36.0 {
+            let n = ((h.speed - 36.0) * 0.1 * 60.0 * dt) as usize + (rng.gen::<f32>() < 0.5) as usize;
+            for _ in 0..n {
+                let p = h.pos + f * rng.gen_range(20.0..50.0) + side * rng.gen_range(-14.0..14.0);
+                let len = 2.0 + h.speed * 0.07;
+                commands.spawn((
+                    Mesh3d(ma.cube.clone()),
+                    MeshMaterial3d(fx.streak.clone()),
+                    Transform::from_translation(gv3(p, rng.gen_range(0.3..7.0)))
+                        .with_rotation(Quat::from_rotation_y(h.heading))
+                        .with_scale(Vec3::new(0.05, 0.05, len)),
+                    Streak { life: 0.45 },
+                    DespawnOnExit(GameState::Race),
+                ));
+            }
+        }
+    }
+
+    for (e, mut d, mut tr) in &mut dust {
+        d.life -= dt;
+        if d.life <= 0.0 {
+            commands.entity(e).despawn();
+            continue;
+        }
+        d.vel.y -= d.gravity * dt;
+        tr.translation += d.vel * dt;
+        let floor = ground(Vec2::new(tr.translation.x, tr.translation.z)) + 0.1;
+        if tr.translation.y < floor && d.gravity > 0.0 {
+            tr.translation.y = floor;
+            d.vel *= 0.5;
+        }
+        let k = d.life / d.max_life;
+        tr.scale = Vec3::splat(d.size * (0.4 + 0.6 * k) * if d.gravity > 0.0 { 1.0 } else { 2.0 - k });
+    }
+
+    for (e, mut c, mut tr) in &mut clouds {
+        c.life -= dt;
+        if c.life <= 0.0 {
+            commands.entity(e).despawn();
+            continue;
+        }
+        if c.r < c.max_r {
+            c.r = (c.r + c.max_r * 2.5 * dt).min(c.max_r);
+        }
+        // Waft: drift downwind and rise a little as it ages.
+        c.y += 0.35 * dt;
+        tr.translation.y = c.y;
+        tr.translation.x += 0.6 * dt;
+        tr.translation.z += 0.25 * dt;
+        // Stink motes rising off it.
+        if rng.gen::<f32>() < c.r * 5.0 * dt {
+            let off = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(-0.3..0.6), rng.gen_range(-1.0..1.0)) * c.r;
+            let v = Vec3::new(rng.gen_range(-0.4..0.4), rng.gen_range(0.6..1.6), rng.gen_range(-0.4..0.4));
+            spawn_dust(&mut commands, &ma.sphere, &fx.stink, tr.translation + off, v, rng.gen_range(0.08..0.2), rng.gen_range(1.0..1.8), -0.6);
+        }
+    }
+    let t = time.elapsed_secs();
+    for (p, parent, mut tr) in &mut puffs {
+        let Ok((_, c, _)) = clouds.get(parent.parent()) else { continue };
+        let shrink = (c.life / 0.9).min(1.0);
+        let w = Vec3::new((t * 1.1 + p.phase).sin(), 0.6 * (t * 0.8 + p.phase * 2.0).sin(), (t * 0.9 + p.phase).cos());
+        tr.translation = (p.dir + w * 0.16) * c.r;
+        tr.scale = Vec3::splat(p.size * c.r * 1.35 * shrink * (1.0 + 0.08 * (t * 2.3 + p.phase).sin()));
+        tr.rotation = Quat::from_rotation_y(t * 0.3 + p.phase);
+    }
+
+    for (e, mut s) in &mut streaks {
+        s.life -= dt;
+        if s.life <= 0.0 {
+            commands.entity(e).despawn();
+        }
+    }
+}
+
+fn camera_follow(
+    time: Res<Time>,
+    horses: Query<&Horse>,
+    mut cam: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
+    mut shake: ResMut<CamShake>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let Ok((mut tr, mut proj)) = cam.single_mut() else { return };
+    let f3 = v3(fwd(h.heading), 0.0);
+    let sp = h.speed.max(0.0);
+    let bf = if h.buffalo_t > 0.0 { 1.0 } else { 0.0 };
+    // At speed the camera drops low and hangs back: the ground rushes by.
+    let fast = ((sp - 35.0) / 55.0).clamp(0.0, 1.0);
+    let boosting = h.pad_t > 0.0 || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on;
+    let dist = 8.5 + sp * 0.02 + bf * 3.0 + if boosting { 0.8 } else { 0.0 };
+    // High enough to see hurdles and cows coming; dips a little at speed for the rush.
+    let height = 5.4 + bf * 1.5 - fast * 0.8;
+    let t = time.elapsed_secs();
+    let side3 = Vec3::new(f3.z, 0.0, -f3.x);
+    let drunk = h.drunk_t.min(1.0);
+    let mut desired = gv3(h.pos, 0.0) - f3 * dist + Vec3::Y * height + side3 * drunk * 1.6 * (t * 1.4).sin();
+    if h.fall_t > 0.0 {
+        desired += Vec3::Y * 5.0;
+    }
+    let lerp = 1.0 - (-14.0 * dt).exp();
+    let base = tr.translation.lerp(desired, lerp);
+    let mut rng = rand::thread_rng();
+    let rumble = ((sp - 45.0) / 40.0).clamp(0.0, 1.5) * 0.07 + if boosting { 0.04 } else { 0.0 };
+    let amt = shake.0.min(1.5) * 0.35 + rumble;
+    let off = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0)) * amt;
+    shake.0 *= (-5.0 * dt).exp();
+    let target = gv3(h.pos, 1.8 - fast * 0.3) + f3 * (9.0 + fast * 5.0);
+    *tr = Transform::from_translation(base).looking_at(target, Vec3::Y);
+    tr.translation += off;
+    // Lean into turns (and drift), sway when drunk.
+    let steer = if h.drifting { h.drift_dir * 0.8 } else { h.ctl.steer };
+    let roll = -steer * (0.03 + 0.05 * fast) + drunk * 0.13 * (t * 1.9).sin();
+    tr.rotate_local_z(roll);
+    if let Projection::Perspective(p) = &mut *proj {
+        let kick = if boosting { 10.0 } else { 0.0 };
+        let fov = (68.0 + (sp - 25.0).max(0.0) * 0.3 + kick).min(104.0).to_radians();
+        let rate = if fov > p.fov { 7.0 } else { 3.0 };
+        p.fov += (fov - p.fov) * (rate * dt).min(1.0);
+    }
+}
+
+fn update_standings(mut race: ResMut<RaceState>, mut q: Query<(Entity, &mut Horse)>) {
+    let mut v: Vec<(Entity, Option<f32>, f32)> = q.iter().map(|(e, h)| (e, h.finished, h.progress)).collect();
+    v.sort_by(|a, b| match (a.1, b.1) {
+        (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal),
+    });
+    race.order = v.iter().map(|x| x.0).collect();
+    for (i, (e, _, _)) in v.iter().enumerate() {
+        if let Ok((_, mut h)) = q.get_mut(*e) {
+            h.place = i + 1;
+        }
+    }
+}
+
+/// Host/offline: end the race once every human is home (or time's up), pay out, and tell clients.
+fn check_finish(
+    time: Res<Time>,
+    mut race: ResMut<RaceState>,
+    mut run: ResMut<Run>,
+    q: Query<&Horse>,
+    mut net: ResMut<Net>,
+    mut next: ResMut<NextState<GameState>>,
+) {
+    let any_human_done = q.iter().any(|h| h.human && h.finished.is_some());
+    let all_humans_done = q.iter().filter(|h| h.human).all(|h| h.finished.is_some());
+    if race.first_human_finish.is_none() && any_human_done {
+        race.first_human_finish = Some(race.time);
+    }
+    // Multiplayer: stragglers get 30 s after the first human finishes.
+    let grace_over = race.first_human_finish.is_some_and(|t| race.time - t > 30.0);
+    if race.finish_timer.is_none() && (all_humans_done || grace_over || race.time > 420.0) {
+        race.finish_timer = Some(3.5);
+    }
+    let dt = time.delta_secs();
+    let done = match race.finish_timer.as_mut() {
+        Some(t) => {
+            *t -= dt;
+            *t <= 0.0
+        }
+        None => false,
+    };
+    if !done {
+        return;
+    }
+    race.finish_timer = Some(1e9);
+    let standings: Vec<Standing> = race
+        .order
+        .iter()
+        .filter_map(|e| q.get(*e).ok())
+        .enumerate().map(|(i, h)| Standing { slot: if h.human { h.slot } else { 255 }, name: h.name.clone(), breed: h.breed, time: h.finished, is_player: h.is_player, score: h.score + PLACE_POINTS[i.min(5)] })
+        .collect();
+    net.race_over = Some(standings.clone());
+    if let Some(me) = q.iter().find(|h| h.is_player) {
+        finish_run(&mut run, &race, standings, me, net.active());
+    }
+    next.set(GameState::Results);
+}
+
+/// Pay out the race for the horse this screen follows. Used by host/offline and by clients on RaceOver.
+pub fn finish_run(run: &mut Run, race: &RaceState, mut standings: Vec<Standing>, me: &Horse, multiplayer: bool) {
+    for s in standings.iter_mut() {
+        s.is_player = s.slot != 255 && s.slot == me.slot;
+    }
+    let place = standings.iter().position(|s| s.is_player).unwrap_or(NUM_RACERS - 1) + 1;
+    // Points are what matter: finishing bonus + everything you scored by hurting rivals. Points -> cash.
+    let place_pts = PLACE_POINTS[place - 1];
+    let points = me.score + place_pts;
+    let pm = place_pts / POINTS_PER_DOLLAR;
+    // Everybody gets one skill point per race.
+    let psp = 1;
+    let [farts, traps, hits] = me.dealt;
+    let sponsor = 1.0 + 0.2 * run.levels[UP_SPONSOR] as f32;
+    let total = ((points / POINTS_PER_DOLLAR) as f32 * sponsor) as i64;
+    // No strikes in multiplayer: everybody plays the full series together.
+    let strike = !multiplayer && place == NUM_RACERS;
+    run.money += total as u32;
+    run.skill_points += psp;
+    if strike {
+        run.strikes += 1;
+    }
+    run.placings.push(place);
+    run.race_index += 1;
+    println!(
+        "[horse] race done: map={} place={} time={:.1}s earned=${} farts={} traps={} hits={} falls={} bank=${} sp={} mp={}",
+        race.map_name, place, race.time, total, farts, traps, hits, me.falls, run.money, run.skill_points, multiplayer
+    );
+    run.last = Some(RaceResult {
+        map_name: race.map_name.clone(),
+        standings,
+        player_place: place,
+        place_money: pm,
+        place_sp: psp,
+        farts_on_rivals: farts,
+        traps_sprung: traps,
+        shots_hit: hits,
+        falls: me.falls,
+        total_money: total,
+        points,
+        combat_points: me.score,
+        strike,
+    });
+}
+fn animate_pickups(time: Res<Time>, mut q: Query<(&Pickup, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    for (p, mut tr) in &mut q {
+        if p.kind == PickupKind::BoostPad {
+            continue;
+        }
+        tr.rotation = Quat::from_rotation_y(p.yaw + t * 2.0);
+        tr.translation.y = p.base_y + ground(p.pos) + (t * 3.0 + p.pos.x).sin() * 0.2;
+    }
+}
+
+// ============================================================ network replication
+// Host simulates; clients render. These live here because they touch the sim's private fields.
+
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug)]
+pub struct NetInput {
+    pub throttle: f32,
+    pub steer: f32,
+    pub nitrous: bool,
+    pub drift: bool,
+    /// Edge-triggered buttons as wrapping counters (spur, item, buffalo, kick, reset, shoot, jump), so a dropped packet can't eat a press.
+    pub presses: [u8; 7],
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct HorseSnap {
+    pub pos: [f32; 2],
+    pub heading: f32,
+    pub move_h: f32,
+    pub speed: f32,
+    pub health: f32,
+    pub energy: f32,
+    pub gas: f32,
+    /// spur, fart, pad, rocket, blind, trap, fall, buffalo, buffalo_cd, kick_cd, kick_anim, shoot_anim, gun_cd, drift_t, flies, invuln, spur_cd, wall_cd
+    pub t: [f32; 23],
+    pub drift_dir: f32,
+    pub steer: f32,
+    pub fat_extra: f32,
+    pub progress: f32,
+    pub flags: u8,
+    pub item: u8,
+    pub lap: i16,
+    pub finished: Option<f32>,
+    pub dealt: [u16; 3],
+    pub falls: u16,
+    pub human: bool,
+    pub score: u32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default, Debug)]
+pub struct Snapshot {
+    pub time: f32,
+    pub countdown: f32,
+    pub started: bool,
+    pub horses: Vec<HorseSnap>,
+    pub traps: Vec<(u32, [f32; 2])>,
+    pub bullets: Vec<(u32, [f32; 3], [f32; 3])>,
+    pub poops: Vec<(u32, [f32; 3], [f32; 3])>,
+    /// Bitmask (by pickup index) of eaten pickups.
+    pub eaten: Vec<u8>,
+    /// Bitmask (by hurdle index) of knocked-over hurdle sections.
+    pub hurdles_down: Vec<u8>,
+    /// Bitmask (by cow index) of knocked-over road cows.
+    pub cows_down: u8,
+    pub shake: [f32; 8],
+    /// Live item things (tornadoes, bulls, pigeons, fire, bales, ropes).
+    pub items: Vec<crate::items::ItemSnap>,
+}
+
+fn item_code(i: Option<Item>) -> u8 {
+    match i {
+        None => 0,
+        Some(Item::BearTrap) => 1,
+        Some(Item::BeanCan) => 2,
+        Some(Item::GoldenCarrot) => 3,
+        Some(Item::FlySwarm) => 4,
+        Some(Item::PoopBomb) => 5,
+        Some(Item::Leprechaun) => 6,
+        Some(Item::Lasso) => 7,
+        Some(Item::Tornado) => 8,
+        Some(Item::Stampede) => 9,
+        Some(Item::Haybale) => 10,
+        Some(Item::Pigeon) => 11,
+        Some(Item::Moonshine) => 12,
+        Some(Item::GhostPepper(n)) => 12 + n.clamp(1, 3),
+        Some(Item::MuleCurse) => 16,
+        Some(Item::Ram) => 17,
+    }
+}
+
+fn item_from(c: u8) -> Option<Item> {
+    match c {
+        1 => Some(Item::BearTrap),
+        2 => Some(Item::BeanCan),
+        3 => Some(Item::GoldenCarrot),
+        4 => Some(Item::FlySwarm),
+        5 => Some(Item::PoopBomb),
+        6 => Some(Item::Leprechaun),
+        7 => Some(Item::Lasso),
+        8 => Some(Item::Tornado),
+        9 => Some(Item::Stampede),
+        10 => Some(Item::Haybale),
+        11 => Some(Item::Pigeon),
+        12 => Some(Item::Moonshine),
+        13..=15 => Some(Item::GhostPepper(c - 12)),
+        16 => Some(Item::MuleCurse),
+        17 => Some(Item::Ram),
+        _ => None,
+    }
+}
+
+impl Horse {
+    fn snap(&self) -> HorseSnap {
+        HorseSnap {
+            pos: self.pos.to_array(),
+            heading: self.heading,
+            move_h: self.move_h,
+            speed: self.speed,
+            health: self.health,
+            energy: self.energy,
+            gas: self.gas,
+            t: [
+                self.spur_t,
+                self.fart_t,
+                self.pad_t,
+                self.rocket_t,
+                self.blind_t,
+                self.trap_t,
+                self.fall_t,
+                self.buffalo_t,
+                self.buffalo_cd,
+                self.kick_cd,
+                self.kick_anim,
+                self.shoot_anim,
+                self.gun_cd,
+                self.drift_t,
+                self.flies_t,
+                self.invuln_t,
+                self.spur_cd,
+                self.wall_cd,
+                self.jump_t,
+                self.lep_t,
+                self.spin_t,
+                self.drunk_t,
+                self.mule_t,
+            ],
+            drift_dir: self.drift_dir,
+            steer: self.ctl.steer,
+            fat_extra: self.fat_extra,
+            progress: self.progress,
+            flags: self.nitrous_on as u8 | (self.drifting as u8) << 1 | (self.spur_n.min(7)) << 2,
+            item: item_code(self.item),
+            lap: self.lap as i16,
+            finished: self.finished,
+            dealt: [self.dealt[0] as u16, self.dealt[1] as u16, self.dealt[2] as u16],
+            falls: self.falls as u16,
+            human: self.human,
+            score: self.score,
+        }
+    }
+
+    fn apply_snap(&mut self, s: &HorseSnap) {
+        // Smoothly pull our dead-reckoned position toward the host's; snap if way off (resets, knockbacks).
+        let target = Vec2::from_array(s.pos);
+        let err = target - self.pos;
+        if err.length() > 6.0 {
+            self.pos = target;
+        } else {
+            self.pos += err * 0.5;
+        }
+        self.heading += wrap(s.heading - self.heading) * 0.6;
+        self.move_h += wrap(s.move_h - self.move_h) * 0.6;
+        self.speed = s.speed;
+        self.health = s.health;
+        self.energy = s.energy;
+        self.gas = s.gas;
+        let t = s.t;
+        self.spur_t = t[0];
+        self.fart_t = t[1];
+        self.pad_t = t[2];
+        self.rocket_t = t[3];
+        self.blind_t = t[4];
+        self.trap_t = t[5];
+        self.fall_t = t[6];
+        self.buffalo_t = t[7];
+        self.buffalo_cd = t[8];
+        self.kick_cd = t[9];
+        self.kick_anim = t[10];
+        self.shoot_anim = t[11];
+        self.gun_cd = t[12];
+        self.drift_t = t[13];
+        self.flies_t = t[14];
+        self.invuln_t = t[15];
+        self.spur_cd = t[16];
+        self.wall_cd = t[17];
+        self.jump_t = t[18];
+        self.lep_t = t[19];
+        self.spin_t = t[20];
+        self.drunk_t = t[21];
+        self.mule_t = t[22];
+        self.drift_dir = s.drift_dir;
+        if !self.is_player {
+            self.ctl.steer = s.steer;
+        }
+        self.fat_extra = s.fat_extra;
+        self.progress = s.progress;
+        self.nitrous_on = s.flags & 1 != 0;
+        self.drifting = s.flags & 2 != 0;
+        self.spur_n = (s.flags >> 2) & 7;
+        self.item = item_from(s.item);
+        self.lap = s.lap as i32;
+        self.finished = s.finished;
+        self.dealt = [s.dealt[0] as u32, s.dealt[1] as u32, s.dealt[2] as u32];
+        self.falls = s.falls as u32;
+        self.human = s.human;
+        self.score = s.score;
+    }
+}
+
+/// Host: package the world ~30 times a second for the net layer to broadcast.
+#[allow(clippy::too_many_arguments)]
+pub fn host_snapshot(
+    time: Res<Time>,
+    mut net: ResMut<Net>,
+    race: Res<RaceState>,
+    horses: Query<&Horse>,
+    traps: Query<&Trap>,
+    bullets: Query<&Bullet>,
+    poops: Query<&Poop>,
+    pickups: Query<&Pickup>,
+    hurdles: Query<&Hurdle>,
+    cows: Query<&RoadCow>,
+    mut shake: ResMut<CamShake>,
+    mut timer: Local<f32>,
+    item_ents: Query<&crate::items::ItemEnt>,
+) {
+    if !net.is_host() {
+        return;
+    }
+    *timer += time.delta_secs();
+    if *timer < 1.0 / 30.0 {
+        return;
+    }
+    *timer = 0.0;
+    let mut hs: Vec<(usize, HorseSnap)> = horses.iter().map(|h| (h.roster_idx, h.snap())).collect();
+    hs.sort_by_key(|x| x.0);
+    let n_pick = pickups.iter().map(|p| p.index + 1).max().unwrap_or(0);
+    let mut eaten = vec![0u8; n_pick.div_ceil(8)];
+    for p in &pickups {
+        if !p.active {
+            eaten[p.index / 8] |= 1 << (p.index % 8);
+        }
+    }
+    net.outgoing_snapshot = Some(Snapshot {
+        time: race.time,
+        countdown: race.countdown,
+        started: race.started,
+        horses: hs.into_iter().map(|x| x.1).collect(),
+        traps: traps.iter().map(|t| (t.id, t.pos.to_array())).collect(),
+        bullets: bullets.iter().map(|b| (b.id, b.pos.to_array(), b.vel.to_array())).collect(),
+        poops: poops.iter().map(|p| (p.id, p.pos.to_array(), p.vel.to_array())).collect(),
+        eaten,
+        hurdles_down: {
+            let n = hurdles.iter().map(|h| h.index + 1).max().unwrap_or(0);
+            let mut v = vec![0u8; n.div_ceil(8)];
+            for h in hurdles.iter().filter(|h| h.down) {
+                v[h.index / 8] |= 1 << (h.index % 8);
+            }
+            v
+        },
+        cows_down: cows.iter().filter(|c| c.down).fold(0u8, |m, c| m | (1 << c.index.min(7))),
+        shake: shake.2,
+        items: item_ents.iter().map(|i| i.snap()).collect(),
+    });
+    shake.2 = [0.0; 8];
+}
+
+/// Host: turn the latest network input of each remote human into their horse's controls.
+pub fn host_apply_inputs(mut net: ResMut<Net>, mut horses: Query<&mut Horse>) {
+    if !net.is_host() {
+        return;
+    }
+    for mut h in &mut horses {
+        if !h.human || h.slot == net.local_slot() || h.finished.is_some() {
+            continue;
+        }
+        let Some(inp) = net.inputs.get(&h.slot).copied() else { continue };
+        let seen = net.seen_presses.entry(h.slot).or_insert(inp.presses);
+        let edge = |k: usize| inp.presses[k] != seen[k];
+        h.ctl = Control {
+            throttle: inp.throttle,
+            steer: inp.steer.clamp(-1.0, 1.0),
+            nitrous: inp.nitrous,
+            drift: inp.drift,
+            spur: edge(0),
+            use_item: edge(1),
+            buffalo: edge(2),
+            kick: edge(3),
+            reset: edge(4),
+            shoot: edge(5),
+            jump: edge(6),
+        };
+        *seen = inp.presses;
+    }
+}
+
+/// Client: send our controls to the host (buttons as counters).
+pub fn client_send_input(mut net: ResMut<Net>, horses: Query<&Horse>) {
+    if !net.is_client() {
+        return;
+    }
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let c = h.ctl;
+    for (k, on) in [c.spur, c.use_item, c.buffalo, c.kick, c.reset, c.shoot, c.jump].into_iter().enumerate() {
+        if on {
+            net.my_presses[k] = net.my_presses[k].wrapping_add(1);
+        }
+    }
+    net.outgoing_input = Some(NetInput { throttle: c.throttle, steer: c.steer, nitrous: c.nitrous, drift: c.drift, presses: net.my_presses });
+}
+
+/// Client: dead-reckon between snapshots, then fold in the newest snapshot and spawn/despawn replicated things.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub fn client_apply_snapshot(
+    mut commands: Commands,
+    time: Res<Time>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut net: ResMut<Net>,
+    mut race: ResMut<RaceState>,
+    mut shake: ResMut<CamShake>,
+    mut sfx: ResMut<SfxQueue>,
+    mut horses: Query<(Entity, &mut Horse)>,
+    traps: Query<(Entity, &Trap)>,
+    mut bullets: Query<(Entity, &mut Bullet, &mut Transform), Without<Poop>>,
+    mut poops: Query<(Entity, &mut Poop, &mut Transform), Without<Bullet>>,
+    mut pickups: Query<(&mut Pickup, &mut Visibility)>,
+    mut hurdles: Query<&mut Hurdle>,
+    mut cows: Query<(&mut RoadCow, &mut HorseAnim), Without<Horse>>,
+    track: Res<Track>,
+) {
+    if !net.is_client() {
+        return;
+    }
+    let dt = time.delta_secs().min(0.05);
+    for (_, mut h) in &mut horses {
+        if h.fall_t <= 0.0 && h.trap_t <= 0.0 {
+            let f = fwd(h.move_h);
+            let sp = h.speed;
+            h.pos += f * sp * dt;
+        }
+        // keep the track index current (camera, AI autoplay and audio use it)
+        let i = track.nearest(h.pos, h.idx);
+        h.idx = i;
+    }
+    for (_, mut b, mut tr) in &mut bullets {
+        let v = b.vel;
+        b.pos += v * dt;
+        tr.translation = b.pos;
+    }
+    let t = time.elapsed_secs();
+    for (_, mut p, mut tr) in &mut poops {
+        p.vel.y -= 32.0 * dt;
+        let v = p.vel;
+        p.pos += v * dt;
+        tr.translation = p.pos;
+        tr.rotation = Quat::from_rotation_y(t * 9.0);
+    }
+
+    let Some(snap) = net.incoming_snapshot.take() else { return };
+    race.time = snap.time;
+    race.countdown = snap.countdown;
+    race.started = snap.started;
+    shake.0 += snap.shake[(net.local_slot() as usize).min(7)];
+    net.item_snap = Some(snap.items.clone());
+    let mut by_idx: Vec<Entity> = vec![Entity::PLACEHOLDER; snap.horses.len()];
+    for (e, mut h) in &mut horses {
+        let Some(s) = snap.horses.get(h.roster_idx) else { continue };
+        by_idx[h.roster_idx] = e;
+        let (old_health, old_fart, old_buff, old_spur) = (h.health, h.fart_t, h.buffalo_t, h.spur_t);
+        h.apply_snap(s);
+        if h.health < old_health - 4.0 {
+            debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 2.0), 8, 8.0);
+        }
+        if h.fart_t > old_fart + 0.5 {
+            let at = h.pos - fwd(h.heading) * 3.0;
+            spawn_cloud(&mut commands, &fx, &ma, e, at, 4.5 * h.stats.fart_scale, 5.0, 0.0);
+        }
+        if h.spur_t > old_spur + 0.5 {
+            spur_fx(&mut commands, &fx, &ma, h.pos, h.heading);
+        }
+        if h.buffalo_t > old_buff + 1.0 {
+            debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.5), 14, 8.0);
+        }
+    }
+    let owner = by_idx.first().copied().unwrap_or(Entity::PLACEHOLDER);
+
+    // traps
+    for (e, tr) in &traps {
+        if !snap.traps.iter().any(|(id, _)| *id == tr.id) {
+            commands.entity(e).despawn();
+            sfx.0.push((Sfx::Snap, tr.pos));
+            debris_burst(&mut commands, &fx, &ma, gv3(tr.pos, 0.5), 6, 6.0);
+        }
+    }
+    for (id, p) in &snap.traps {
+        if !traps.iter().any(|(_, t)| t.id == *id) {
+            spawn_trap(&mut commands, &fx, &ma, *id, owner, Vec2::from_array(*p));
+        }
+    }
+    // bullets
+    for (e, mut b, _) in &mut bullets {
+        match snap.bullets.iter().find(|x| x.0 == b.id) {
+            Some((_, p, v)) => {
+                b.pos = Vec3::from_array(*p);
+                b.vel = Vec3::from_array(*v);
+            }
+            None => commands.entity(e).despawn(),
+        }
+    }
+    for (id, p, v) in &snap.bullets {
+        if !bullets.iter().any(|(_, b, _)| b.id == *id) {
+            let pos = Vec3::from_array(*p);
+            let vel = Vec3::from_array(*v);
+            spawn_bullet(&mut commands, &fx, &ma, *id, owner, pos, vel);
+            muzzle_fx(&mut commands, &fx, &ma, pos, vel.normalize_or_zero());
+        }
+    }
+    // poops
+    for (e, mut pp, _) in &mut poops {
+        match snap.poops.iter().find(|x| x.0 == pp.id) {
+            Some((_, p, v)) => {
+                pp.pos = Vec3::from_array(*p);
+                pp.vel = Vec3::from_array(*v);
+            }
+            None => {
+                let p2 = Vec2::new(pp.pos.x, pp.pos.z);
+                commands.entity(e).despawn();
+                sfx.0.push((Sfx::Boom, p2));
+                poop_blast_fx(&mut commands, &fx, &ma, p2);
+                spawn_cloud(&mut commands, &fx, &ma, owner, p2, 5.0, 3.0, 0.0);
+            }
+        }
+    }
+    for (id, p, v) in &snap.poops {
+        if !poops.iter().any(|(_, pp, _)| pp.id == *id) {
+            spawn_poop(&mut commands, &fx, &ma, *id, owner, Vec3::from_array(*p), Vec3::from_array(*v), None, 0);
+        }
+    }
+    // pickups
+    for (mut pk, mut vis) in &mut pickups {
+        let gone = snap.eaten.get(pk.index / 8).is_some_and(|b| b & (1 << (pk.index % 8)) != 0);
+        pk.active = !gone;
+        *vis = if gone { Visibility::Hidden } else { Visibility::Inherited };
+    }
+    for mut hd in &mut hurdles {
+        let down = snap.hurdles_down.get(hd.index / 8).is_some_and(|b| b & (1 << (hd.index % 8)) != 0);
+        if down && !hd.down {
+            hd.down = true;
+            debris_burst(&mut commands, &fx, &ma, gv3(hd.pos, 0.8), 8, 7.0);
+            sfx.0.push((Sfx::Snap, hd.pos));
+        }
+    }
+    for (mut cow, mut anim) in &mut cows {
+        if snap.cows_down & (1 << cow.index.min(7)) != 0 && !cow.down {
+            cow.down = true;
+            anim.graze = false;
+            anim.dead = true;
+            debris_burst(&mut commands, &fx, &ma, gv3(cow.pos, 1.2), 14, 9.0);
+        }
+    }
+}
+/// Crossing a standing hurdle section: clear it if high enough, otherwise flatten it (it stays down) and pay for it.
+#[allow(clippy::too_many_arguments)]
+fn hurdle_hits(
+    mut commands: Commands,
+    track: Res<Track>,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    race: Res<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut shake: ResMut<CamShake>,
+    mut sfx: ResMut<SfxQueue>,
+    mut horses: Query<&mut Horse>,
+    mut hurdles: Query<&mut Hurdle>,
+) {
+    for mut h in &mut horses {
+        let now = h.progress.rem_euclid(track.len);
+        let prev = h.prev_prog;
+        h.prev_prog = now;
+        if !race.started || prev < 0.0 || now < prev || now - prev > 40.0 || h.fall_t > 0.0 || h.on.is_some() {
+            continue;
+        }
+        for mut hd in &mut hurdles {
+            if hd.down || !(prev < hd.s && now >= hd.s) {
+                continue;
+            }
+            let lat = (h.pos - hd.pos).dot(normal(hd.tan)) + (hd.lo + hd.hi) * 0.5;
+            if lat < hd.lo - 0.4 || lat > hd.hi + 0.4 {
+                continue;
+            }
+            if h.air() > HURDLE_CLEAR || h.invuln_t > 0.0 {
+                if h.human && h.air() > HURDLE_CLEAR {
+                    callout.say_to(h.slot, pick(&["CLEAN JUMP!", "majestic.", "the horse has wings (it doesn't)", "HOOVES UP!"]), GOLD, 0.7);
+                }
+                continue;
+            }
+            hd.down = true;
+            h.health -= HURDLE_DAMAGE;
+            h.speed *= 0.55;
+            h.trap_t = h.trap_t.max(0.45);
+            debris_burst(&mut commands, &fx, &ma, gv3(hd.pos, 0.8), 10, 8.0);
+            sfx.0.push((Sfx::Snap, hd.pos));
+            if h.human {
+                shake.add(h.slot, 0.7);
+                callout.say_to(h.slot, pick(&["HURDLE: DEMOLISHED. (press SPACE to jump)", "you were supposed to jump that", "*clatter* OW", "that was a hurdle, not a suggestion"]), RED, 1.4);
+            }
+            if auto_log() {
+                println!("[horse] hurdle knocked: {} air={:.2}", h.name, h.air());
+            }
+            break;
+        }
+    }
+}
+
+fn animate_hurdles(time: Res<Time>, mut q: Query<(&mut Hurdle, &mut Transform)>) {
+    let dt = time.delta_secs();
+    for (mut hd, mut tr) in &mut q {
+        if hd.down && hd.fall < 1.0 {
+            hd.fall = (hd.fall + dt * 5.0).min(1.0);
+            // tips over forward, ends up flat on the dirt (and stays there)
+            let a = hd.fall * 1.45;
+            tr.rotation = Quat::from_rotation_y(hd.yaw) * Quat::from_rotation_x(a);
+            tr.translation.y = ground(hd.pos) + 0.05 * hd.fall;
+        }
+    }
+}
+/// Ploughing into a grazing cow: big hit, big slowdown, cow keels over for the rest of the race.
+#[allow(clippy::too_many_arguments)]
+fn cow_hits(
+    mut commands: Commands,
+    fx: Res<FxAssets>,
+    ma: Res<ModelAssets>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut shake: ResMut<CamShake>,
+    mut sfx: ResMut<SfxQueue>,
+    mut horses: Query<&mut Horse>,
+    mut cows: Query<(&mut RoadCow, &mut HorseAnim), Without<Horse>>,
+) {
+    if !race.started {
+        return;
+    }
+    for mut h in &mut horses {
+        if h.fall_t > 0.0 {
+            continue;
+        }
+        for (mut cow, mut anim) in &mut cows {
+            if cow.down || h.pos.distance(cow.pos) > COW_R + 0.8 * h.stats.scale {
+                continue;
+            }
+            if h.air() > COW_CLEAR || h.invuln_t > 0.0 {
+                continue;
+            }
+            cow.down = true;
+            anim.graze = false;
+            anim.dead = true;
+            h.health -= COW_DAMAGE;
+            h.speed *= 0.35;
+            h.trap_t = h.trap_t.max(0.6);
+            debris_burst(&mut commands, &fx, &ma, gv3(cow.pos, 1.2), 14, 9.0);
+            sfx.0.push((Sfx::Boom, cow.pos));
+            if h.human {
+                shake.add(h.slot, 1.2);
+                callout.say_to(h.slot, pick(&["YOU HIT A COW.", "MOO-RDER", "the cow did not consent to this", "cow: tipped. horse: hurt."]), RED, 1.8);
+            } else {
+                feed.push(format!("{} ran over a cow. {}", h.name, pick(&["The cow is fine.", "Udderly tragic.", "Moo."])));
+            }
+            if auto_log() {
+                println!("[horse] cow hit: {} air={:.2}", h.name, h.air());
+            }
+            if h.health <= 0.0 {
+                knock_down(&mut h, &mut race, &mut callout, &mut feed);
+            }
+            break;
+        }
+    }
+}
+/// Spurred: blood flicks off both flanks. Bigger, nastier spurs = more of it.
+/// Spurred: a jingle of gold sparks off both heels and a kick of dust behind.
+fn spur_fx(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, pos: Vec2, heading: f32) {
+    let mut rng = rand::thread_rng();
+    let f = fwd(heading);
+    let side = Vec2::new(-f.y, f.x);
+    for k in 0..18 {
+        let s = if k % 2 == 0 { 1.0 } else { -1.0 };
+        let p = pos + side * 0.8 * s - f * 0.2;
+        let v = v3(side * s, 0.0) * rng.gen_range(2.0..5.0) + Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(2.0..6.0), rng.gen_range(-1.0..1.0)) - v3(f, 0.0) * 4.0;
+        let m = if k % 3 == 0 { &fx.spark2 } else { &fx.gold };
+        spawn_dust(commands, &ma.cube, m, gv3(p, 1.6), v, rng.gen_range(0.06..0.13), rng.gen_range(0.3..0.6), 14.0);
+    }
+    for _ in 0..5 {
+        let p = pos - f * 1.8 + side * rng.gen_range(-0.8..0.8);
+        let v = Vec3::new(rng.gen_range(-1.5..1.5), rng.gen_range(1.0..3.0), rng.gen_range(-1.5..1.5)) - v3(f, 0.0) * 5.0;
+        spawn_dust(commands, &ma.sphere, &fx.puff, gv3(p, 0.5), v, rng.gen_range(0.7..1.1), 0.8, 0.0);
+    }
+}
+
+#[allow(dead_code)]
+fn blood_fx(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, pos: Vec2, heading: f32, amount: f32) {
+    let mut rng = rand::thread_rng();
+    let f = fwd(heading);
+    let side = Vec2::new(-f.y, f.x);
+    let n = (6.0 + 22.0 * amount.clamp(0.2, 1.2)) as usize;
+    for k in 0..n {
+        let s = if k % 2 == 0 { 1.0 } else { -1.0 };
+        let p = pos + side * 0.75 * s - f * 0.2;
+        let v = v3(side * s, 0.0) * rng.gen_range(2.0..6.0) + Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(1.5..5.0), rng.gen_range(-1.0..1.0)) - v3(f, 0.0) * 3.0;
+        let m = &fx.blood[rng.gen_range(0..fx.blood.len())];
+        spawn_dust(commands, &ma.sphere, m, gv3(p, 1.7), v, rng.gen_range(0.06..0.16) * (0.6 + 0.4 * amount), rng.gen_range(0.5..0.9), 22.0);
+    }
+}

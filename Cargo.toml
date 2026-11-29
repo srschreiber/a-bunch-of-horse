@@ -1,0 +1,31 @@
+﻿[package]
+name = "horse"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+bincode = "1.3"
+renet = "2.0.1"
+renet_netcode = "2.0.1"
+steamworks = { version = "0.13", optional = true }
+renet_steam = { version = "4.0.0", optional = true }
+
+bevy = { version = "=0.20.1", features = ["bevy_solari", "wav"] }
+
+# Playable debug builds: optimise dependencies, keep our own crate quick to compile.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+
+[features]
+# Steam lobbies/invites + Steam networking. Needs the Steam client running (dev uses Valve's test app 480).
+steam = ["dep:steamworks", "dep:renet_steam"]
+

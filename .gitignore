@@ -1,0 +1,6 @@
+﻿/target
+# machine-specific build settings (local target dir)
+/.cargo/
+# Steamworks redistributable: copy from the Steamworks SDK for steam builds
+/redist/*.dll
+*.prev-*.exe

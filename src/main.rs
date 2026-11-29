@@ -1,0 +1,250 @@
+//! HORSE â€” a silly roguelike kart racer, but with horses (and a large rider).
+
+mod audio;
+mod catchphrase;
+mod data;
+mod gfx;
+mod hud;
+mod items;
+mod pad;
+mod menus;
+mod model;
+mod net;
+mod race;
+mod real;
+mod rt;
+mod smooth;
+mod speedfx;
+#[cfg(feature = "steam")]
+mod steam;
+mod track;
+
+use bevy::anti_alias::taa::TemporalAntiAliasing;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::light::{CascadeShadowConfigBuilder, DirectionalLightShadowMap};
+use bevy::pbr::{DistanceFog, FogFalloff};
+use bevy::pbr::{ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel};
+use bevy::post_process::bloom::Bloom;
+use bevy::post_process::motion_blur::MotionBlur;
+use bevy::prelude::*;
+use bevy::window::{MonitorSelection, WindowMode, WindowResolution};
+
+#[derive(States, Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum GameState {
+    #[default]
+    BreedSelect,
+    /// Rider customisation.
+    Rider,
+    Lobby,
+    Race,
+    Results,
+    Shop,
+}
+
+#[derive(Component)]
+pub struct MainCamera;
+
+/// Direction toward the sun (shared by the light, sky dome and fog glow).
+pub const SUN_DIR: Vec3 = Vec3::new(0.72, 0.42, 0.55);
+
+/// Atmospheric haze: far hills fade blue, mountains stay visible on the horizon.
+pub fn haze() -> FogFalloff {
+    FogFalloff::from_visibility_colors(1600.0, Color::srgb(0.35, 0.36, 0.42), Color::srgb(0.75, 0.8, 0.9))
+}
+
+/// Debug/test mode (env HORSE_AUTOPLAY=1): AI drives the player and menus advance themselves.
+#[derive(Resource)]
+pub struct AutoPlay(pub bool);
+
+/// Gradient sky dome that follows the camera. Its material tint is set per map.
+#[derive(Component)]
+pub struct SkyDome;
+
+#[derive(Resource)]
+pub struct SkyMat(pub Handle<StandardMaterial>);
+
+impl FromWorld for SkyMat {
+    fn from_world(world: &mut World) -> Self {
+        SkyMat(world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+            base_color: Color::srgb(0.55, 0.78, 0.98),
+            unlit: true,
+            fog_enabled: false,
+            cull_mode: None,
+            ..default()
+        }))
+    }
+}
+
+fn main() {
+    // HORSE_TRACKCHECK: generate every track, print overlap / climb stats, and quit.
+    if std::env::var("HORSE_TRACKCHECK").is_ok() {
+        for i in 0..5 {
+            let t = track::Track::generate(&data::map_for(i));
+            println!("[horse]   branches: {}", t.branches.len());
+        }
+        return;
+    }
+    let testing = std::env::var("HORSE_AUTOPLAY").is_ok();
+    // Steam first: the overlay has to hook in before the renderer creates its device.
+    #[cfg(feature = "steam")]
+    let steam = steam::init();
+    let mut app = App::new();
+    #[cfg(feature = "steam")]
+    if let Some(s) = steam {
+        app.insert_resource(s).add_plugins(net::SteamNetPlugin);
+    }
+    if testing {
+        app.add_plugins((
+            bevy::diagnostic::FrameTimeDiagnosticsPlugin::default(),
+            bevy::diagnostic::LogDiagnosticsPlugin { wait_duration: std::time::Duration::from_secs(10), ..default() },
+        ));
+    }
+    app
+        .add_plugins(DefaultPlugins.set(AssetPlugin { file_path: asset_dir(), ..default() }).set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "HORSE".into(),
+                resolution: WindowResolution::new(1600, 900),
+                // Native-res borderless fullscreen by default (F11 toggles); windowed for autoplay tests.
+                mode: if testing { WindowMode::Windowed } else { WindowMode::BorderlessFullscreen(MonitorSelection::Current) },
+                ..default()
+            }),
+            ..default()
+        }))
+        .add_plugins(gfx::GfxPlugin)
+        .add_plugins(rt::RtPlugin)
+        .insert_resource(DirectionalLightShadowMap { size: 4096 })
+        .insert_resource(ClearColor(Color::srgb(0.55, 0.78, 0.98)))
+        .insert_resource(GlobalAmbientLight { color: Color::srgb(0.8, 0.88, 1.0), brightness: 400.0, ..default() })
+        .init_state::<GameState>()
+        .init_resource::<data::Run>()
+        .insert_resource(AutoPlay(std::env::var("HORSE_AUTOPLAY").is_ok()))
+        .init_resource::<model::ModelAssets>()
+        .init_resource::<SkyMat>()
+        .add_systems(Startup, setup_global)
+        .add_plugins((menus::MenusPlugin, race::RacePlugin, hud::HudPlugin, audio::AudioFxPlugin, net::NetPlugin, real::RealModelsPlugin, items::ItemsPlugin, speedfx::SpeedFxPlugin, pad::PadPlugin))
+        .init_resource::<catchphrase::Catchphrase>()
+        .init_resource::<catchphrase::PhraseBank>()
+        .add_systems(Update, (model::animate_parts, debug_shots, toggle_fullscreen, follow_sky, catchphrase::poll_catchphrase, catchphrase::sync_phrase_bank))
+        .run();
+}
+
+/// Models live in ./assets next to the exe when shipped; during development, in the crate folder.
+fn asset_dir() -> String {
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("assets"))) {
+        if dir.join("models").exists() {
+            return dir.to_string_lossy().into_owned();
+        }
+    }
+    concat!(env!("CARGO_MANIFEST_DIR"), "/assets").to_string()
+}
+
+fn setup_global(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, sky_mat: Res<SkyMat>) {
+    commands.spawn((
+        Camera3d::default(),
+        bevy::camera::Hdr,
+        Tonemapping::TonyMcMapface,
+        Bloom { intensity: 0.12, ..Bloom::NATURAL },
+        // TAA instead of MSAA so SSAO (contact shadows under hooves, in grass) and motion blur can run.
+        Msaa::Off,
+        TemporalAntiAliasing::default(),
+        ScreenSpaceAmbientOcclusion { quality_level: ScreenSpaceAmbientOcclusionQualityLevel::High, ..default() },
+        MotionBlur { shutter_angle: 0.6, samples: 3, ..default() },
+        // Soft shadow edges, resolved by TAA.
+        bevy::light::ShadowFilteringMethod::Temporal,
+        bevy::render::view::ColorGrading {
+            global: bevy::render::view::ColorGradingGlobal { post_saturation: 1.12, exposure: 0.1, ..default() },
+            shadows: bevy::render::view::ColorGradingSection { contrast: 1.06, ..default() },
+            highlights: bevy::render::view::ColorGradingSection { contrast: 1.04, ..default() },
+            ..default()
+        },
+        Projection::Perspective(PerspectiveProjection { fov: 70f32.to_radians(), far: 2000.0, ..default() }),
+        Transform::from_xyz(0.0, 3.0, 10.0).looking_at(Vec3::new(0.0, 1.5, 0.0), Vec3::Y),
+        DistanceFog {
+            color: Color::srgb(0.62, 0.76, 0.92),
+            // warm glow when looking toward the sun
+            directional_light_color: Color::srgba(1.0, 0.85, 0.6, 0.55),
+            directional_light_exponent: 24.0,
+            falloff: haze(),
+        },
+        MainCamera,
+    ));
+    commands.spawn((
+        // Low, warm late-afternoon sun: long shadows, golden rim light.
+        DirectionalLight { illuminance: 11000.0, color: Color::srgb(1.0, 0.94, 0.84), shadow_maps_enabled: true, ..default() },
+        Transform::from_translation(SUN_DIR * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
+        CascadeShadowConfigBuilder { num_cascades: 4, first_cascade_far_bound: 18.0, maximum_distance: 320.0, ..default() }.build(),
+    ));
+
+    // Sky dome: vertex colours go from bright at the horizon to deeper at the zenith.
+    let mut sky = Sphere::new(1.0).mesh().uv(128, 64);
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(pos)) = sky.attribute(Mesh::ATTRIBUTE_POSITION) {
+        let cols: Vec<[f32; 4]> = pos
+            .iter()
+            .map(|p| {
+                // Horizon haze -> deep zenith blue, plus a warm halo and a bright disc around the sun.
+                let d = Vec3::from_array(*p).normalize();
+                let k = d.y.max(0.0).powf(0.5);
+                let zen = Vec3::new(0.55, 0.75, 1.05);
+                let hor = Vec3::new(1.25, 1.22, 1.18);
+                let mut c = hor.lerp(zen, k);
+                let sd = d.dot(SUN_DIR).max(0.0);
+                c += Vec3::new(0.9, 0.6, 0.3) * sd.powf(8.0) * 0.6 + Vec3::new(1.0, 0.9, 0.7) * sd.powf(64.0) * 1.5 + Vec3::splat(sd.powf(900.0) * 30.0);
+                if d.y < 0.0 {
+                    c = hor * 0.9;
+                }
+                [c.x, c.y, c.z, 1.0]
+            })
+            .collect();
+        sky.insert_attribute(Mesh::ATTRIBUTE_COLOR, cols);
+    }
+    commands.spawn((
+        Mesh3d(meshes.add(sky)),
+        MeshMaterial3d(sky_mat.0.clone()),
+        Transform::from_scale(Vec3::splat(1500.0)),
+        SkyDome,
+        bevy::light::NotShadowCaster,
+    ));
+}
+
+fn follow_sky(cam: Query<&Transform, (With<MainCamera>, Without<SkyDome>)>, mut sky: Query<&mut Transform, With<SkyDome>>) {
+    let Ok(c) = cam.single() else { return };
+    for mut s in &mut sky {
+        s.translation = c.translation;
+    }
+}
+
+fn toggle_fullscreen(keys: Res<ButtonInput<KeyCode>>, mut windows: Query<&mut Window>) {
+    if !keys.just_pressed(KeyCode::F11) {
+        return;
+    }
+    for mut w in &mut windows {
+        w.mode = match w.mode {
+            WindowMode::Windowed => WindowMode::BorderlessFullscreen(MonitorSelection::Current),
+            _ => WindowMode::Windowed,
+        };
+    }
+}
+
+/// Debug: env HORSE_SHOTS=<folder> saves a screenshot every few seconds.
+fn debug_shots(
+    mut commands: Commands,
+    time: Res<Time>,
+    state: Res<State<GameState>>,
+    rt: Res<rt::Rt>,
+    mut next_at: Local<f32>,
+    mut n: Local<u32>,
+) {
+    let Ok(dir) = std::env::var("HORSE_SHOTS") else { return };
+    let t = time.elapsed_secs();
+    if t < 2.0 || t < *next_at {
+        return;
+    }
+    *next_at = t + 3.0;
+    *n += 1;
+    let mode = if rt.active() { "rt" } else { "raster" };
+    let path = format!("{dir}/shot_{:03}_{:?}_{mode}.png", *n, state.get());
+    commands
+        .spawn(bevy::render::view::screenshot::Screenshot::primary_window())
+        .observe(bevy::render::view::screenshot::save_to_disk(path));
+}
+

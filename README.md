@@ -1,0 +1,137 @@
+# HORSE
+
+A silly roguelike kart racer with horses (and other ungulates), farts, and a large rider.
+Rust + Bevy 0.20.1 (with Solari ray tracing), native Windows build.
+
+## Run
+
+```powershell
+$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+cargo run            # from this folder (src/horse)
+cargo run --release  # smoother, slower first build
+```
+
+Assets: the game reads `assets/` from next to the exe if it's there, otherwise from this folder. When shipping, copy `assets/` next to `horse.exe`.
+
+Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.toml`, which avoids the 260-char path limit).
+
+## Controls
+
+| Key | Action |
+|---|---|
+| W / S | gallop / brake (reverse) |
+| A / D | steer |
+| SPACE | jump (clear hurdles and cows) |
+| V | spur: speed kick. You bank 3 spur charges (the rowel icons) that refill one at a time; kick them back to back for a bigger chain boost. No harm to the horse. |
+| SHIFT (hold) | carrot on a stick: your cowboy dangles a carrot off a fishing pole and the horse chases it. A big jet-style boost that burns the CARROT bar |
+| CTRL or right mouse (hold) | drift: hold through a turn, release for a boost. Three tiers like a kart racer: dirt (0.4 s), rock (1 s) and lava (1.7 s), each a bigger boost |
+| F or left mouse | fire your weapon: the flintlock pistol by default (35 damage, ~6.5 s reload), or whatever you equipped at the outfitter. The crosshair snaps to whoever you'd hit (red = locked + loaded) |
+| E | use item (see the item list below) |
+| T | shout your own catchphrase (set on the cowboy screen); a random taunt if you haven't set one |
+| Y | random redneck taunt (voiced) |
+| M | mute / unmute all sound |
+| F11 | toggle fullscreen / windowed (starts borderless fullscreen at native res) |
+| F7 | toggle ray-traced lighting (Solari GI + shadows; needs a ray-tracing GPU, starts off) |
+| Q | Cape Buffalo form: plow rivals, eat bear traps (recharges) |
+| C | Mule Kick: buck rivals right behind you (20 s recharge; the Mule Kick skill shortens it). The announcer reminds everyone never to stand behind a horse |
+| R | reset onto the track |
+| ESC | back to the title screen (leaves an online game); on the title screen, quit |
+
+**Controller** (Xbox layout, any XInput / SDL pad): RT gallop, LT brake, left stick steer, RB drift (hold), LB carrot boost (hold), A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad right catchphrase, View reset. In menus: D-pad or stick to move, A to confirm, B back, X your cowboy, Y host online.
+
+Menus: W/S or mouse to pick, ENTER or click to confirm. Title screen: **H** host online, **J** join online, **C** customise your cowboy.
+
+## Multiplayer (online)
+
+Up to 6 riders. Any empty grid spots are filled with AI rivals.
+
+1. **Host:** press **H** on the title screen. The lobby shows the address your friends should type, for example `192.168.1.20:5757`. On your home network that works as is. Over the internet, forward **UDP port 5757** on your router to your PC. Press ENTER once everyone has joined.
+2. **Join:** press **J**, type the host's address (the `:5757` can be left off), and press ENTER.
+
+The host runs the whole race. Everyone else sends their controls and sees the race as the host simulates it. Each rider keeps their own money, skill points and upgrades. After each race everyone shops, and the next race starts once all riders have picked NEXT RACE. Online runs have no strikes: you play all 5 races together. If someone drops mid-race, the AI takes over their horse.
+
+The direct-IP connection is unencrypted, so use it to play with friends; the Steam build below is the release path.
+
+### Steam build (lobbies + friend invites)
+
+```powershell
+cargo run --features steam
+```
+
+The Steam client must be running. With this build, **H** creates a friends-only Steam lobby and the game runs over Steam's relay network, so nobody needs to forward ports.
+- **Inviting:** in the lobby, press **I** to open the Steam overlay's invite dialog, or Shift+Tab and invite from your friends list.
+- **Joining:** a friend accepts the invite and lands in your lobby. Their copy of the game has to be open to receive it, and that copy also needs the Steam build.
+- **Rejoining:** while you're hosting, friends can also right-click you and choose **Join Game**.
+- **Falling back to direct IP:** if Steam isn't running, or you set `HORSE_NO_STEAM=1`, the game uses direct IP.
+
+Development uses Valve's public test app **480** ("Spacewar"), so Steam shows you as playing Spacewar. Because of that, launching the game from a Steam invite while it's closed starts Spacewar instead; open Horse first, then accept. Once Horse has its own Steamworks App ID:
+1. Set `DEV_APP_ID` in `src/steam.rs`, or set `HORSE_STEAM_APPID`.
+2. Ship `steam_api64.dll` next to `horse.exe`. The build copies it from `redist/`.
+3. Set the Steam launch options so `+connect_lobby <id>` reaches the game. That makes cold-start invites work.
+
+Testing: `HORSE_STEAM_LOBBY=<lobby id>` joins a lobby at startup; the host prints the id in its log. You need two Steam accounts on two PCs, because one account can't join its own lobby.
+
+To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_JOIN=127.0.0.1`, alongside `HORSE_AUTOPLAY=1`.
+
+## How it works
+
+- **Breeds:** Thoroughbred, Mustang, Clydesdale, Mini Horse, Donkey, Zebra, Deer. Each has different speed, acceleration, handling and health.
+- **Skill first:** races are fast (everything runs at 1.5x the breed stats). Scraping the rail costs a lot of speed, so clean lines and drift boosts win races. AI rubber-banding is mild, and items are a smaller random spice.
+- **Health:** damage from rivals, walls, hurdles and cows. At 0 the horse flips onto its back, the rider is launched, and you're reset onto the track.
+- **Walls hurt:** glancing off the rail only costs speed, but hitting it at an angle does real damage, scaled by how fast you were going *into* it. A hard enough hit throws you off: wipeout, then you're reset onto the track. AI rivals get some crash assist, as in most kart racers. The **Horse Helmet** upgrade cuts crash damage.
+- **Spurs:** your cowboy wears real spurs. On every spur his heels swing out and jab, and gold sparks jingle off them. Each charge takes about 5.5 s to come back. **Gentle Spurs** speeds that up; **Silver Spurs** / **Golden Rowels** from the outfitter add charges.
+- **Hurdles:** one row of hurdles per lap spans the whole track. Jump them with SPACE. Hit one and it stays knocked over for the rest of the race, while you take damage and get slowed.
+- **Cows:** two cows graze on the racing line. Go around, or time a good jump. Hit one and it keels over for good, and you take a big hit and a big slowdown.
+- **Tracks:** each of the 5 tracks is a hand-shaped layout with very long straights (1.1-1.4 km main straights, built for flat-out speed) and only a few corners, and hills along the lap. Climbs slow you down and descents speed you up, and the horse pitches with the slope.
+- **Shortcuts:** each track can have optional shortcuts, with a sign, a gap in the fence and a callout as you approach:
+  - **Goat Trail:** much shorter, but narrow and extremely twisty. Halfway along, a rickety bridge only holds skinny horses (weight 1.5 or less: Horse Cardio, or a light breed). Anything heavier, or a buffalo, breaks it and goes down.
+  - **Old Highway:** a longer, wide, gently curving bypass around a twisty section, which suits top-speed builds.
+  AI riders take the shortcut their build suits.
+- **Energy (CARROT bar):** refills over time and fuels the carrot-on-a-stick boost. The rider is fat, which slows the refill. The **Rider Diet** upgrade slims him down (you can see it in the shop).
+- **Beans:** the can of beans item is an instant fart blast (the **Bean Power** upgrade makes it stronger). The green cloud it leaves blinds anyone who runs into it.
+- **Pistols:** every rider carries an old-school flintlock. A shot auto-aims at the nearest rival in a forward cone and does big damage, enough to knock a hurt horse over. Reloading takes forever, and a buffalo only takes 40% damage. Hits score points.
+- **Drifting:** steer into the drift to pivot tightly round hairpins, or counter-steer to widen it. The outside hooves throw a rooster tail of dirt, and sparks fly from the hooves. Release after 0.7 s for a boost, or after 1.8 s for a mega boost with blue sparks. AI rivals drift too.
+- **Track items:** boost pads, carrots (energy and health), and item boxes containing:
+  - bear trap (rare): slows whoever steps in it hard for about a second, but doesn't stop them
+  - beans
+  - golden carrot
+  - **explosive poop**: heat-seeking. It locks onto the nearest rival within 70 m and steers at them, then explodes on impact, damaging and knocking back everyone nearby
+  - **lasso**: ropes the nearest rival ahead. You slingshot forward and they get yanked back.
+  - **tornado in a jar**: a dust devil runs down the track ahead of you and launches anyone it catches into a spin.
+  - **stampede** (back of the pack only): a herd of buffalo thunders up from behind and tramples everyone between you and the leader. The leaders get a warning.
+  - **ghost pepper** (3 charges): each one is a fire-breath boost that leaves a burning patch behind, which slows and hurts whoever runs through it.
+  - **haybale wall**: drops three bales behind you.
+  - **dynamite pigeon** (back half only): homes in on 1st place and explodes. The leader is warned and can dodge by jumping when it dives.
+  - **moonshine**: a huge speed burst with drunken steering, a swaying camera and an amber haze.
+  - **battering ram**: a heat-seeking ram charges down the track at the rider just ahead of you. Jump it to dodge.
+  - **mule curse** (back of the pack): everyone else turns into a slow, stubborn donkey for 6 s.
+  - Item boxes spin a roulette in the item slot. The odds depend on your position, so the further back you are, the bigger the toys.
+  - **dancing leprechaun** (rare, only if you're outside the top 3, and likelier the further back you are): a leprechaun jigs on your horse's rump while you fart a rainbow, go faster than anything else in the game, steer yourself along the track, and plow through rivals for 6 s (a bit slower than before). Your rider is invulnerable while it lasts. Once you climb into the top 3 it winds down within 2 s.
+- **Fart clouds:** a clump of billowing lobes that waft downwind and rise, shedding stink motes. Collision is still a simple circle.
+- **Audio:** everything is synthesized in code at startup, so there are no sound files to license. That covers the banjo hoedown loops (race and menu), farts, gunshots, explosions, whip cracks, whinnies, hoofbeats, flies, bear-trap snaps, munching, drift screeches, the buffalo moo, the lap bell and the crowd cheer.
+- **Announcer and taunts:** these are **placeholder** clips made with Windows' built-in TTS (Microsoft David, pitched down), stored in `assets/voice/` and embedded in the exe. Replace them with a voice actor or a licensed AI voice before shipping on Steam. The TTS voice is robotic and its redistribution terms are unclear.
+- **Seahorse breed:** "Seahorse" by **Poly by Google** (CC-BY 3.0, via poly.pizza), in `assets/models/seahorse.glb`. It isn't rigged, so it pogo-hops on its tail, squashing and stretching and leaning into the run.
+- **Sense of speed:** at speed the camera drops low, hangs back and leans into turns, and the FOV kicks out on boosts. Wind lines whip past the camera, the edge vignette tightens (orange on boosts, blue in a slipstream), motion blur opens up, a rushing-wind loop rises in pitch, and flags line both rails for parallax. Passing ~190 mph sets off a **sonic boom**: a vapour ring, a bang and a white flash. **Slipstream:** tuck in behind a rival for about a second to get a draft boost.
+- **Animals:** rigged and animated **Horse**, **Donkey**, **Stag**, **Bull** (used for the Cape Buffalo, recoloured near-black) and **Cow** models by **Quaternius** (Ultimate Animated Animal Pack), from poly.pizza, released as CC0 / public domain. They're in `assets/models/`. Horse breeds recolour the horse model, and the animal gallops, walks, kicks and plays its death animation when it falls. If the models are missing, the old procedural horse is used.
+- **Rider:** Quaternius' rigged **Man** model (CC0, poly.pizza), in `assets/models/rider.glb`. He's posed into a riding seat on top of its sitting clip: legs straddling the horse, leaning into the gallop, left hand on the reins, and right arm raising the flintlock to fire. On top of the model he gets riding boots, spurs, a hat, a moustache, a bandana and a pistol.
+- **Customise your cowboy (C on the title screen):** skin tone, shirt, trousers, hair and facial-hair colour, hat (cowboy, ten-gallon, bowler, top hat, sombrero, none), hat colour, moustache (handlebar, walrus, big beard, chevron) and bandana. There's also a Randomise button, and a **catchphrase** row: click it (or ENTER), type up to 80 characters, and press ENTER. Windows text-to-speech records it in the background (Microsoft David if installed, else the default voice), plays it back, and saves it to `%APPDATA%\Horse\catchphrase.txt` / `.wav`. A/D on the row replays it, and T shouts it in a race. Online, everyone hears it: only the text is sent (in the lobby), and each player's game voices it locally with their own TTS, then caches it in `%APPDATA%\Horse\voices\`. Stock taunts (Y) are shared too. The host limits each rider to one shout every 2 seconds. Your look is saved to `%APPDATA%\Horse\rider.bin` and other riders see it online. AI rivals get random looks.
+- **HUD:** big position readout, standings showing only the podium plus you, a tachometer speedo with a boost tag, sleek status bars, ability chips with cooldown fills and an item slot. Fonts are **Bebas Neue** and **Rye** (SIL Open Font License, in `assets/fonts/` with their license files).
+- **World:** heightfield terrain with rolling hills and a ring of snow-capped mountains, about 75k grass blades with wildflowers, forests, normal-mapped dirt and grass, a low warm sun with a sky halo, atmospheric haze, soft temporal shadows and colour grading.
+- **Shaders (src/gfx.rs, src/shaders/):** a procedural sky shader with Rayleigh/Mie-style scattering, a limb-darkened HDR sun that blooms, and a drifting, self-shadowed fbm cloud layer with silver linings. The grass fields use a custom vertex shader: gust fronts roll across the meadow, blades flutter, and bent grass shows a lighter sheen. There are **volumetric light shafts** (raymarched fog volume lit by the shadow-casting sun), bokeh **depth of field** in the menus, and **chromatic aberration** that grows with speed.
+- **Graphics:** TAA, SSAO contact shadows, motion blur, dirt clods kicked up by every hoof, and soft lit dust trails. Also HDR with bloom and filmic tonemapping, 4K shadow maps, gradient sky dome, clouds, procedural grass and dirt textures, grass tufts, flowers, bushes, rocks, two tree types, cows. The animals and rider are built from smooth rounded shapes.
+- **Points:** hurting rivals scores points (3 per point of damage, +150 per knockdown), shown as a white +N pop. Finishing adds a placing bonus (3000 / 2200 / 1600 / 1100 / 700 / 400). Points are what pay: they convert to cash at 5 points per dollar, so a brawler who finishes 2nd can out-earn the winner.
+- **Run:** 5 races across 5 tracks. Every race gives everyone one skill point. Finishing last is a strike, and 3 strikes ends the run.
+- **Horse weight:** your horse also starts very fat (weight 1.8), with a visible barrel body and a belly that jiggles. Weight hurts acceleration and turning (and the Goat Trail bridge). **Horse Cardio** brings it down toward 1.0, and carrots slim you a little.
+- **Shop:** every skill costs 1 skill point per level (energy bar, gentle spurs, horseshoes, horse vitamins, vet insurance, spur technique, bean power, sticky hooves, rider diet, mule kick, bigger buffalo, horse cardio, horse helmet). With cash you can buy extra skill points (each one costs more), **Sponsor Deal** (+20% cash per level) and **Bounty Hunter** (+20% points from hurting rivals per level).
+- **Outfitter:** bulletproof vest (bullets do 60% less, everything else 20% less), silver spurs (+1 charge), golden rowels (+2 charges, faster refill), and weapons that replace the pistol: **scattergun** (7-pellet spread, short range), **cavalry sabre** (60 damage to anyone right beside you), **dynamite sticks** (lobbed, big blast) and **stun grenades** (lobbed, dazes and slows everyone nearby). Buy one to equip it; click an owned weapon to switch.
+
+## Debug env vars
+
+- `HORSE_AUTOPLAY=1`: the AI drives your horse and the menus click through by themselves, buying upgrades along the way. Autoplay starts muted (so does `HORSE_MUTE=1`).
+- `HORSE_PHRASE=<text>`: use this catchphrase for this run without saving it. With autoplay, it shouts every ~8 s (for testing online shouts).
+- `HORSE_HOST=<n>` / `HORSE_JOIN=<addr>`: with autoplay, host a lobby and start once n riders are in, or join one automatically. `HORSE_NAME` sets your online name.
+- `HORSE_ITEM_CYCLE=1`: item boxes hand out the new items in turn, for testing.
+- `HORSE_BREED=<index>`: start on that breed (7 = Seahorse). With autoplay, it races that breed.
+- `HORSE_SHOTS=<folder>`: saves a screenshot every 3 seconds (file names end in `_rt` or `_raster`).
+- `HORSE_RT=1`: start with ray tracing on. `HORSE_RT=0`: don't load Solari at all (original forward raster path). `HORSE_RT_FLIP=1` flips RT every 3 s so `HORSE_SHOTS` alternate RT / raster. `HORSE_RT_DI=<primary>,<secondary>`, `HORSE_RT_BOUNCES`, `HORSE_RT_RESTIR=0/1` tune Solari.
+- `HORSE_CLOSEUP=<yaw>` / `HORSE_CAM=x,y,z,tx,ty,tz`: freeze the showroom horse and move the menu camera (for rider close-ups). `HORSE_RIDER_DEMO=1` cycles random cowboy looks.

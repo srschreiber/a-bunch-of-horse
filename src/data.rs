@@ -1,0 +1,744 @@
+//! Static game data: breeds, upgrades, maps, and the roguelike run state.
+
+use bevy::prelude::*;
+
+pub const LAPS: i32 = 2;
+pub const RACES_PER_RUN: usize = 5;
+pub const MAX_STRIKES: u32 = 3;
+pub const MAX_GAS: f32 = 100.0;
+
+// ---------------------------------------------------------------- breeds
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub enum Breed {
+    Thoroughbred,
+    Mustang,
+    Clydesdale,
+    MiniHorse,
+    Donkey,
+    Zebra,
+    Deer,
+    Seahorse,
+}
+
+pub const BREEDS: [Breed; 8] = [
+    Breed::Thoroughbred,
+    Breed::Mustang,
+    Breed::Clydesdale,
+    Breed::MiniHorse,
+    Breed::Donkey,
+    Breed::Zebra,
+    Breed::Deer,
+    Breed::Seahorse,
+];
+
+pub struct BreedInfo {
+    pub name: &'static str,
+    pub blurb: &'static str,
+    pub top_speed: f32,
+    pub accel: f32,
+    pub handling: f32,
+    pub health: f32,
+    pub gut: f32,
+    pub scale: f32,
+    pub coat: Color,
+    pub mane: Color,
+    pub big_ears: bool,
+    pub stripes: bool,
+    pub antlers: bool,
+}
+
+impl Breed {
+    pub fn info(self) -> BreedInfo {
+        let mut i = self.info_raw();
+        i.stripes = self == Breed::Zebra;
+        i.antlers = self == Breed::Deer;
+        i
+    }
+
+    fn info_raw(self) -> BreedInfo {
+        let (stripes, antlers) = (false, false);
+        match self {
+            Breed::Zebra => BreedInfo {
+                name: "Zebra",
+                blurb: "A horse in pajamas. Refuses to be ridden. Is ridden anyway.",
+                top_speed: 29.5,
+                accel: 10.5,
+                handling: 2.4,
+                health: 95.0,
+                gut: 1.1,
+                scale: 0.95,
+                coat: Color::srgb(0.95, 0.95, 0.95),
+                mane: Color::srgb(0.05, 0.05, 0.05),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Deer => BreedInfo {
+                name: "Deer",
+                blurb: "Springy, skittish, terrible in headlights.",
+                top_speed: 30.0,
+                accel: 13.0,
+                handling: 2.8,
+                health: 65.0,
+                gut: 0.8,
+                scale: 0.85,
+                coat: Color::srgb(0.66, 0.42, 0.22),
+                mane: Color::srgb(0.95, 0.9, 0.85),
+                big_ears: true,
+                stripes,
+                antlers,
+            },
+            Breed::Thoroughbred => BreedInfo {
+                name: "Thoroughbred",
+                blurb: "Fast. Fragile. Has a podcast.",
+                top_speed: 31.0,
+                accel: 10.0,
+                handling: 2.2,
+                health: 80.0,
+                gut: 1.0,
+                scale: 1.0,
+                coat: Color::srgb(0.47, 0.26, 0.12),
+                mane: Color::srgb(0.12, 0.07, 0.04),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Mustang => BreedInfo {
+                name: "Mustang",
+                blurb: "Wild, free, and slightly sticky.",
+                top_speed: 29.0,
+                accel: 11.0,
+                handling: 2.5,
+                health: 100.0,
+                gut: 1.0,
+                scale: 1.0,
+                coat: Color::srgb(0.75, 0.5, 0.28),
+                mane: Color::srgb(0.95, 0.92, 0.85),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Clydesdale => BreedInfo {
+                name: "Clydesdale",
+                blurb: "Enormous. Hairy feet. Holds a LOT of gas.",
+                top_speed: 27.5,
+                accel: 7.5,
+                handling: 1.9,
+                health: 150.0,
+                gut: 1.45,
+                scale: 1.25,
+                coat: Color::srgb(0.32, 0.17, 0.09),
+                mane: Color::srgb(0.95, 0.95, 0.95),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::MiniHorse => BreedInfo {
+                name: "Mini Horse",
+                blurb: "Knee-high. Carries a full-size man. Corners like a shopping cart.",
+                top_speed: 26.0,
+                accel: 15.0,
+                handling: 3.1,
+                health: 70.0,
+                gut: 0.9,
+                scale: 0.72,
+                coat: Color::srgb(0.92, 0.86, 0.74),
+                mane: Color::srgb(0.95, 0.55, 0.75),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Donkey => BreedInfo {
+                name: "Donkey",
+                blurb: "Technically not a horse. Legally a gas giant.",
+                top_speed: 25.5,
+                accel: 9.0,
+                handling: 2.3,
+                health: 115.0,
+                gut: 2.0,
+                scale: 0.88,
+                coat: Color::srgb(0.52, 0.5, 0.5),
+                mane: Color::srgb(0.2, 0.2, 0.2),
+                big_ears: true,
+                stripes,
+                antlers,
+            },
+            Breed::Seahorse => BreedInfo {
+                name: "Seahorse",
+                blurb: "Technically a fish. Hops the whole race on its tail. Has never seen dry land before today.",
+                top_speed: 27.0,
+                accel: 12.5,
+                handling: 3.3,
+                health: 75.0,
+                gut: 1.2,
+                scale: 0.95,
+                coat: Color::srgb(0.95, 0.45, 0.12),
+                mane: Color::srgb(0.95, 0.75, 0.3),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+        }
+    }
+}
+
+/// Everything the race simulation needs to know about a horse's abilities.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HorseStats {
+    pub top_speed: f32,
+    pub accel: f32,
+    pub handling: f32,
+    pub max_health: f32,
+    pub max_energy: f32,
+    pub energy_regen: f32,
+    pub spur_damage: f32,
+    pub spur_power: f32,
+    pub gut: f32,
+    pub rocket_time: f32,
+    pub fart_scale: f32,
+    pub scale: f32,
+    /// Rider girth. 1.0 = "big boned". Divides energy regen.
+    pub rider_weight: f32,
+    pub buffalo_time: f32,
+    pub buffalo_recharge: f32,
+    /// 0 = locked.
+    pub kick_recharge: f32,
+    /// Horse girth. Starts chonky (1.8); 1.0 = athletic. Hurts accel + turning.
+    pub horse_weight: f32,
+    /// Seconds between spurs.
+    pub spur_cooldown: f32,
+    /// Multiplier on wall-crash damage.
+    pub wall_damage: f32,
+    /// Health regained per second.
+    pub health_regen: f32,
+    /// Equipped weapon (WEAPON_NAMES index).
+    #[serde(default)]
+    pub weapon: u8,
+    /// Damage multiplier from armour (vest): bullets, everything else.
+    #[serde(default = "one2")]
+    pub armor: [f32; 2],
+    #[serde(default = "three")]
+    pub spur_max: u8,
+    /// Multiplier on points scored by hurting rivals.
+    #[serde(default = "one")]
+    pub bounty: f32,
+    /// Sponsor Deal level: shows the sponsor's logo on the horse.
+    #[serde(default)]
+    pub sponsor: u8,
+}
+
+fn one() -> f32 {
+    1.0
+}
+fn one2() -> [f32; 2] {
+    [1.0, 1.0]
+}
+fn three() -> u8 {
+    3
+}
+
+impl HorseStats {
+    pub fn base(b: Breed) -> Self {
+        let i = b.info();
+        HorseStats {
+            top_speed: i.top_speed,
+            accel: i.accel,
+            handling: i.handling,
+            max_health: i.health,
+            max_energy: 100.0,
+            energy_regen: 9.0,
+            spur_damage: 20.0,
+            spur_power: 1.0,
+            gut: i.gut,
+            rocket_time: 3.0,
+            fart_scale: 1.0,
+            scale: i.scale,
+            rider_weight: 1.6,
+            buffalo_time: 4.0,
+            buffalo_recharge: 30.0,
+            kick_recharge: 20.0,
+            horse_weight: 1.8,
+            spur_cooldown: 5.5,
+            wall_damage: 1.0,
+            health_regen: 1.0,
+            weapon: 0,
+            armor: [1.0, 1.0],
+            spur_max: 3,
+            bounty: 1.0,
+            sponsor: 0,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- rider look (customisable, saved to disk)
+
+pub const SKIN_TONES: [[f32; 3]; 7] = [
+    [0.98, 0.84, 0.72], [0.94, 0.74, 0.58], [0.85, 0.62, 0.44], [0.7, 0.48, 0.32], [0.52, 0.34, 0.22], [0.36, 0.23, 0.15], [0.55, 0.85, 0.45],
+];
+pub const SKIN_NAMES: [&str; 7] = ["Pale", "Fair", "Tan", "Olive", "Brown", "Deep", "Sick (green)"];
+pub const CLOTH: [[f32; 3]; 12] = [
+    [0.85, 0.12, 0.1], [0.15, 0.4, 0.85], [0.95, 0.78, 0.15], [0.55, 0.22, 0.72], [0.1, 0.62, 0.45], [0.95, 0.45, 0.1],
+    [0.93, 0.92, 0.88], [0.12, 0.12, 0.13], [0.45, 0.3, 0.18], [0.2, 0.28, 0.5], [0.9, 0.45, 0.65], [0.4, 0.5, 0.25],
+];
+pub const CLOTH_NAMES: [&str; 12] = ["Red", "Blue", "Yellow", "Purple", "Teal", "Orange", "White", "Black", "Brown", "Denim", "Pink", "Olive"];
+pub const HAIR_COLORS: [[f32; 3]; 7] = [
+    [0.06, 0.04, 0.03], [0.28, 0.16, 0.08], [0.55, 0.36, 0.18], [0.85, 0.68, 0.38], [0.62, 0.2, 0.08], [0.7, 0.7, 0.72], [0.2, 0.5, 0.95],
+];
+pub const HAIR_NAMES: [&str; 7] = ["Black", "Dark brown", "Brown", "Blond", "Ginger", "Grey", "Blue (bold)"];
+pub const HAT_COLORS: [[f32; 3]; 7] = [
+    [0.42, 0.26, 0.12], [0.22, 0.14, 0.08], [0.08, 0.08, 0.09], [0.9, 0.88, 0.82], [0.75, 0.6, 0.38], [0.5, 0.1, 0.1], [0.9, 0.3, 0.65],
+];
+pub const HAT_COLOR_NAMES: [&str; 7] = ["Saddle", "Chocolate", "Black", "Cream", "Straw", "Oxblood", "Rodeo pink"];
+pub const HATS: [&str; 6] = ["Cowboy hat", "Ten-gallon", "Bowler", "Top hat", "Sombrero", "No hat"];
+pub const STACHES: [&str; 5] = ["Clean shaven", "Handlebar", "Walrus", "Big beard", "Chevron"];
+
+/// What your cowboy looks like. Indices into the palettes above.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RiderLook {
+    pub skin: u8,
+    pub shirt: u8,
+    pub pants: u8,
+    pub hair: u8,
+    pub hat: u8,
+    pub hat_color: u8,
+    pub stache: u8,
+    /// 0 = no bandana, otherwise CLOTH index + 1.
+    pub bandana: u8,
+}
+
+impl Default for RiderLook {
+    fn default() -> Self {
+        RiderLook { skin: 1, shirt: 0, pants: 9, hair: 1, hat: 0, hat_color: 0, stache: 1, bandana: 1 }
+    }
+}
+
+/// The customisation menu's rows: (label, number of choices).
+pub const LOOK_ROWS: [(&str, usize); 8] = [
+    ("Skin", SKIN_TONES.len()),
+    ("Shirt", CLOTH.len()),
+    ("Trousers", CLOTH.len()),
+    ("Hair / facial hair colour", HAIR_COLORS.len()),
+    ("Hat", HATS.len()),
+    ("Hat colour", HAT_COLORS.len()),
+    ("Moustache", STACHES.len()),
+    ("Bandana", CLOTH.len() + 1),
+];
+
+fn rgb(c: [f32; 3]) -> Color {
+    Color::srgb(c[0], c[1], c[2])
+}
+
+impl RiderLook {
+    pub fn get(&self, row: usize) -> u8 {
+        [self.skin, self.shirt, self.pants, self.hair, self.hat, self.hat_color, self.stache, self.bandana][row]
+    }
+    pub fn set(&mut self, row: usize, v: u8) {
+        let f = [&mut self.skin, &mut self.shirt, &mut self.pants, &mut self.hair, &mut self.hat, &mut self.hat_color, &mut self.stache, &mut self.bandana];
+        *f.into_iter().nth(row).unwrap() = v;
+    }
+    pub fn value_name(&self, row: usize) -> String {
+        let v = self.get(row) as usize;
+        match row {
+            0 => SKIN_NAMES[v].into(),
+            1 | 2 => CLOTH_NAMES[v].into(),
+            3 => HAIR_NAMES[v].into(),
+            4 => HATS[v].into(),
+            5 => HAT_COLOR_NAMES[v].into(),
+            6 => STACHES[v].into(),
+            _ => if v == 0 { "None".into() } else { CLOTH_NAMES[v - 1].into() },
+        }
+    }
+    /// Keeps a look received over the network (or from an old save) inside the palettes.
+    pub fn sanitized(mut self) -> Self {
+        for (row, (_, n)) in LOOK_ROWS.iter().enumerate() {
+            let v = self.get(row);
+            self.set(row, v % *n as u8);
+        }
+        self
+    }
+    pub fn random(rng: &mut impl rand::Rng) -> Self {
+        let mut l = RiderLook::default();
+        for (row, (_, n)) in LOOK_ROWS.iter().enumerate() {
+            l.set(row, rng.gen_range(0..*n) as u8);
+        }
+        // Mostly sensible people; the occasional green one.
+        if l.skin == 6 && rng.gen_bool(0.7) {
+            l.skin = rng.gen_range(0..6);
+        }
+        if l.hair == 6 && rng.gen_bool(0.6) {
+            l.hair = rng.gen_range(0..6);
+        }
+        l
+    }
+    pub fn skin_c(&self) -> Color {
+        rgb(SKIN_TONES[self.skin as usize % SKIN_TONES.len()])
+    }
+    pub fn shirt_c(&self) -> Color {
+        rgb(CLOTH[self.shirt as usize % CLOTH.len()])
+    }
+    pub fn pants_c(&self) -> Color {
+        rgb(CLOTH[self.pants as usize % CLOTH.len()])
+    }
+    pub fn hair_c(&self) -> Color {
+        rgb(HAIR_COLORS[self.hair as usize % HAIR_COLORS.len()])
+    }
+    pub fn hat_c(&self) -> Color {
+        rgb(HAT_COLORS[self.hat_color as usize % HAT_COLORS.len()])
+    }
+    pub fn bandana_c(&self) -> Option<Color> {
+        (self.bandana > 0).then(|| rgb(CLOTH[(self.bandana as usize - 1) % CLOTH.len()]))
+    }
+
+    fn path() -> std::path::PathBuf {
+        let base = std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from("."));
+        base.join("Horse").join("rider.bin")
+    }
+    pub fn load() -> Self {
+        std::fs::read(Self::path()).ok().and_then(|b| bincode::deserialize::<RiderLook>(&b).ok()).map(|l| l.sanitized()).unwrap_or_default()
+    }
+    pub fn save(&self) {
+        let p = Self::path();
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if let Ok(b) = bincode::serialize(self) {
+            let _ = std::fs::write(p, b);
+        }
+    }
+}
+
+/// How big and nasty the rider's spurs look: 1.0 stock, shrinking with Gentle Spurs upgrades.
+pub fn spur_size(st: &HorseStats) -> f32 {
+    (st.spur_damage / 20.0).clamp(0.25, 1.2)
+}
+
+// ---------------------------------------------------------------- upgrades
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Currency {
+    Money,
+    Skill,
+}
+
+pub struct UpgradeDef {
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub currency: Currency,
+    pub base_cost: u32,
+    pub max: u8,
+}
+
+pub const NUM_UPGRADES: usize = 15;
+pub const UP_SPONSOR: usize = 13;
+pub const UP_BOUNTY: usize = 14;
+pub const UP_HELMET: usize = 12;
+pub const UP_CARDIO: usize = 11;
+pub const UP_DIET: usize = 8;
+pub const UP_MULE_KICK: usize = 9;
+pub const UP_BUFFALO: usize = 10;
+
+pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
+    UpgradeDef { name: "Carrot", desc: "Bigger carrot (energy) bar and faster refill: longer Shift boosts.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Spur Recharge", desc: "Spur charges come back faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Top Speed", desc: "Faster flat-out. Every horse starts at 60% of its breed's top speed; max it to go past 100%.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Health Regen", desc: "Health comes back faster while you ride.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Health", desc: "More max health. Takes more hits to knock you off.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Spur Power", desc: "Each spur kicks harder.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Beans", desc: "Can of Beans blasts harder and leaves a bigger cloud.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Handling", desc: "Sharper steering and drifting.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Rider Weight", desc: "Lighter rider: carrot bar refills faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Mule Kick", desc: "Mule Kick [C] recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Buffalo", desc: "Cape Buffalo [Q] lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster (and a slimmer horse turns better).", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Wall Armor", desc: "Crashing into the rail hurts less.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef {
+        name: "Sponsor Deal",
+        desc: "A feed store puts its logo on your horse. +20% cash from race points per level.",
+        currency: Currency::Money,
+        base_cost: 250,
+        max: 4,
+    },
+    UpgradeDef {
+        name: "Bounty Hunter",
+        desc: "Wanted posters pay out. +20% points for hurting rivals per level.",
+        currency: Currency::Money,
+        base_cost: 300,
+        max: 4,
+    },
+];
+
+/// Buying a skill point with cash: gets pricier each time.
+pub fn sp_price(bought: u32) -> u32 {
+    200 + 100 * bought
+}
+
+// ---------------------------------------------------------------- outfitter (clothes, guns, spurs)
+
+/// What's in your hand when you press F.
+pub const WEAPON_NAMES: [&str; 5] = ["Flintlock Pistol", "Scattergun", "Cavalry Sabre", "Dynamite Sticks", "Stun Grenades"];
+
+pub struct GearDef {
+    pub name: &'static str,
+    pub desc: &'static str,
+    pub price: u32,
+    /// Some(weapon index) if this replaces the pistol.
+    pub weapon: Option<u8>,
+}
+
+pub const NUM_GEAR: usize = 7;
+pub const GEAR_VEST: usize = 0;
+pub const GEAR_SILVER_SPURS: usize = 5;
+pub const GEAR_GOLD_SPURS: usize = 6;
+
+pub const GEAR: [GearDef; NUM_GEAR] = [
+    GearDef { name: "Bulletproof Vest", desc: "Cast iron, under the shirt. Bullets do 60% less, everything else 20% less.", price: 450, weapon: None },
+    GearDef { name: "Scattergun", desc: "Replaces the pistol. Wide spray of buckshot: brutal up close, useless far away.", price: 400, weapon: Some(1) },
+    GearDef { name: "Cavalry Sabre", desc: "Replaces the pistol. Swing at whoever's right beside you. MASSIVE damage, arm's reach only.", price: 350, weapon: Some(2) },
+    GearDef { name: "Dynamite Sticks", desc: "Replaces the pistol. Lob a lit stick ahead: big blast, hurts everyone near it.", price: 450, weapon: Some(3) },
+    GearDef { name: "Stun Grenades", desc: "Replaces the pistol. Lob a flashbang: little damage, but everyone nearby is dazed and slowed.", price: 350, weapon: Some(4) },
+    GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total).", price: 300, weapon: None },
+    GearDef { name: "Golden Rowels", desc: "Solid gold spurs. Two extra charges (5 total) and they come back 25% faster.", price: 700, weapon: None },
+];
+
+pub fn upgrade_cost(i: usize, lvl: u8) -> u32 {
+    let d = &UPGRADES[i];
+    match d.currency {
+        Currency::Money => d.base_cost * (lvl as u32 + 1),
+        // first 10 levels of a stat cost 1 SP, the last 5 cost 2
+        Currency::Skill => if lvl >= 10 { 2 } else { 1 },
+    }
+}
+
+// ---------------------------------------------------------------- maps
+
+pub struct MapDef {
+    pub name: &'static str,
+    /// Corner points (x, z, corner radius) of the track polygon; corners get rounded with that radius.
+    /// The first edge (V0 -> V1) is the start/finish straight.
+    pub poly: &'static [[f32; 3]],
+    /// Peak height of the hills along the lap (metres; capped at a 9% grade).
+    pub hills: f32,
+    pub hill_phase: f32,
+    /// Steepest allowed grade on the racing surface (rise / run).
+    pub max_grade: f32,
+    pub ground: Color,
+    pub dirt: Color,
+    pub sky: Color,
+    pub light: f32,
+}
+
+pub fn map_for(race_index: usize) -> MapDef {
+    // Each track mixes long straights (top speed) with twisty sections (handling + drifting) and
+    // real climbs and descents. Polygons run counter-clockwise; the first edge is the start straight.
+    match race_index % 5 {
+        0 => MapDef {
+            name: "Meadow Downs",
+            poly: &[
+                [-650.0, -200.0, 90.0], [450.0, -200.0, 90.0], [640.0, -110.0, 60.0], [520.0, 20.0, 45.0], [680.0, 160.0, 60.0],
+                [480.0, 270.0, 70.0], [180.0, 180.0, 50.0], [-60.0, 300.0, 55.0], [-330.0, 190.0, 50.0], [-560.0, 290.0, 70.0],
+                [-720.0, 120.0, 70.0], [-590.0, -20.0, 45.0],
+            ],
+            hills: 16.0, hill_phase: 0.4, max_grade: 0.11,
+            ground: Color::srgb(0.33, 0.6, 0.25),
+            dirt: Color::srgb(0.62, 0.46, 0.3),
+            sky: Color::srgb(0.55, 0.78, 0.98),
+            light: 1.0,
+        },
+        1 => MapDef {
+            name: "Bean Valley Speedway",
+            poly: &[
+                [-720.0, -130.0, 95.0], [-40.0, -130.0, 40.0], [30.0, -70.0, 30.0], [100.0, -130.0, 40.0], [720.0, -130.0, 95.0],
+                [720.0, 140.0, 95.0], [120.0, 140.0, 40.0], [50.0, 80.0, 30.0], [-20.0, 140.0, 40.0], [-720.0, 140.0, 95.0],
+            ],
+            hills: 10.0, hill_phase: 2.0, max_grade: 0.08,
+            ground: Color::srgb(0.85, 0.7, 0.45),
+            dirt: Color::srgb(0.7, 0.4, 0.25),
+            sky: Color::srgb(0.98, 0.8, 0.6),
+            light: 1.1,
+        },
+        2 => MapDef {
+            // the mountain course: one long switchback climb to the pass, then a screaming descent
+            name: "Dead Man's Pass",
+            poly: &[
+                [-600.0, -250.0, 70.0], [350.0, -250.0, 60.0], [520.0, -140.0, 50.0], [380.0, -40.0, 40.0], [560.0, 60.0, 45.0],
+                [420.0, 170.0, 40.0], [600.0, 260.0, 60.0], [300.0, 330.0, 50.0], [60.0, 240.0, 45.0], [-120.0, 330.0, 50.0],
+                [-380.0, 240.0, 55.0], [-520.0, 320.0, 60.0], [-700.0, 150.0, 70.0], [-560.0, 0.0, 45.0], [-700.0, -130.0, 55.0],
+            ],
+            hills: 75.0, hill_phase: 4.4, max_grade: 0.16,
+            ground: Color::srgb(0.42, 0.46, 0.36),
+            dirt: Color::srgb(0.52, 0.44, 0.36),
+            sky: Color::srgb(0.6, 0.74, 0.94),
+            light: 0.95,
+        },
+        3 => MapDef {
+            name: "Haunted Hayfield",
+            poly: &[
+                [-600.0, -240.0, 80.0], [300.0, -240.0, 60.0], [450.0, -150.0, 40.0], [330.0, -60.0, 35.0], [480.0, 30.0, 40.0],
+                [620.0, -60.0, 50.0], [700.0, 120.0, 60.0], [450.0, 250.0, 55.0], [150.0, 150.0, 40.0], [-50.0, 260.0, 45.0],
+                [-300.0, 160.0, 40.0], [-480.0, 260.0, 55.0], [-680.0, 120.0, 60.0], [-520.0, -40.0, 40.0], [-680.0, -150.0, 50.0],
+            ],
+            hills: 22.0, hill_phase: 3.3, max_grade: 0.12,
+            ground: Color::srgb(0.2, 0.25, 0.18),
+            dirt: Color::srgb(0.4, 0.3, 0.2),
+            sky: Color::srgb(0.18, 0.12, 0.28),
+            light: 0.45,
+        },
+        _ => MapDef {
+            name: "The Neigh-tional Championship",
+            poly: &[
+                [-760.0, -220.0, 90.0], [300.0, -220.0, 80.0], [520.0, -140.0, 50.0], [420.0, -20.0, 40.0], [600.0, 60.0, 50.0],
+                [780.0, 10.0, 60.0], [800.0, 200.0, 70.0], [500.0, 300.0, 60.0], [300.0, 200.0, 40.0], [120.0, 300.0, 45.0],
+                [-150.0, 220.0, 40.0], [-300.0, 320.0, 50.0], [-560.0, 240.0, 55.0], [-460.0, 100.0, 40.0], [-640.0, 20.0, 45.0],
+                [-800.0, -80.0, 60.0],
+            ],
+            hills: 30.0, hill_phase: 5.0, max_grade: 0.13,
+            ground: Color::srgb(0.3, 0.62, 0.3),
+            dirt: Color::srgb(0.75, 0.6, 0.4),
+            sky: Color::srgb(0.4, 0.7, 1.0),
+            light: 1.0,
+        },
+    }
+}
+// ---------------------------------------------------------------- run state
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct Standing {
+    /// Human player slot (255 = AI). Used to find 'you' in networked standings.
+    pub slot: u8,
+    pub name: String,
+    pub breed: Breed,
+    pub time: Option<f32>,
+    pub is_player: bool,
+    /// Race points (damage + knockdowns + finishing bonus). Points decide the payout.
+    #[serde(default)]
+    pub score: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct RaceResult {
+    pub map_name: String,
+    pub standings: Vec<Standing>,
+    pub player_place: usize,
+    pub place_money: u32,
+    pub place_sp: u32,
+    pub farts_on_rivals: u32,
+    pub traps_sprung: u32,
+    pub shots_hit: u32,
+    pub falls: u32,
+    pub total_money: i64,
+    pub points: u32,
+    pub combat_points: u32,
+    pub strike: bool,
+}
+
+#[derive(Resource)]
+pub struct Run {
+    pub breed: Breed,
+    pub money: u32,
+    pub skill_points: u32,
+    pub levels: [u8; NUM_UPGRADES],
+    pub race_index: usize,
+    pub strikes: u32,
+    pub last: Option<RaceResult>,
+    pub placings: Vec<usize>,
+    /// Your cowboy's appearance (persists across runs; saved to disk).
+    pub look: RiderLook,
+    /// Outfitter purchases, and which weapon is in hand.
+    pub owned: [bool; NUM_GEAR],
+    pub weapon: u8,
+    /// Skill points bought with cash so far (each one costs more).
+    pub sp_bought: u32,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Run {
+            breed: Breed::Mustang,
+            money: 0,
+            skill_points: 0,
+            levels: [0; NUM_UPGRADES],
+            race_index: 0,
+            strikes: 0,
+            last: None,
+            placings: vec![],
+            look: RiderLook::load(),
+            owned: [false; NUM_GEAR],
+            weapon: 0,
+            sp_bought: 0,
+        }
+    }
+}
+
+impl Run {
+    pub fn fresh(breed: Breed) -> Self {
+        Run { breed, ..default() }
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.race_index >= RACES_PER_RUN || self.strikes >= MAX_STRIKES
+    }
+
+    pub fn player_stats(&self) -> HorseStats {
+        let mut s = HorseStats::base(self.breed);
+        let l = |i: usize| self.levels[i] as f32;
+        s.max_energy += 10.0 * l(0);
+        s.energy_regen += 0.9 * l(0);
+        s.spur_cooldown -= 0.22 * l(1);
+        // Everyone starts slow: 60% of the breed's top speed, up to 112% at 15 points.
+        s.top_speed *= 0.6 + 0.035 * l(2);
+        s.health_regen += 0.3 * l(3);
+        s.max_health += 9.0 * l(4);
+        s.spur_power += 0.06 * l(5);
+        s.rocket_time += 0.25 * l(6);
+        s.fart_scale += 0.07 * l(6);
+        s.handling *= 1.0 + 0.04 * l(7);
+        s.rider_weight -= 0.04 * l(UP_DIET);
+        s.kick_recharge -= 0.9 * l(UP_MULE_KICK);
+        s.buffalo_time += 0.3 * l(UP_BUFFALO);
+        s.buffalo_recharge -= 1.2 * l(UP_BUFFALO);
+        s.accel *= 1.0 + 0.045 * l(UP_CARDIO);
+        s.horse_weight -= 0.04 * l(UP_CARDIO);
+        s.wall_damage *= 0.95f32.powf(l(UP_HELMET));        s.bounty = 1.0 + 0.2 * l(UP_BOUNTY);
+        s.sponsor = self.levels[UP_SPONSOR];
+        s.weapon = self.weapon;
+        if self.owned[GEAR_VEST] {
+            s.armor = [0.4, 0.8];
+        }
+        if self.owned[GEAR_GOLD_SPURS] {
+            s.spur_max = 5;
+            s.spur_cooldown *= 0.75;
+        } else if self.owned[GEAR_SILVER_SPURS] {
+            s.spur_max = 4;
+        }
+        s
+    }
+}
+
+pub const PLACE_MONEY: [u32; 6] = [600, 450, 350, 250, 175, 100];
+pub const PLACE_SP: [u32; 6] = [3, 2, 2, 1, 1, 1];
+
+pub fn ordinal(n: usize) -> String {
+    let suf = match n {
+        1 => "st",
+        2 => "nd",
+        3 => "rd",
+        _ => "th",
+    };
+    format!("{n}{suf}")
+}
+
+pub const RIVAL_NAMES: [&str; 12] = [
+    "Sir Gallops-a-Lot",
+    "Hay Girl",
+    "Neigh Sayer",
+    "Glue Stick",
+    "Mane Event",
+    "Horse Lorde",
+    "Little Debbie",
+    "Unstable Gary",
+    "Colt 45 (Juice)",
+    "Hoof Hearted",
+    "Spaghetti Legs",
+    "Mr. Clip-Clop",
+];

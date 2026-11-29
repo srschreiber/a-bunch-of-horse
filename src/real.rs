@@ -1,0 +1,868 @@
+//! Real rigged + animated animal models under the (still procedural, still large) rider.
+//!
+//! Models: "Horse", "Donkey" and "Stag" by Quaternius, CC0 / public domain, from poly.pizza
+//! (Ultimate Animated Animal Pack). Files live in assets/models/. Breeds recolour the horse.
+//!
+//! The procedural body built in model.rs stays as the fallback: when a real model is available for the
+//! breed, its scene is spawned under the HorseGroup pivot and the procedural shapes there are hidden
+//!
+//! The rider is Quaternius' "Man" (CC0, poly.pizza), recoloured per RiderLook and dressed with procedural
+//! hats / moustaches / bandana / flintlock attached to its bones, posed into a riding seat on top of the
+//! "Man_Sitting" clip.
+
+use std::time::Duration;
+
+use bevy::gltf::{Gltf, GltfAssetLabel, GltfMaterialName};
+use bevy::math::Affine3A;
+use bevy::prelude::*;
+
+use crate::data::{Breed, RiderLook};
+use crate::model::{HorseAnim, ModelAssets, Part};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Species {
+    Horse,
+    Donkey,
+    Stag,
+    /// Cape Buffalo form (Quaternius "Bull", recoloured).
+    Bull,
+    /// Road cows (Quaternius "Cow").
+    Cow,
+    /// Seahorse breed ("Seahorse" by Poly by Google, CC-BY 3.0, via poly.pizza). Not rigged: it hops.
+    Seahorse,
+}
+
+const N_SPECIES: usize = 6;
+
+const FILES: [&str; N_SPECIES] = ["models/horse.glb", "models/donkey.glb", "models/stag.glb", "models/bull.glb", "models/cow.glb", "models/seahorse.glb"];
+/// Clip order in each animation graph.
+const CLIPS: [&str; 7] = ["Idle", "Walk", "Gallop", "Gallop_Jump", "Attack_Kick", "Death", "Eating"];
+const EATING: usize = 6;
+const IDLE: usize = 0;
+const WALK: usize = 1;
+const GALLOP: usize = 2;
+const JUMP: usize = 3;
+const KICK: usize = 4;
+const DEATH: usize = 5;
+
+/// Uniform scale and offset that fit the models to the rig the rider was built for.
+const FIT_SCALE: f32 = 0.75;
+const FIT_OFFSET: Vec3 = Vec3::new(0.0, 0.0, -0.45);
+
+fn species_for(b: Breed) -> Species {
+    match b {
+        Breed::Donkey => Species::Donkey,
+        Breed::Deer => Species::Stag,
+        Breed::Seahorse => Species::Seahorse,
+        _ => Species::Horse,
+    }
+}
+
+#[derive(Resource)]
+pub struct RealModels {
+    gltf: [Handle<Gltf>; N_SPECIES],
+    scenes: [Handle<WorldAsset>; N_SPECIES],
+    graphs: [Option<(Handle<AnimationGraph>, Vec<AnimationNodeIndex>)>; N_SPECIES],
+    rider_gltf: Handle<Gltf>,
+    rider_scene: Handle<WorldAsset>,
+    rider_graph: Option<(Handle<AnimationGraph>, AnimationNodeIndex)>,
+    torus: Handle<Mesh>,
+}
+
+impl FromWorld for RealModels {
+    fn from_world(world: &mut World) -> Self {
+        let torus = world.resource_mut::<Assets<Mesh>>().add(Torus::new(0.42, 0.5));
+        let server = world.resource::<AssetServer>();
+        RealModels {
+            gltf: FILES.map(|f| server.load(f)),
+            scenes: FILES.map(|f| server.load(GltfAssetLabel::Scene(0).from_asset(f))),
+            graphs: Default::default(),
+            rider_gltf: server.load(RIDER_FILE),
+            rider_scene: server.load(GltfAssetLabel::Scene(0).from_asset(RIDER_FILE)),
+            rider_graph: None,
+            torus,
+        }
+    }
+}
+
+/// Put on the HorseGroup pivot by model.rs: "give this horse a real body if we have one".
+#[derive(Component)]
+pub struct WantsReal {
+    pub breed: Breed,
+    pub coat: Color,
+    pub mane: Color,
+    /// Override the breed's species (buffalo form, road cows).
+    pub species: Option<Species>,
+}
+
+/// On the spawned scene root.
+#[derive(Component)]
+struct RealBody {
+    root: Entity,
+    breed: Breed,
+    species: Species,
+    coat: Color,
+    mane: Color,
+}
+
+/// On the scene's AnimationPlayer entity.
+#[derive(Component)]
+struct RealPlayer {
+    root: Entity,
+    species: Species,
+    current: usize,
+}
+
+pub struct RealModelsPlugin;
+
+impl Plugin for RealModelsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<RealModels>()
+            // PostUpdate: after menus/race despawn horses this frame, so we never attach to a dead entity.
+            .add_systems(PostUpdate, (build_graphs, attach_real, attach_rider, hook_players, recolor, tag_bones, dress_rider, drive_anims).chain().before(bevy::app::AnimationSystems))
+            .add_systems(PostUpdate, (reveal_static, hop_seahorses).chain().after(attach_real).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(PostUpdate, pose_rider.after(bevy::app::AnimationSystems).before(bevy::transform::TransformSystems::Propagate));
+    }
+}
+
+/// Once each glTF has loaded, build its animation graph from the clips we use.
+fn build_graphs(mut rm: ResMut<RealModels>, gltfs: Res<Assets<Gltf>>, mut graphs: ResMut<Assets<AnimationGraph>>) {
+    for i in 0..N_SPECIES {
+        if rm.graphs[i].is_some() {
+            continue;
+        }
+        let Some(g) = gltfs.get(&rm.gltf[i]) else { continue };
+        let clips: Vec<Handle<AnimationClip>> = CLIPS
+            .iter()
+            .map(|n| g.named_animations.get(*n).cloned().or_else(|| g.named_animations.get(format!("AnimalArmature|{n}").as_str()).cloned()).unwrap_or_default())
+            .collect();
+        let (graph, nodes) = AnimationGraph::from_clips(clips);
+        rm.graphs[i] = Some((graphs.add(graph), nodes));
+    }
+    if rm.rider_graph.is_none() {
+        if let Some(g) = gltfs.get(&rm.rider_gltf) {
+            let clip = g.named_animations.get(RIDER_CLIP).cloned().unwrap_or_default();
+            let (graph, node) = AnimationGraph::from_clip(clip);
+            rm.rider_graph = Some((graphs.add(graph), node));
+        }
+    }
+}
+
+fn attach_real(
+    mut commands: Commands,
+    rm: Res<RealModels>,
+    wants: Query<(Entity, &WantsReal, &Part, Option<&Children>)>,
+) {
+    for (e, w, part, kids) in &wants {
+        let sp = w.species.unwrap_or(species_for(w.breed));
+        let i = sp as usize;
+        if rm.graphs[i].is_none() {
+            continue; // still loading: keep the procedural horse for now
+        }
+        // Hide the whole procedural horse body.
+        let _ = kids; // the procedural body stays visible until the real scene is in (hook_players)
+        let Ok(mut ec) = commands.get_entity(e) else { continue };
+        ec.remove::<WantsReal>().with_children(|c| {
+            let tf = match sp {
+                Species::Bull => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::splat(0.95)),
+                Species::Cow => Transform::from_scale(Vec3::splat(0.8)),
+                Species::Seahorse => seahorse_fit(),
+                _ => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE)),
+            };
+            let mut body = c.spawn((WorldAssetRoot(rm.scenes[i].clone()), tf, RealBody { root: part.root, breed: w.breed, species: sp, coat: w.coat, mane: w.mane }));
+            if sp == Species::Seahorse {
+                body.insert(Hopper { base: tf, phase: rand::random::<f32>() * 6.28, shown: false });
+            }
+        });
+    }
+}
+
+// ------------------------------------------------------------ seahorse (static mesh, hops)
+
+/// Model is 6 units tall, standing on y≈2.96. Scaled so the rider sits on its back.
+const SEA_SCALE: f32 = 0.56;
+/// Faces +Z already; pushed forward so the head is in front of the rider and he sits on its back.
+const SEA_YAW: f32 = 0.0;
+const SEA_OFFSET: Vec3 = Vec3::new(0.0, -2.96 * SEA_SCALE, 1.5);
+
+fn seahorse_fit() -> Transform {
+    Transform::from_translation(SEA_OFFSET).with_rotation(Quat::from_rotation_y(SEA_YAW)).with_scale(Vec3::splat(SEA_SCALE))
+}
+
+/// A seahorse body: no skeleton, so it pogo-hops on its tail instead of galloping.
+#[derive(Component)]
+struct Hopper {
+    base: Transform,
+    phase: f32,
+    shown: bool,
+}
+
+/// Unrigged models never get an AnimationPlayer, so hide the procedural stand-in once the scene is in.
+fn reveal_static(
+    mut commands: Commands,
+    mut hoppers: Query<(Entity, &mut Hopper, &ChildOf, Option<&Children>)>,
+    children: Query<&Children>,
+) {
+    for (e, mut h, parent, kids) in &mut hoppers {
+        if h.shown || kids.map_or(true, |k| k.is_empty()) {
+            continue;
+        }
+        h.shown = true;
+        if let Ok(sibs) = children.get(parent.parent()) {
+            for s in sibs.iter().filter(|s| *s != e) {
+                if let Ok(mut ec) = commands.get_entity(s) {
+                    ec.try_insert(Visibility::Hidden);
+                }
+            }
+        }
+    }
+}
+
+fn hop_seahorses(time: Res<Time>, roots: Query<&HorseAnim>, mut q: Query<(&RealBody, &mut Hopper, &mut Transform)>) {
+    let dt = time.delta_secs();
+    for (body, mut h, mut tf) in &mut q {
+        let Ok(a) = roots.get(body.root) else { continue };
+        let base = h.base;
+        if a.dead || a.fall > 0.3 {
+            // keels over sideways, fins up
+            let k = a.fall.clamp(0.0, 1.0).max(if a.dead { 1.0 } else { 0.0 });
+            tf.translation = base.translation + Vec3::new(0.0, -0.3 * k, 0.0);
+            tf.rotation = Quat::from_rotation_z(1.45 * k) * base.rotation;
+            continue;
+        }
+        let run = (a.speed / 30.0).clamp(0.0, 1.0);
+        h.phase += dt * (2.2 + a.speed * 0.32);
+        let s = h.phase.sin();
+        // pogo bounce: sharp contact at the bottom, floaty at the top
+        let hop = s.abs().powf(0.7) * (0.06 + 0.42 * run);
+        // squash on landing, stretch in the air
+        let squash = 1.0 + (s.abs() - 0.5) * 0.12 * (0.3 + run);
+        // lean into the run, rock fore/aft with each hop, a little side wiggle
+        let lean = -0.35 * run + 0.12 * (h.phase * 2.0).cos() * (0.3 + run);
+        let wiggle = 0.08 * (h.phase * 0.5).sin();
+        tf.translation = base.translation + Vec3::Y * hop;
+        tf.rotation = Quat::from_rotation_x(lean) * Quat::from_rotation_z(wiggle) * base.rotation;
+        tf.scale = base.scale * Vec3::new(1.0 / squash.sqrt(), squash, 1.0 / squash.sqrt());
+    }
+}
+
+fn find_body<'a>(mut e: Entity, parents: &Query<&ChildOf>, bodies: &'a Query<&RealBody>) -> Option<&'a RealBody> {
+    for _ in 0..32 {
+        if let Ok(b) = bodies.get(e) {
+            return Some(b);
+        }
+        e = parents.get(e).ok()?.parent();
+    }
+    None
+}
+
+fn hook_players(
+    mut commands: Commands,
+    rm: Res<RealModels>,
+    players: Query<Entity, Added<AnimationPlayer>>,
+    parents: Query<&ChildOf>,
+    bodies: Query<&RealBody>,
+    riders: Query<&RiderBody>,
+    children: Query<&Children>,
+) {
+    for p in &players {
+        // The real scene has spawned: now hide the procedural stand-in it replaces (its siblings).
+        let body = find_up_entity(p, &parents, &riders).or_else(|| find_up_entity(p, &parents, &bodies));
+        if let Some(body) = body {
+            if let Some(kids) = parents.get(body).ok().and_then(|pv| children.get(pv.parent()).ok()) {
+                for k in kids.iter().filter(|k| *k != body) {
+                    if let Ok(mut ec) = commands.get_entity(k) {
+                        ec.try_insert(Visibility::Hidden);
+                    }
+                }
+            }
+        }
+        if let Some(r) = find_up(p, &parents, &riders) {
+            let Some((graph, node)) = &rm.rider_graph else { continue };
+            let mut player = AnimationPlayer::default();
+            player.play(*node).repeat();
+            let _ = r;
+            if let Ok(mut ec) = commands.get_entity(p) {
+                ec.try_insert((AnimationGraphHandle(graph.clone()), player));
+            }
+            continue;
+        }
+        let Some(body) = find_body(p, &parents, &bodies) else { continue };
+        let Some((graph, _)) = &rm.graphs[body.species as usize] else { continue };
+        let Ok(mut ec) = commands.get_entity(p) else { continue };
+        ec.try_insert((
+            AnimationGraphHandle(graph.clone()),
+            AnimationTransitions::new(),
+            RealPlayer { root: body.root, species: body.species, current: usize::MAX },
+        ));
+    }
+}
+
+/// Breeds share the horse model: repaint its coat/mane materials per horse.
+fn recolor(
+    mut commands: Commands,
+    meshes: Query<(Entity, &GltfMaterialName, &MeshMaterial3d<StandardMaterial>, Option<&Mesh3d>), Added<GltfMaterialName>>,
+    parents: Query<&ChildOf>,
+    bodies: Query<&RealBody>,
+    riders: Query<&RiderBody>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut mesh_assets: ResMut<Assets<Mesh>>,
+    mut cache: Local<std::collections::HashMap<(AssetId<Mesh>, String), Handle<Mesh>>>,
+) {
+    // Swap the low-poly mesh for a smoothed, subdivided copy (computed once per source mesh).
+    let mut hi_res = |commands: &mut Commands, e: Entity, mesh: Option<&Mesh3d>, levels: u32, dapple: f32, paint: Option<crate::smooth::Paint>| {
+        let Some(mesh) = mesh else { return };
+        if std::env::var("HORSE_LOWPOLY").is_ok() {
+            return;
+        }
+        let key = (mesh.0.id(), format!("{levels} {dapple} {paint:?}"));
+        let h = match cache.get(&key) {
+            Some(h) => h.clone(),
+            None => {
+                let Some(src) = mesh_assets.get(&mesh.0) else { return };
+                let before = src.indices().map_or(0, |i| i.len() / 3);
+                let Some(out) = crate::smooth::refine(src, levels, dapple, paint) else { return };
+                let after = out.indices().map_or(0, |i| i.len() / 3);
+                info!("[horse] refined mesh: {before} -> {after} tris");
+                let h = mesh_assets.add(out);
+                cache.insert(key, h.clone());
+                h
+            }
+        };
+        if let Ok(mut ec) = commands.get_entity(e) {
+            ec.try_insert(Mesh3d(h));
+        }
+    };
+    for (e, name, m, mesh) in &meshes {
+        if let Some(r) = find_up(e, &parents, &riders) {
+            hi_res(&mut commands, e, mesh, 2, 0.0, None);
+            let Some(orig) = mats.get(&m.0).cloned() else { continue };
+            let mut new = orig.clone();
+            new.perceptual_roughness = 0.8;
+            new.reflectance = 0.25;
+            let l = r.look;
+            match name.0.as_str() {
+                "Shirt" => new.base_color = l.shirt_c(),
+                "Skin" => {
+                    new.base_color = l.skin_c();
+                    new.perceptual_roughness = 0.55;
+                }
+                "Pants" => new.base_color = l.pants_c(),
+                "Hair" => new.base_color = l.hair_c(),
+                "Socks" => new.base_color = Color::srgb(0.22, 0.13, 0.07), // riding boots
+                "Eyes" => new.perceptual_roughness = 0.15,
+                _ => {}
+            }
+            if let Ok(mut ec) = commands.get_entity(e) {
+                // Skinned-mesh bounds come from the bind pose; don't let them cull the seated rider.
+                ec.try_insert((MeshMaterial3d(mats.add(new)), bevy::camera::visibility::NoFrustumCulling));
+            }
+            continue;
+        }
+        let Some(body) = find_body(e, &parents, &bodies) else { continue };
+        let Some(orig) = mats.get(&m.0).cloned() else { continue };
+        let coat_part = matches!(name.0.as_str(), "Main" | "Main_Light" | "Main_Dark");
+        let levels = if body.species == Species::Seahorse { 1 } else { 2 };
+        // Horse coats: breed markings painted into vertex colours over a white material.
+        let paint = (body.species == Species::Horse && coat_part).then(|| {
+            use crate::smooth::{Paint, Pattern};
+            let c = body.coat.to_linear();
+            let k = match name.0.as_str() { "Main_Light" => 1.35, "Main_Dark" => 0.6, _ => 1.0 };
+            let base = Vec3::new(c.red, c.green, c.blue) * k;
+            let white = Vec3::splat(0.82);
+            let (pattern, mark) = match body.breed {
+                Breed::Zebra => (Pattern::Stripes, Vec3::splat(0.012)),
+                Breed::Mustang => (Pattern::Pinto, white),
+                Breed::Clydesdale => (Pattern::Socks { tall: true, blaze: true, hind_only: false }, white),
+                Breed::Thoroughbred => (Pattern::Socks { tall: false, blaze: false, hind_only: true }, white),
+                Breed::MiniHorse => (Pattern::Dapple, base * 1.5),
+                _ => (Pattern::Plain, base),
+            };
+            Paint { base, mark, pattern }
+        });
+        hi_res(&mut commands, e, mesh, levels, if coat_part { 0.08 } else { 0.0 }, paint);
+        let mut new = orig.clone();
+        // Fur, not plastic: rough, with a faint groomed sheen on the coat.
+        new.perceptual_roughness = 0.62;
+        new.reflectance = 0.3;
+        if coat_part {
+            new.clearcoat = 0.12;
+            new.clearcoat_perceptual_roughness = 0.45;
+        }
+        if body.species == Species::Horse {
+            let c = body.coat.to_linear();
+            let shade = |k: f32| Color::LinearRgba(LinearRgba::rgb(c.red * k, c.green * k, c.blue * k));
+            match name.0.as_str() {
+                "Main" => new.base_color = shade(1.0),
+                "Main_Light" => new.base_color = shade(1.35),
+                "Main_Dark" => new.base_color = shade(0.6),
+                "Muzzle" => new.base_color = shade(0.45),
+                "Hair" => new.base_color = body.mane,
+                _ => {}
+            }
+        }
+        if body.species == Species::Bull {
+            // Cape buffalo: near-black hide, pale worn horns.
+            match name.0.as_str() {
+                "Main" => new.base_color = Color::srgb(0.09, 0.075, 0.065),
+                "Main_Light" => new.base_color = Color::srgb(0.16, 0.13, 0.11),
+                "Muzzle" => new.base_color = Color::srgb(0.05, 0.045, 0.04),
+                "Horns" => new.base_color = Color::srgb(0.42, 0.38, 0.32),
+                _ => {}
+            }
+        }
+        if body.species == Species::Cow {
+            match name.0.as_str() {
+                "Main" => new.base_color = Color::srgb(0.93, 0.92, 0.9),
+                "Main_Light" => new.base_color = Color::srgb(0.1, 0.09, 0.09),
+                _ => {}
+            }
+        }
+        if body.species == Species::Seahorse {
+            // wet, glossy fish skin
+            new.perceptual_roughness = 0.3;
+            new.reflectance = 0.5;
+            new.clearcoat = 0.6;
+            new.clearcoat_perceptual_roughness = 0.2;
+        }
+        if name.0.starts_with("Eye_White") {
+            new.perceptual_roughness = 0.2;
+        }
+        if let Ok(mut ec) = commands.get_entity(e) {
+            ec.try_insert(MeshMaterial3d(mats.add(new)));
+        }
+    }
+}
+
+fn drive_anims(
+    rm: Res<RealModels>,
+    roots: Query<&HorseAnim>,
+    mut players: Query<(&mut RealPlayer, &mut AnimationPlayer, &mut AnimationTransitions)>,
+) {
+    for (mut rp, mut player, mut tr) in &mut players {
+        let Ok(a) = roots.get(rp.root) else { continue };
+        let Some((_, nodes)) = &rm.graphs[rp.species as usize] else { continue };
+        let (want, speed, looped) = if a.dead || a.fall > 0.3 {
+            (DEATH, 1.2, false)
+        } else if a.graze {
+            (EATING, 1.0, true)
+        } else if a.fall > 0.3 {
+            (DEATH, 1.4, false)
+        } else if a.kick > 0.3 {
+            (KICK, 1.6, false)
+        } else if a.fold > 0.5 || a.air > 0.15 {
+            (JUMP, 1.6, true)
+        } else if a.speed > 12.0 {
+            (GALLOP, (a.speed / 32.0).clamp(0.7, 2.4), true)
+        } else if a.speed > 1.2 {
+            (WALK, (a.speed / 5.0).clamp(0.6, 2.0), true)
+        } else {
+            (IDLE, 1.0, true)
+        };
+        let node = nodes[want];
+        if rp.current != want {
+            rp.current = want;
+            let fade = if want == DEATH || want == KICK { 120 } else { 220 };
+            let anim = tr.play(&mut player, node, Duration::from_millis(fade));
+            if looped {
+                anim.repeat();
+            }
+        }
+        if let Some(anim) = player.animation_mut(node) {
+            anim.set_speed(speed);
+        }
+    }
+}
+
+// ============================================================ rider
+
+const RIDER_FILE: &str = "models/rider.glb";
+const RIDER_CLIP: &str = "HumanArmature|Man_Sitting";
+/// Fit of the Man model onto the Rider pivot (tuned by eye against the saddle).
+const RIDER_SCALE: f32 = 0.5;
+/// Where the rider's hips go, relative to the Rider pivot (the saddle).
+const SEAT: Vec3 = Vec3::new(0.0, 0.2, 0.55);
+/// The Man model already faces +Z like the horse. Poses are written in the rider's frame (+Z forward,
+/// +X left) and converted to the model's frame with this (identity for this model).
+fn flip() -> Quat {
+    Quat::IDENTITY
+}
+
+/// Put on the Rider pivot by model.rs.
+#[derive(Component)]
+pub struct WantsRider {
+    pub look: RiderLook,
+    pub weight: f32,
+    /// Spur size: 1.0 = stock (huge, jagged); upgrades shrink them toward dainty.
+    pub spur: f32,
+}
+
+/// On the rider's scene root.
+#[derive(Component)]
+struct RiderBody {
+    root: Entity,
+    look: RiderLook,
+    spur: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum BoneKind {
+    Head,
+    Hips,
+    Torso,
+    UpperLeg(f32),
+    LowerLeg(f32),
+    Foot(f32),
+    UpperArm(f32),
+    LowerArm(f32),
+    PalmR,
+}
+
+#[derive(Component)]
+struct RiderBone {
+    root: Entity,
+    scene: Entity,
+    kind: BoneKind,
+    /// The clip's (static) rotation for this bone, captured once; poses are applied on top of it.
+    base: Option<Quat>,
+    seen: u8,
+}
+
+#[derive(Component)]
+struct Dressed;
+
+fn find_up<'a, T: Component>(mut e: Entity, parents: &Query<&ChildOf>, q: &'a Query<&T>) -> Option<&'a T> {
+    for _ in 0..40 {
+        if let Ok(b) = q.get(e) {
+            return Some(b);
+        }
+        e = parents.get(e).ok()?.parent();
+    }
+    None
+}
+
+fn find_up_entity<T: Component>(mut e: Entity, parents: &Query<&ChildOf>, q: &Query<&T>) -> Option<Entity> {
+    for _ in 0..40 {
+        if q.get(e).is_ok() {
+            return Some(e);
+        }
+        e = parents.get(e).ok()?.parent();
+    }
+    None
+}
+
+fn attach_rider(mut commands: Commands, rm: Res<RealModels>, wants: Query<(Entity, &WantsRider, &Part, &Children)>) {
+    if rm.rider_graph.is_none() {
+        return; // keep the procedural rider until the model has loaded
+    }
+    for (e, w, part, kids) in &wants {
+        let _ = kids; // the procedural body stays visible until the real scene is in (hook_players)
+        // Big-boned riders are wider, not taller.
+        let girth = 1.0 + 0.3 * (w.weight - 1.0);
+        let Ok(mut ec) = commands.get_entity(e) else { continue };
+        ec.remove::<WantsRider>().with_children(|c| {
+            c.spawn((
+                WorldAssetRoot(rm.rider_scene.clone()),
+                Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::new(RIDER_SCALE * girth, RIDER_SCALE, RIDER_SCALE * (1.0 + 0.5 * (girth - 1.0)))),
+                RiderBody { root: part.root, look: w.look, spur: w.spur },
+            ));
+        });
+    }
+}
+
+fn tag_bones(
+    mut commands: Commands,
+    names: Query<(Entity, &Name), Added<Name>>,
+    parents: Query<&ChildOf>,
+    riders: Query<&RiderBody>,
+) {
+    for (e, n) in &names {
+        let kind = match n.as_str() {
+            "Head" => BoneKind::Head,
+            "Hips" => BoneKind::Hips,
+            "Torso" => BoneKind::Torso,
+            "UpperLeg.L" => BoneKind::UpperLeg(1.0),
+            "UpperLeg.R" => BoneKind::UpperLeg(-1.0),
+            "LowerLeg.L" => BoneKind::LowerLeg(1.0),
+            "LowerLeg.R" => BoneKind::LowerLeg(-1.0),
+            "Foot.L" => BoneKind::Foot(1.0),
+            "Foot.R" => BoneKind::Foot(-1.0),
+            "UpperArm.L" => BoneKind::UpperArm(1.0),
+            "UpperArm.R" => BoneKind::UpperArm(-1.0),
+            "LowerArm.L" => BoneKind::LowerArm(1.0),
+            "LowerArm.R" => BoneKind::LowerArm(-1.0),
+            "Palm.R" => BoneKind::PalmR,
+            _ => continue,
+        };
+        let Some(scene) = find_up_entity(e, &parents, &riders) else { continue };
+        let Ok(body) = riders.get(scene) else { continue };
+        if let Ok(mut ec) = commands.get_entity(e) {
+            ec.try_insert(RiderBone { root: body.root, scene, kind, base: None, seen: 0 });
+        }
+    }
+}
+
+/// The bone's transform in its scene root's space, composed from local transforms (valid before propagation).
+fn in_scene(e: Entity, scene: Entity, parents: &Query<&ChildOf>, tfs: &Query<&mut Transform>) -> Affine3A {
+    let mut acc = Affine3A::IDENTITY;
+    let mut cur = e;
+    for _ in 0..40 {
+        if cur == scene {
+            break;
+        }
+        let Ok(t) = tfs.get(cur) else { break };
+        acc = t.compute_affine() * acc;
+        let Ok(p) = parents.get(cur) else { break };
+        cur = p.parent();
+    }
+    acc
+}
+
+fn parent_rot(e: Entity, scene: Entity, parents: &Query<&ChildOf>, tfs: &Query<&mut Transform>) -> Quat {
+    let Ok(p) = parents.get(e) else { return Quat::IDENTITY };
+    if p.parent() == scene {
+        return Quat::IDENTITY;
+    }
+    let (_, r, _) = in_scene(p.parent(), scene, parents, tfs).to_scale_rotation_translation();
+    r
+}
+
+/// Rotate a bone by `r`, expressed in the scene root's axes (+Y up, +Z forward, +X rider's left).
+fn rotate_in_scene(e: Entity, scene: Entity, r: Quat, parents: &Query<&ChildOf>, tfs: &mut Query<&mut Transform>) {
+    let pr = parent_rot(e, scene, parents, tfs);
+    if let Ok(mut t) = tfs.get_mut(e) {
+        t.rotation = (pr.inverse() * r * pr) * t.rotation;
+    }
+}
+
+/// An entity under `bone` whose local frame is upright in scene axes, at `offset` (scene units) from the bone,
+/// with `size` scene units per accessory unit.
+fn anchor(bone: Entity, scene: Entity, offset: Vec3, size: f32, parents: &Query<&ChildOf>, tfs: &Query<&mut Transform>) -> Transform {
+    let b = in_scene(bone, scene, parents, tfs);
+    let (_, _, pos) = b.to_scale_rotation_translation();
+    let want = Affine3A::from_scale_rotation_translation(Vec3::splat(size), flip(), pos + offset);
+    Transform::from_matrix(Mat4::from(b.inverse() * want))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dress_rider(
+    mut commands: Commands,
+    rm: Res<RealModels>,
+    ma: Res<ModelAssets>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    bones: Query<(Entity, &RiderBone), Without<Dressed>>,
+    all_bones: Query<(Entity, &RiderBone)>,
+    riders: Query<&RiderBody>,
+    parents: Query<&ChildOf>,
+    tfs: Query<&mut Transform>,
+) {
+    for (e, bone) in &bones {
+        if !matches!(bone.kind, BoneKind::Head | BoneKind::PalmR | BoneKind::LowerLeg(_)) {
+            continue;
+        }
+        let Ok(body) = riders.get(bone.scene) else { continue };
+        // Head size from the skeleton itself, so the hats fit whatever units the model uses.
+        let torso = all_bones.iter().find(|(_, b)| b.scene == bone.scene && b.kind == BoneKind::Torso).map(|(t, _)| t);
+        let Some(torso) = torso else { continue };
+        let head_p = in_scene(match bone.kind {
+            BoneKind::Head => e,
+            _ => all_bones.iter().find(|(_, b)| b.scene == bone.scene && b.kind == BoneKind::Head).map(|(h, _)| h).unwrap_or(e),
+        }, bone.scene, &parents, &tfs).translation;
+        let torso_p = in_scene(torso, bone.scene, &parents, &tfs).translation;
+        let unit = (head_p - torso_p).length() * 0.62;
+        if unit <= 0.0 {
+            continue;
+        }
+        if std::env::var("HORSE_RIDER_DEBUG").is_ok() {
+            println!("[horse] rider bones: head {head_p:?} torso {torso_p:?} unit {unit}");
+        }
+        let l = body.look;
+        let m = |mats: &mut Assets<StandardMaterial>, c: Color, rough: f32| mats.add(StandardMaterial { base_color: c, perceptual_roughness: rough, reflectance: 0.3, ..default() });
+        let hat = m(&mut mats, l.hat_c(), 0.85);
+        let band = m(&mut mats, Color::srgb(0.12, 0.08, 0.05), 0.7);
+        let hair = m(&mut mats, l.hair_c(), 0.9);
+        let metal = mats.add(StandardMaterial { base_color: Color::srgb(0.25, 0.25, 0.27), metallic: 0.9, perceptual_roughness: 0.35, ..default() });
+        let wood = m(&mut mats, Color::srgb(0.4, 0.22, 0.1), 0.6);
+        let p = |c: &mut ChildSpawnerCommands, mesh: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
+            c.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), t));
+        };
+        let t = |x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32| Transform::from_xyz(x, y, z).with_scale(Vec3::new(sx, sy, sz));
+        let torus = rm.torus.clone();
+        match bone.kind {
+            BoneKind::Head => {
+                // Accessory space: head centre at origin, head ~1 unit tall, +Z = face.
+                let a = anchor(e, bone.scene, Vec3::Y * unit * 0.12, unit, &parents, &tfs);
+                let bandana = l.bandana_c().map(|c| m(&mut mats, c, 0.9));
+                commands.entity(e).insert(Dressed).with_children(|c| {
+                    c.spawn((a, Visibility::default())).with_children(|c| {
+                        match l.hat {
+                            0 | 1 => {
+                                let tall = if l.hat == 1 { 1.6 } else { 1.0 };
+                                let wide = if l.hat == 1 { 1.2 } else { 1.0 };
+                                p(c, &ma.cyl, &hat, t(0.0, 0.42 + 0.2 * tall, -0.02, 0.86, 0.4 * tall, 0.94));
+                                p(c, &ma.sphere, &hat, t(0.0, 0.42 + 0.4 * tall, -0.02, 0.86, 0.22, 0.94));
+                                p(c, &ma.cyl, &band, t(0.0, 0.47, -0.02, 0.88, 0.09, 0.96));
+                                p(c, &ma.cyl, &hat, t(0.0, 0.42, 0.0, 1.75 * wide, 0.04, 1.9 * wide));
+                            }
+                            2 => {
+                                p(c, &ma.sphere, &hat, t(0.0, 0.52, 0.0, 0.9, 0.72, 0.98));
+                                p(c, &ma.cyl, &band, t(0.0, 0.43, 0.0, 0.92, 0.1, 1.0));
+                                p(c, &ma.cyl, &hat, t(0.0, 0.38, 0.0, 1.2, 0.04, 1.3));
+                            }
+                            3 => {
+                                p(c, &ma.cyl, &hat, t(0.0, 0.95, 0.0, 0.82, 1.1, 0.82));
+                                p(c, &ma.cyl, &band, t(0.0, 0.52, 0.0, 0.84, 0.16, 0.84));
+                                p(c, &ma.cyl, &hat, t(0.0, 0.42, 0.0, 1.3, 0.04, 1.3));
+                            }
+                            4 => {
+                                p(c, &ma.cone, &hat, t(0.0, 0.85, 0.0, 0.85, 0.9, 0.85));
+                                p(c, &ma.cyl, &band, t(0.0, 0.5, 0.0, 0.85, 0.12, 0.85));
+                                p(c, &ma.cyl, &hat, t(0.0, 0.44, 0.0, 3.4, 0.04, 3.4));
+                                p(c, &torus, &hat, t(0.0, 0.5, 0.0, 3.4, 1.0, 3.4));
+                            }
+                            _ => {}
+                        }
+                        match l.stache {
+                            1 => {
+                                p(c, &ma.sphere, &hair, t(0.0, -0.18, 0.46, 0.34, 0.09, 0.12));
+                                for s in [-1.0f32, 1.0] {
+                                    p(c, &ma.capsule, &hair, t(s * 0.22, -0.13, 0.43, 0.06, 0.09, 0.06).with_rotation(Quat::from_rotation_z(s * 0.9)));
+                                }
+                            }
+                            2 => p(c, &ma.sphere, &hair, t(0.0, -0.21, 0.44, 0.48, 0.17, 0.16)),
+                            3 => {
+                                p(c, &ma.sphere, &hair, t(0.0, -0.21, 0.44, 0.46, 0.13, 0.15));
+                                p(c, &ma.sphere, &hair, t(0.0, -0.42, 0.26, 0.82, 0.62, 0.55));
+                            }
+                            4 => p(c, &ma.cube, &hair, t(0.0, -0.18, 0.47, 0.34, 0.07, 0.08)),
+                            _ => {}
+                        }
+                        if let Some(bm) = &bandana {
+                            p(c, &ma.cyl, bm, t(0.0, -0.62, -0.02, 0.62, 0.14, 0.62));
+                            p(c, &ma.cone, bm, t(0.0, -0.78, 0.26, 0.5, 0.36, 0.22).with_rotation(Quat::from_rotation_x(std::f32::consts::PI - 0.3)));
+                        }
+                    });
+                });
+            }
+            BoneKind::LowerLeg(side) => {
+                // Spur on the heel: find this leg's foot to know where the heel is.
+                let foot = all_bones.iter().find(|(_, b)| b.scene == bone.scene && b.kind == BoneKind::Foot(side)).map(|(f, _)| f);
+                let Some(foot) = foot else { continue };
+                let leg_p = Vec3::from(in_scene(e, bone.scene, &parents, &tfs).translation);
+                let foot_p = Vec3::from(in_scene(foot, bone.scene, &parents, &tfs).translation);
+                let k = body.spur.clamp(0.25, 1.0);
+                let a = anchor(e, bone.scene, foot_p - leg_p + Vec3::new(0.0, unit * 0.12, -unit * 0.15), unit, &parents, &tfs);
+                // Stock spurs: big, black iron, jagged. Upgraded: small, polished, dainty.
+                let iron = mats.add(StandardMaterial {
+                    base_color: if k > 0.7 { Color::srgb(0.16, 0.15, 0.15) } else { Color::srgb(0.8, 0.8, 0.84) },
+                    metallic: 0.9,
+                    perceptual_roughness: if k > 0.7 { 0.55 } else { 0.2 },
+                    ..default()
+                });
+                let strap = m(&mut mats, Color::srgb(0.25, 0.14, 0.06), 0.7);
+                let boot = m(&mut mats, Color::srgb(0.2, 0.11, 0.05), 0.55);
+                // Riding boots up the shin (the model wears shorts; cowboys do not).
+                let shin = (leg_p - foot_p) / unit;
+                let shin_len = shin.length();
+                let shin_dir = shin.normalize_or(Vec3::Y);
+                let up = Vec3::new(0.0, -unit * 0.12, unit * 0.15) / unit;
+                let spikes = if k > 0.7 { 10 } else if k > 0.45 { 8 } else { 6 };
+                commands.entity(e).insert(Dressed).with_children(|c| {
+                    c.spawn((a, Visibility::default())).with_children(|c| {
+                        let mid = up + shin_dir * shin_len * 0.42;
+                        p(c, &ma.capsule, &boot, Transform::from_translation(mid).with_rotation(Quat::from_rotation_arc(Vec3::Y, shin_dir)).with_scale(Vec3::new(0.36, shin_len * 0.42, 0.4)));
+                        p(c, &ma.cube, &boot, t(0.0, up.y - 0.02, up.z + 0.22, 0.3, 0.2, 0.62));
+                        p(c, &ma.cube, &band, t(0.0, up.y - 0.14, up.z + 0.12, 0.32, 0.06, 0.66));
+                        p(c, &ma.cyl, &strap, t(0.0, 0.0, 0.05, 0.42, 0.08, 0.42));
+                        p(c, &ma.cube, &iron, t(0.0, 0.0, -0.22 * k - 0.05, 0.05, 0.05, 0.44 * k));
+                        let hub = Vec3::new(0.0, 0.0, -0.44 * k - 0.07);
+                        p(c, &ma.cyl, &iron, Transform::from_translation(hub).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)).with_scale(Vec3::new(0.12 * k, 0.03, 0.12 * k)));
+                        for i in 0..spikes {
+                            let ang = i as f32 / spikes as f32 * std::f32::consts::TAU;
+                            let dir = Vec3::new(0.0, ang.cos(), ang.sin());
+                            let len = 0.32 * k * k + 0.06;
+                            p(c, &ma.cone, &iron, Transform::from_translation(hub + dir * len * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)).with_scale(Vec3::new(0.035 + 0.03 * k, len, 0.035 + 0.03 * k)));
+                        }
+                    });
+                });
+            }
+            BoneKind::PalmR => {
+                let a = anchor(e, bone.scene, Vec3::ZERO, unit, &parents, &tfs);
+                commands.entity(e).insert(Dressed).with_children(|c| {
+                    c.spawn((a, Visibility::default())).with_children(|c| {
+                        p(c, &ma.cube, &metal, t(0.0, 0.12, 0.38, 0.11, 0.11, 0.62));
+                        p(c, &ma.cube, &wood, t(0.0, -0.04, 0.0, 0.13, 0.36, 0.17).with_rotation(Quat::from_rotation_x(0.35)));
+                        p(c, &ma.cube, &metal, t(0.0, 0.2, -0.02, 0.05, 0.1, 0.12));
+                    });
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// After the sitting clip has been applied: straddle the horse, lean into the gallop, raise the pistol.
+fn pose_rider(
+    gts: Query<(&GlobalTransform, Option<&ViewVisibility>)>,
+    time: Res<Time>,
+    roots: Query<&HorseAnim>,
+    mut bones: Query<(Entity, &mut RiderBone)>,
+    parents: Query<&ChildOf>,
+    mut tfs: Query<&mut Transform>,
+) {
+    let t = time.elapsed_secs();
+    for (e, mut b) in &mut bones {
+        // Let the sitting clip settle for a few frames, then remember its pose for this bone.
+        if b.seen < 4 {
+            b.seen += 1;
+            continue;
+        }
+        if b.base.is_none() {
+            b.base = tfs.get(e).ok().map(|t| t.rotation);
+        }
+        let Some(base) = b.base else { continue };
+        if let Ok(mut tr) = tfs.get_mut(e) {
+            tr.rotation = base;
+        }
+        let Ok(a) = roots.get(b.root) else { continue };
+        let run = (a.speed / 18.0).clamp(0.0, 1.0);
+        if b.kind == BoneKind::Head && std::env::var("HORSE_RIDER_DEBUG").is_ok() && (t * 2.0).fract() < 0.02 {
+            println!("[horse] head world {:?} scene world {:?} root {:?}", gts.get(e).map(|g| g.0.translation()), gts.get(b.scene).map(|g| (g.0.translation(), g.1.map(|v| v.get()))), gts.get(b.root).map(|g| g.0.translation()));
+        }
+        let r = match b.kind {
+            // Spurring: heels swing out, then jab in (a.spur: 1 at the kick, decaying).
+            BoneKind::UpperLeg(s) => {
+                let ph = 1.0 - a.spur;
+                let jab = if a.spur > 0.0 { (ph * std::f32::consts::TAU).sin() * 0.55 } else { 0.0 };
+                Quat::from_rotation_z(s * (0.8 + jab)) * Quat::from_rotation_x(0.8)
+            }
+            BoneKind::LowerLeg(s) => Quat::from_rotation_z(-s * 0.35) * Quat::from_rotation_x(-0.55),
+            BoneKind::Torso => Quat::from_rotation_x(0.08 + 0.18 * run + 0.05 * (a.phase * 2.0).sin() * run),
+            BoneKind::Head => Quat::from_rotation_x(-0.12 * run),
+            // Left hand on the reins, out in front.
+            // ...or, holding out the carrot pole (Shift), arm reaching forward and up.
+            BoneKind::UpperArm(s) if s > 0.0 => Quat::from_rotation_x(-0.35 - 0.95 * a.carrot),
+            BoneKind::LowerArm(s) if s > 0.0 => Quat::from_rotation_x(-0.3 + 0.2 * a.carrot),
+            // Right arm: pistol held up, snaps forward to aim and kicks back on firing.
+            BoneKind::UpperArm(_) => Quat::from_rotation_x(-0.3 - 0.9 * a.shoot.min(1.0) + 0.04 * (t * 3.0).sin()),
+            BoneKind::LowerArm(_) => Quat::from_rotation_x(-0.5 + 0.4 * a.shoot.min(1.0)),
+            BoneKind::PalmR | BoneKind::Hips | BoneKind::Foot(_) => continue,
+        };
+        if std::env::var("HORSE_RAWPOSE").is_ok() {
+            continue;
+        }
+        let q = flip();
+        rotate_in_scene(e, b.scene, q * r * q.inverse(), &parents, &mut tfs);
+    }
+    // Park the hips on the saddle whatever the clip does with the root.
+    for (e, b) in &bones {
+        if b.kind != BoneKind::Hips || b.base.is_none() {
+            continue;
+        }
+        let hips = in_scene(e, b.scene, &parents, &tfs).translation;
+        if let Ok(mut st) = tfs.get_mut(b.scene) {
+            let target = SEAT - st.rotation * (st.scale * Vec3::from(hips));
+            st.translation = target;
+        }
+    }
+}

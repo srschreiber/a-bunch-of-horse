@@ -1,0 +1,837 @@
+//! In-race HUD: place, lap, bars, speed, callouts, feed, fart-blindness overlay.
+
+use bevy::prelude::*;
+
+use crate::data::*;
+use crate::race::*;
+use crate::{GameState, MainCamera};
+use bevy::post_process::dof::{DepthOfField, DepthOfFieldMode};
+
+pub struct HudPlugin;
+
+impl Plugin for HudPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, load_fonts)
+            .add_systems(OnEnter(GameState::Race), (spawn_hud, spawn_points))
+            .add_systems(Update, (update_hud, update_spurs, update_points, hud_widgets, crosshair, flies_blur).run_if(in_state(GameState::Race)))
+            .add_systems(OnExit(GameState::Race), clear_blur);
+    }
+}
+
+#[derive(Component, Clone, Copy, PartialEq)]
+enum HudText {
+    PlaceNum,
+    PlaceSuffix,
+    Lap,
+    Time,
+    Speed,
+    BoostTag,
+    ItemName,
+    Callout,
+    Feed,
+    StandNum(usize),
+    StandName(usize),
+    ChipTime(Chip),
+}
+
+/// Drop-shadow copy of a HudText (same text, fixed dark colour).
+#[derive(Component)]
+struct Shadow;
+
+#[derive(Component, Clone, Copy, PartialEq)]
+enum BarFill {
+    Health,
+    Energy,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chip {
+    Buffalo,
+    Kick,
+    Pistol,
+}
+
+#[derive(Component)]
+struct ChipFill(Chip);
+
+#[derive(Component)]
+struct ChipFrame(Chip);
+
+#[derive(Component)]
+struct StandRow(usize);
+
+#[derive(Component)]
+struct StandBadge(usize);
+
+#[derive(Component)]
+struct StandGap;
+
+#[derive(Component)]
+struct TachSeg(usize);
+
+#[derive(Component)]
+struct ItemFrame;
+
+#[derive(Component)]
+struct HintText;
+
+#[derive(Component)]
+struct BlindOverlay;
+
+#[derive(Component)]
+struct BlindText;
+
+#[derive(Component)]
+struct Crosshair;
+
+#[derive(Component)]
+struct CrosshairText;
+
+#[derive(Component)]
+struct CrosshairDot;
+
+#[derive(Resource)]
+struct HudFonts {
+    display: Handle<Font>,
+    western: Handle<Font>,
+}
+
+const XH: f32 = 54.0;
+const TACH: usize = 26;
+const GOLD: Color = Color::srgb(1.0, 0.8, 0.22);
+const PANEL: Color = Color::srgba(0.03, 0.03, 0.05, 0.62);
+const PANEL_ME: Color = Color::srgba(0.45, 0.32, 0.05, 0.8);
+
+fn load_fonts(mut commands: Commands, server: Res<AssetServer>) {
+    commands.insert_resource(HudFonts {
+        display: server.load("fonts/BebasNeue-Regular.ttf"),
+        western: server.load("fonts/Rye-Regular.ttf"),
+    });
+}
+
+fn tx(font: &Handle<Font>, s: &str, size: f32, c: Color) -> (Text, TextFont, TextColor) {
+    (Text::new(s), TextFont { font: font.into(), font_size: FontSize::Px(size), ..default() }, TextColor(c))
+}
+
+/// Text with a soft drop shadow: a dark copy offset behind the real one. Both carry `kind`.
+fn shadowed(p: &mut ChildSpawnerCommands, font: &Handle<Font>, kind: HudText, s: &str, size: f32, c: Color, justify: Justify) {
+    let off = (size * 0.045).clamp(1.5, 5.0);
+    p.spawn(Node { ..default() }).with_children(|w| {
+        w.spawn((
+            tx(font, s, size, Color::srgba(0.0, 0.0, 0.0, 0.65)),
+            TextLayout::justify(justify),
+            Node { position_type: PositionType::Absolute, left: Val::Px(off), top: Val::Px(off), ..default() },
+            kind,
+            Shadow,
+        ));
+        w.spawn((tx(font, s, size, c), TextLayout::justify(justify), kind));
+    });
+}
+
+fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
+    let d = &fonts.display;
+    let w = &fonts.western;
+    // Fart blindness overlay (behind everything else)
+    commands
+        .spawn((
+            Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() },
+            BackgroundColor(Color::srgba(0.4, 0.65, 0.1, 0.0)),
+            BlindOverlay,
+            DespawnOnExit(GameState::Race),
+        ))
+        .with_children(|p| {
+            p.spawn((tx(d, "", 72.0, Color::srgba(0.1, 0.25, 0.0, 0.0)), BlindText));
+        });
+
+    // Pistol crosshair: a ring that snaps onto whoever the flintlock would hit.
+    commands
+        .spawn((
+            Node { position_type: PositionType::Absolute, width: Val::Px(XH), height: Val::Px(XH), border: UiRect::all(Val::Px(3.0)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() },
+            BorderColor::all(Color::WHITE),
+            Visibility::Hidden,
+            Crosshair,
+            DespawnOnExit(GameState::Race),
+        ))
+        .with_children(|c| {
+            c.spawn((Node { width: Val::Px(6.0), height: Val::Px(6.0), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() }, BackgroundColor(Color::WHITE), CrosshairDot));
+            c.spawn(Node { position_type: PositionType::Absolute, top: Val::Px(XH + 2.0), width: Val::Px(240.0), justify_content: JustifyContent::Center, ..default() })
+                .with_children(|t| {
+                    t.spawn((tx(d, "", 20.0, Color::WHITE), TextLayout::justify(Justify::Center), CrosshairText));
+                });
+        });
+
+    commands
+        .spawn((Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, DespawnOnExit(GameState::Race)))
+        .with_children(|root| {
+            // ---------------- top-left: POSITION / lap / time
+            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(34.0), top: Val::Px(18.0), flex_direction: FlexDirection::Column, ..default() })
+                .with_children(|c| {
+                    c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexStart, ..default() }).with_children(|r| {
+                        shadowed(r, d, HudText::PlaceNum, "6", 150.0, Color::WHITE, Justify::Left);
+                        r.spawn(Node { flex_direction: FlexDirection::Column, margin: UiRect { left: Val::Px(4.0), top: Val::Px(22.0), ..default() }, ..default() }).with_children(|r| {
+                            shadowed(r, d, HudText::PlaceSuffix, "TH", 54.0, Color::WHITE, Justify::Left);
+                            shadowed(r, d, HudText::Time, &format!("/ {NUM_RACERS}"), 30.0, Color::srgba(1.0, 1.0, 1.0, 0.6), Justify::Left);
+                        });
+                    });
+                    c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(12.0), margin: UiRect::top(Val::Px(-14.0)), ..default() }).with_children(|r| {
+                        r.spawn((Node { width: Val::Px(5.0), height: Val::Px(54.0), ..default() }, BackgroundColor(GOLD)));
+                        r.spawn(Node { flex_direction: FlexDirection::Column, ..default() }).with_children(|r| {
+                            shadowed(r, d, HudText::Lap, "LAP 1/3", 36.0, Color::WHITE, Justify::Left);
+                            r.spawn((tx(d, "0:00.0", 24.0, Color::srgba(1.0, 1.0, 1.0, 0.75)), HudText::Time));
+                        });
+                    });
+                });
+
+            // ---------------- top-right: standings (top 3 + you)
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(30.0), top: Val::Px(28.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Px(320.0), ..default() })
+                .with_children(|c| {
+                    c.spawn(Node { margin: UiRect::bottom(Val::Px(2.0)), ..default() }).with_children(|t| {
+                        t.spawn(tx(w, "STANDINGS", 20.0, Color::srgba(1.0, 0.9, 0.6, 0.9)));
+                    });
+                    for i in 0..4 {
+                        if i == 3 {
+                            c.spawn((Node { justify_content: JustifyContent::Center, height: Val::Px(16.0), ..default() }, StandGap)).with_children(|g| {
+                                g.spawn(tx(d, "...", 22.0, Color::srgba(1.0, 1.0, 1.0, 0.6)));
+                            });
+                        }
+                        c.spawn((
+                            Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(12.0), height: Val::Px(42.0), padding: UiRect::right(Val::Px(14.0)), border: UiRect::left(Val::Px(4.0)), border_radius: BorderRadius::all(Val::Px(4.0)), ..default() },
+                            BackgroundColor(PANEL),
+                            BorderColor::all(Color::NONE),
+                            StandRow(i),
+                        ))
+                        .with_children(|r| {
+                            r.spawn((
+                                Node { width: Val::Px(42.0), height: Val::Px(42.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(4.0)), ..default() },
+                                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.15)),
+                                StandBadge(i),
+                            ))
+                            .with_children(|b| {
+                                b.spawn((tx(d, "1", 32.0, Color::srgb(0.08, 0.06, 0.02)), HudText::StandNum(i)));
+                            });
+                            r.spawn((tx(d, "", 28.0, Color::WHITE), HudText::StandName(i)));
+                        });
+                    }
+                });
+
+            // ---------------- left-middle: event feed
+            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(36.0), top: Val::Percent(36.0), max_width: Val::Px(520.0), ..default() })
+                .with_children(|c| {
+                    c.spawn((tx(d, "", 22.0, Color::srgba(1.0, 0.95, 0.85, 0.85)), HudText::Feed));
+                });
+
+            // ---------------- centre: callout
+            root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: Val::Percent(20.0), justify_content: JustifyContent::Center, ..default() })
+                .with_children(|c| {
+                    shadowed(c, d, HudText::Callout, "", 72.0, Color::WHITE, Justify::Center);
+                });
+
+            // ---------------- bottom-left: status bars, ability chips, item
+            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(34.0), bottom: Val::Px(30.0), flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, column_gap: Val::Px(18.0), ..default() })
+                .with_children(|c| {
+                    // item slot
+                    c.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(4.0), ..default() }).with_children(|it| {
+                        it.spawn((
+                            Node { width: Val::Px(118.0), height: Val::Px(118.0), border: UiRect::all(Val::Px(3.0)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, padding: UiRect::all(Val::Px(6.0)), border_radius: BorderRadius::all(Val::Px(10.0)), ..default() },
+                            BackgroundColor(PANEL),
+                            BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.25)),
+                            ItemFrame,
+                        ))
+                        .with_children(|b| {
+                            b.spawn((tx(d, "", 26.0, Color::WHITE), TextLayout::justify(Justify::Center), HudText::ItemName));
+                        });
+                        it.spawn(tx(d, "ITEM  [E]", 18.0, Color::srgba(1.0, 1.0, 1.0, 0.6)));
+                    });
+                    // bars + chips
+                    c.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(7.0), ..default() }).with_children(|col| {
+                        col.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(8.0), margin: UiRect::bottom(Val::Px(4.0)), ..default() }).with_children(|chips| {
+                            for (chip, key, name) in [(Chip::Buffalo, "Q", "BUFFALO"), (Chip::Kick, "C", "MULE KICK"), (Chip::Pistol, "F", "PISTOL")] {
+                                chips
+                                    .spawn((
+                                        Node { width: Val::Px(92.0), height: Val::Px(62.0), border: UiRect::all(Val::Px(2.0)), flex_direction: FlexDirection::Column, justify_content: JustifyContent::Center, align_items: AlignItems::Center, overflow: Overflow::clip(), border_radius: BorderRadius::all(Val::Px(8.0)), ..default() },
+                                        BackgroundColor(PANEL),
+                                        BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.2)),
+                                        ChipFrame(chip),
+                                    ))
+                                    .with_children(|ch| {
+                                        ch.spawn((
+                                            Node { position_type: PositionType::Absolute, bottom: Val::Px(0.0), left: Val::Px(0.0), width: Val::Percent(100.0), height: Val::Percent(0.0), ..default() },
+                                            BackgroundColor(Color::srgba(1.0, 0.8, 0.25, 0.28)),
+                                            ChipFill(chip),
+                                        ));
+                                        ch.spawn(tx(d, key, 26.0, Color::WHITE));
+                                        ch.spawn((tx(d, name, 15.0, Color::srgba(1.0, 1.0, 1.0, 0.75)), HudText::ChipTime(chip)));
+                                    });
+                            }
+                        });
+                        // Spur charges: a row of little spur rowels (star wheel on a shank).
+                        col.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }).with_children(|r| {
+                            r.spawn((tx(d, "SPURS  [V]", 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)), Node { width: Val::Px(104.0), ..default() }));
+                            for i in 0..5 {
+                                spur_icon(r, i);
+                            }
+                        });
+                        for (label, kind, col_a, col_b) in [
+                            ("HEALTH", BarFill::Health, Color::srgb(0.95, 0.22, 0.2), Color::srgb(1.0, 0.45, 0.35)),
+                            ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.5, 0.08), Color::srgb(1.0, 0.75, 0.35)),
+                        ] {
+                            col.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }).with_children(|r| {
+                                r.spawn((tx(d, label, 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)), Node { width: Val::Px(104.0), ..default() }));
+                                r.spawn((
+                                    Node { width: Val::Px(250.0), height: Val::Px(14.0), border: UiRect::all(Val::Px(1.0)), padding: UiRect::all(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() },
+                                    BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+                                    BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.18)),
+                                ))
+                                .with_children(|b| {
+                                    b.spawn((Node { width: Val::Percent(50.0), height: Val::Percent(100.0), border: UiRect::top(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(5.0)), ..default() }, BackgroundColor(col_a), BorderColor::all(col_b), kind));
+                                });
+                            });
+                        }
+                    });
+                });
+
+            // ---------------- bottom-right: tachometer + speed
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(36.0), bottom: Val::Px(26.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, ..default() })
+                .with_children(|c| {
+                    shadowed(c, d, HudText::BoostTag, "", 30.0, GOLD, Justify::Right);
+                    c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, column_gap: Val::Px(3.0), height: Val::Px(46.0), margin: UiRect::bottom(Val::Px(2.0)), ..default() }).with_children(|t| {
+                        for i in 0..TACH {
+                            let h = 10.0 + 36.0 * (i as f32 / (TACH - 1) as f32).powf(1.4);
+                            t.spawn((Node { width: Val::Px(9.0), height: Val::Px(h), border_radius: BorderRadius::all(Val::Px(2.0)), ..default() }, BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.12)), TachSeg(i)));
+                        }
+                    });
+                    c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, column_gap: Val::Px(8.0), ..default() }).with_children(|r| {
+                        shadowed(r, d, HudText::Speed, "0", 120.0, Color::WHITE, Justify::Right);
+                        r.spawn(Node { margin: UiRect::bottom(Val::Px(22.0)), ..default() }).with_children(|m| {
+                            m.spawn(tx(d, "MPH", 34.0, Color::srgba(1.0, 1.0, 1.0, 0.7)));
+                        });
+                    });
+                });
+
+            // ---------------- bottom-centre: controls (fades once you're racing)
+            root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Px(6.0), justify_content: JustifyContent::Center, ..default() })
+                .with_children(|c| {
+                    c.spawn((
+                        tx(d, "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q BUFFALO   C KICK   R RESET", 17.0, Color::srgba(1.0, 1.0, 1.0, 0.7)),
+                        HintText,
+                    ));
+                });
+        });
+}
+
+#[derive(Component)]
+struct PointsText;
+
+#[derive(Component)]
+struct PointsPop;
+
+fn spawn_points(mut commands: Commands, fonts: Res<HudFonts>) {
+    let d = &fonts.display;
+    // running total, under the lap/time block
+    commands
+        .spawn((Node { position_type: PositionType::Absolute, left: Val::Px(36.0), top: Val::Px(262.0), flex_direction: FlexDirection::Column, ..default() }, DespawnOnExit(GameState::Race)))
+        .with_children(|c| {
+            c.spawn(tx(d, "POINTS", 18.0, Color::srgba(1.0, 1.0, 1.0, 0.6)));
+            c.spawn((tx(d, "0", 40.0, Color::WHITE), PointsText));
+        });
+    // "+200" pop, just under the centre callout
+    commands
+        .spawn((Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: Val::Percent(31.0), justify_content: JustifyContent::Center, ..default() }, DespawnOnExit(GameState::Race)))
+        .with_children(|c| {
+            c.spawn((tx(d, "", 54.0, Color::NONE), TextLayout::justify(Justify::Center), Node { position_type: PositionType::Relative, ..default() }, PointsPop));
+        });
+}
+
+/// Count the points up and flash a white "+N" whenever you score (merging hits that land close together).
+fn update_points(
+    time: Res<Time>,
+    horses: Query<&Horse>,
+    mut total: Query<&mut Text, (With<PointsText>, Without<PointsPop>)>,
+    mut pop: Query<(&mut Text, &mut TextColor, &mut Node, &mut TextFont), (With<PointsPop>, Without<PointsText>)>,
+    mut st: Local<(u32, f32, u32, f32)>,
+) {
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let dt = time.delta_secs();
+    // st: (last score seen, pop timer, merged gain, shown total for the count-up)
+    if h.score < st.0 {
+        *st = (h.score, 0.0, 0, h.score as f32);
+    }
+    if h.score > st.0 {
+        let gain = h.score - st.0;
+        st.2 = if st.1 > 0.6 { st.2 + gain } else { gain };
+        st.1 = 1.2;
+        st.0 = h.score;
+    }
+    st.1 = (st.1 - dt).max(0.0);
+    st.3 += (h.score as f32 - st.3) * (8.0 * dt).min(1.0);
+    for mut t in &mut total {
+        t.0 = format!("{}", st.3.round() as u32);
+    }
+    for (mut t, mut c, mut n, mut f) in &mut pop {
+        if st.1 <= 0.0 || st.2 == 0 {
+            c.0 = Color::NONE;
+            continue;
+        }
+        let age = 1.2 - st.1;
+        t.0 = format!("+{}", st.2);
+        c.0 = Color::srgba(1.0, 1.0, 1.0, (st.1 / 0.4).min(1.0));
+        n.top = Val::Px(-age * 26.0);
+        // a little punch when it lands
+        let punch = 1.0 + 0.35 * (1.0 - (age / 0.15).min(1.0));
+        f.font_size = FontSize::Px(54.0 * punch);
+    }
+}
+
+/// One spur icon: a shank bar into a spiked wheel. `SpurPip(i)` tints it; `SpurFill(i)` shows recharge.
+fn spur_icon(p: &mut ChildSpawnerCommands, i: usize) {
+    p.spawn(Node { width: Val::Px(46.0), height: Val::Px(34.0), align_items: AlignItems::Center, ..default() }).with_children(|s| {
+        // shank (the strap end)
+        s.spawn((Node { width: Val::Px(18.0), height: Val::Px(6.0), border_radius: BorderRadius::all(Val::Px(3.0)), ..default() }, BackgroundColor(Color::WHITE), SpurPip(i)));
+        // rowel
+        s.spawn(Node { width: Val::Px(28.0), height: Val::Px(28.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() }).with_children(|w| {
+            // spikes: four bars through the centre at 0/45/90/135 degrees
+            for k in 0..4 {
+                let ang = k as f32 * std::f32::consts::FRAC_PI_4;
+                w.spawn((
+                    Node { position_type: PositionType::Absolute, width: Val::Px(28.0), height: Val::Px(4.0), border_radius: BorderRadius::all(Val::Px(2.0)), ..default() },
+                    UiTransform::from_rotation(Rot2::radians(ang)),
+                    BackgroundColor(Color::WHITE),
+                    SpurPip(i),
+                ));
+            }
+            w.spawn((
+                Node { width: Val::Px(16.0), height: Val::Px(16.0), border: UiRect::all(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Percent(50.0)), overflow: Overflow::clip(), ..default() },
+                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
+                BorderColor::all(Color::WHITE),
+                SpurRing(i),
+            ))
+            .with_children(|c| {
+                c.spawn((Node { position_type: PositionType::Absolute, bottom: Val::Px(0.0), width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(GOLD), SpurFill(i)));
+            });
+        });
+    });
+}
+
+#[derive(Component)]
+struct SpurPip(usize);
+
+#[derive(Component)]
+struct SpurRing(usize);
+
+#[derive(Component)]
+struct SpurFill(usize);
+
+/// Lit spurs are gold; the one recharging fills up from the bottom; spent ones are grey.
+fn update_spurs(
+    time: Res<Time>,
+    horses: Query<&Horse>,
+    mut pips: Query<(&SpurPip, &mut BackgroundColor), (Without<SpurFill>, Without<SpurRing>)>,
+    mut rings: Query<(&SpurRing, &mut BorderColor, &mut BackgroundColor), (Without<SpurPip>, Without<SpurFill>)>,
+    mut fills: Query<(&SpurFill, &mut Node, &mut BackgroundColor), (Without<SpurPip>, Without<SpurRing>)>,
+    mut last: Local<(u8, f32)>,
+) {
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let n = h.spur_n as usize;
+    let max = h.stats.spur_max as usize;
+    // Flash the newest-gained pip briefly.
+    if h.spur_n > last.0 {
+        last.1 = 0.35;
+    }
+    last.0 = h.spur_n;
+    last.1 = (last.1 - time.delta_secs()).max(0.0);
+    let flash = last.1 > 0.0 && ((time.elapsed_secs() * 20.0) as i32 % 2 == 0);
+    let dim = Color::srgba(1.0, 1.0, 1.0, 0.25);
+    let lit = |i: usize| if flash && i + 1 == n { Color::WHITE } else { GOLD };
+    for (p, mut bg) in &mut pips {
+        bg.0 = if p.0 >= max { Color::NONE } else if p.0 < n { lit(p.0) } else { dim };
+    }
+    for (r, mut bc, mut bg) in &mut rings {
+        bc.set_all(if r.0 >= max { Color::NONE } else if r.0 < n { lit(r.0) } else { dim });
+        bg.0 = if r.0 >= max { Color::NONE } else { Color::srgba(0.0, 0.0, 0.0, 0.7) };
+    }
+    let frac = if h.stats.spur_cooldown > 0.0 { 1.0 - h.spur_cd / h.stats.spur_cooldown } else { 1.0 };
+    for (f, mut node, mut bg) in &mut fills {
+        let (hgt, c) = if f.0 >= max {
+            (0.0, Color::NONE)
+        } else if f.0 < n {
+            (100.0, lit(f.0))
+        } else if f.0 == n {
+            (frac.clamp(0.0, 1.0) * 100.0, Color::srgba(1.0, 0.8, 0.22, 0.55))
+        } else {
+            (0.0, GOLD)
+        };
+        node.height = Val::Percent(hgt);
+        bg.0 = c;
+    }
+}
+
+fn fmt_time(t: f32) -> String {
+    let m = (t / 60.0) as u32;
+    format!("{}:{:04.1}", m, t - m as f32 * 60.0)
+}
+
+fn suffix(n: usize) -> &'static str {
+    match n {
+        1 => "ST",
+        2 => "ND",
+        3 => "RD",
+        _ => "TH",
+    }
+}
+
+fn place_color(n: usize) -> Color {
+    match n {
+        1 => Color::srgb(1.0, 0.82, 0.2),
+        2 => Color::srgb(0.85, 0.88, 0.92),
+        3 => Color::srgb(0.85, 0.55, 0.3),
+        _ => Color::WHITE,
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn update_hud(
+    time: Res<Time>,
+    race: Res<RaceState>,
+    mut callout: ResMut<Callout>,
+    feed: Res<Feed>,
+    horses: Query<&Horse>,
+    mut texts: Query<(&HudText, &mut Text, &mut TextColor, Option<&Shadow>)>,
+    mut bars: Query<(&BarFill, &mut Node)>,
+    mut hint: Query<&mut TextColor, (With<HintText>, Without<HudText>, Without<BlindText>)>,
+    mut blind: Query<&mut BackgroundColor, (With<BlindOverlay>, Without<TachSeg>, Without<StandRow>, Without<StandBadge>)>,
+    mut blind_text: Query<&mut TextColor, (With<BlindText>, Without<HudText>, Without<HintText>)>,
+    mut roulette: Local<(bool, f32)>,
+) {
+    callout.t -= time.delta_secs();
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    // Item roulette: when a new item lands in the slot, spin through the menu first.
+    let has = h.item.is_some();
+    if has && !roulette.0 {
+        roulette.1 = 0.9;
+    }
+    roulette.0 = has;
+    roulette.1 = (roulette.1 - time.delta_secs()).max(0.0);
+    const SPIN: [&str; 12] = ["LASSO", "TORNADO IN A JAR", "STAMPEDE", "GHOST PEPPER", "HAYBALE WALL", "DYNAMITE PIGEON", "MOONSHINE", "BATTERING RAM", "BEAR TRAP", "MULE CURSE", "EXPLOSIVE POOP", "GOLDEN CARROT"];
+    let spin_label = (roulette.1 > 0.0).then(|| SPIN[((time.elapsed_secs() * 16.0) as usize) % SPIN.len()]);
+    let st = h.stats;
+    let t = time.elapsed_secs();
+
+    let blind_a = (h.blind_t / 1.0).clamp(0.0, 1.0);
+    for mut bg in &mut blind {
+        bg.0 = Color::srgba(0.4, 0.62, 0.1, 0.45 * blind_a);
+    }
+    for mut c in &mut blind_text {
+        c.0 = Color::srgba(0.12, 0.25, 0.0, blind_a);
+    }
+    for mut c in &mut hint {
+        let a = if race.started { (1.0 - (race.time - 10.0) / 3.0).clamp(0.0, 0.7) } else { 0.7 };
+        c.0 = Color::srgba(1.0, 1.0, 1.0, a);
+    }
+
+    for (kind, mut node) in &mut bars {
+        let f = match kind {
+            BarFill::Health => h.health / st.max_health,
+            BarFill::Energy => h.energy / st.max_energy,
+        };
+        node.width = Val::Percent((f * 100.0).clamp(0.0, 100.0));
+    }
+
+    let mph = h.speed.max(0.0) * 2.4;
+    let (order, my_place) = standings(&race, &horses);
+    let slot_place = |i: usize| slot_place(i, order.len(), my_place);
+    let boost_tag = if h.lep_t > 0.0 {
+        "LEPRECHAUN!!"
+    } else if h.drunk_t > 0.0 {
+        "MOONSHINE *HIC*"
+    } else if h.mule_t > 0.0 {
+        "MULE'D (hee-haw)"
+    } else if h.spin_t > 0.0 {
+        "SPINNING OUT"
+    } else if h.draft_t > 0.15 {
+        "SLIPSTREAM"
+    } else if h.rocket_t > 0.0 {
+        "BUTT ROCKET"
+    } else if h.nitrous_on {
+        "CARROT ON A STICK"
+    } else if h.drifting && drift_tier(h.drift_t) == 3 {
+        "LAVA DRIFT"
+    } else if h.drifting && drift_tier(h.drift_t) == 2 {
+        "ROCK DRIFT"
+    } else if h.drifting && drift_tier(h.drift_t) >= 1 {
+        "DIRT DRIFT"
+    } else if h.spur_t > 0.0 {
+        "SPURRED"
+    } else {
+        ""
+    };
+
+    for (kind, mut text, mut color, shadow) in &mut texts {
+        let s = match kind {
+            HudText::PlaceNum => my_place.to_string(),
+            HudText::PlaceSuffix => suffix(my_place).to_string(),
+            HudText::Lap => format!("LAP {}/{}", (h.lap + 1).clamp(1, LAPS), LAPS),
+            HudText::Time => {
+                if shadow.is_some() || text.0.starts_with('/') {
+                    continue;
+                }
+                fmt_time(race.time)
+            }
+            HudText::Speed => format!("{}", mph as i32),
+            HudText::BoostTag => boost_tag.to_string(),
+            HudText::ItemName => match spin_label {
+                Some(l) => l.replace(' ', "\n"),
+                None => h.item.map(|i| i.label().replace(' ', "\n")).unwrap_or_default(),
+            },
+            HudText::ChipTime(c) => chip_state(h, *c).2,
+            HudText::StandNum(i) => slot_place(*i).map(|p| p.to_string()).unwrap_or_default(),
+            HudText::StandName(i) => slot_place(*i)
+                .and_then(|p| order.get(p - 1))
+                .map(|o| {
+                    let fin = if o.finished.is_some() { "  FIN" } else { "" };
+                    format!("{}{}", if o.is_player { "YOU" } else { o.name.as_str() }, fin).to_uppercase()
+                })
+                .unwrap_or_default(),
+            HudText::Feed => feed.lines.iter().map(|l| l.0.to_uppercase()).collect::<Vec<_>>().join("\n"),
+            HudText::Callout => {
+                if callout.t > 0.0 {
+                    let a = (callout.t / 0.3).min(1.0);
+                    if shadow.is_some() {
+                        color.0 = Color::srgba(0.0, 0.0, 0.0, 0.65 * a);
+                    } else {
+                        color.0 = callout.color.with_alpha(a);
+                    }
+                    callout.text.to_uppercase()
+                } else {
+                    String::new()
+                }
+            }
+        };
+        if shadow.is_none() {
+            match kind {
+                HudText::Speed => {
+                    color.0 = if !boost_tag.is_empty() { Color::srgb(1.0, 0.7, 0.25) } else { Color::WHITE };
+                }
+                HudText::PlaceNum | HudText::PlaceSuffix => color.0 = place_color(my_place),
+                HudText::BoostTag => {
+                    color.0 = if h.lep_t > 0.0 { Color::hsl((t * 300.0) % 360.0, 0.9, 0.62) } else { GOLD.with_alpha(0.7 + 0.3 * (t * 8.0).sin().abs()) };
+                }
+                _ => {}
+            }
+        }
+        if text.0 != s {
+            text.0 = s;
+        }
+    }
+}
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn hud_widgets(
+    time: Res<Time>,
+    race: Res<RaceState>,
+    horses: Query<&Horse>,
+    mut chip_fills: Query<(&ChipFill, &mut Node), Without<BarFill>>,
+    mut chip_frames: Query<(&ChipFrame, &mut BorderColor), (Without<StandRow>, Without<ItemFrame>)>,
+    mut segs: Query<(&TachSeg, &mut BackgroundColor), (Without<StandBadge>, Without<StandRow>, Without<BlindOverlay>)>,
+    mut rows: Query<(&StandRow, &mut BackgroundColor, &mut BorderColor, &mut Visibility), (Without<TachSeg>, Without<StandBadge>, Without<BlindOverlay>, Without<StandGap>)>,
+    mut badges: Query<(&StandBadge, &mut BackgroundColor), (Without<TachSeg>, Without<StandRow>, Without<BlindOverlay>)>,
+    mut gap: Query<&mut Visibility, (With<StandGap>, Without<StandRow>)>,
+    mut item_frame: Query<&mut BorderColor, (With<ItemFrame>, Without<ChipFrame>, Without<StandRow>)>,
+) {
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let t = time.elapsed_secs();
+    // ability chips: fill rises as they recharge, border lights up when ready
+    for (cf, mut node) in &mut chip_fills {
+        let (f, _, _) = chip_state(h, cf.0);
+        node.height = Val::Percent((f * 100.0).clamp(0.0, 100.0));
+    }
+    for (cf, mut b) in &mut chip_frames {
+        let (_, ready, _) = chip_state(h, cf.0);
+        b.set_all(if ready { GOLD.with_alpha(0.65 + 0.35 * (t * 4.0).sin().abs()) } else { Color::srgba(1.0, 1.0, 1.0, 0.18) });
+    }
+    for mut b in &mut item_frame {
+        b.set_all(match h.item {
+            Some(Item::Leprechaun) => Color::hsl((t * 240.0) % 360.0, 0.9, 0.6),
+            Some(_) => GOLD,
+            None => Color::srgba(1.0, 1.0, 1.0, 0.2),
+        });
+    }
+
+    // tachometer
+    let mph = h.speed.max(0.0) * 2.4;
+    let lit = ((mph / 260.0).clamp(0.0, 1.0) * TACH as f32).round() as usize;
+    for (sg, mut bg) in &mut segs {
+        bg.0 = if sg.0 < lit {
+            let k = sg.0 as f32 / TACH as f32;
+            if k < 0.55 {
+                Color::srgb(1.0, 1.0, 1.0)
+            } else if k < 0.78 {
+                Color::srgb(1.0, 0.8, 0.2)
+            } else {
+                Color::srgb(1.0, 0.3, 0.15)
+            }
+        } else {
+            Color::srgba(1.0, 1.0, 1.0, 0.12)
+        };
+    }
+
+    // standings: top 3, then you if you're not in them
+    let (order, my_place) = standings(&race, &horses);
+    let slot_place = |i: usize| slot_place(i, order.len(), my_place);
+    for mut v in &mut gap {
+        *v = if my_place > 4 { Visibility::Inherited } else { Visibility::Hidden };
+    }
+    for (r, mut bg, mut border, mut vis) in &mut rows {
+        match slot_place(r.0) {
+            Some(p) => {
+                *vis = Visibility::Inherited;
+                let me = order.get(p - 1).is_some_and(|o| o.is_player);
+                bg.0 = if me { PANEL_ME } else { PANEL };
+                border.set_all(if me { GOLD } else { Color::NONE });
+            }
+            None => *vis = Visibility::Hidden,
+        }
+    }
+    for (b, mut bg) in &mut badges {
+        if let Some(p) = slot_place(b.0) {
+            bg.0 = if p <= 3 { place_color(p) } else { Color::srgba(1.0, 1.0, 1.0, 0.85) };
+        }
+    }
+
+}
+
+/// Ability chip: (charge 0..1, ready, label).
+fn chip_state(h: &Horse, c: Chip) -> (f32, bool, String) {
+    let st = h.stats;
+    match c {
+        Chip::Buffalo => {
+            if h.buffalo_t > 0.0 {
+                (h.buffalo_t / st.buffalo_time, true, "PLOWING".into())
+            } else if h.buffalo_cd <= 0.0 {
+                (1.0, true, "BUFFALO".into())
+            } else {
+                (1.0 - h.buffalo_cd / st.buffalo_recharge, false, format!("{:.0}s", h.buffalo_cd.ceil()))
+            }
+        }
+        Chip::Kick => {
+            if st.kick_recharge <= 0.0 {
+                (0.0, false, "LOCKED".into())
+            } else if h.kick_cd <= 0.0 {
+                (1.0, true, "MULE KICK".into())
+            } else {
+                (1.0 - h.kick_cd / st.kick_recharge, false, format!("{:.0}s", h.kick_cd.ceil()))
+            }
+        }
+        Chip::Pistol => {
+            if h.gun_cd <= 0.0 {
+                (1.0, true, ["LOADED", "BUCKSHOT", "SABRE", "DYNAMITE", "FLASHBANG"][h.stats.weapon as usize % 5].into())
+            } else {
+                (1.0 - h.gun_cd / reload_time(h.stats.weapon), false, format!("{:.1}s", h.gun_cd))
+            }
+        }
+    }
+}
+
+/// Race order (as horses) and the player's place.
+fn standings<'a>(race: &RaceState, horses: &'a Query<&Horse>) -> (Vec<&'a Horse>, usize) {
+    let order: Vec<&Horse> = race.order.iter().filter_map(|e| horses.get(*e).ok()).collect();
+    let me = order.iter().position(|o| o.is_player).map(|p| p + 1).unwrap_or(NUM_RACERS);
+    (order, me)
+}
+
+/// Which place a standings row shows: rows 0-2 are the podium, row 3 is you (only if you're off it).
+fn slot_place(i: usize, n: usize, my_place: usize) -> Option<usize> {
+    if i < 3 {
+        (i < n).then_some(i + 1)
+    } else {
+        (my_place > 3).then_some(my_place)
+    }
+}
+/// Move the crosshair onto the auto-aim target (or a resting spot ahead when nobody is in the cone).
+#[allow(clippy::type_complexity)]
+fn crosshair(
+    time: Res<Time>,
+    horses: Query<(Entity, &Horse)>,
+    cam: Query<(&Camera, &GlobalTransform), With<MainCamera>>,
+    mut xh: Query<(&mut Node, &mut BorderColor, &mut Visibility, &Children), With<Crosshair>>,
+    mut dots: Query<&mut BackgroundColor, With<CrosshairDot>>,
+    mut label: Query<(&mut Text, &mut TextColor), With<CrosshairText>>,
+    mut smooth: Local<Option<Vec2>>,
+) {
+    let Some((me, h)) = horses.iter().find(|(_, h)| h.is_player) else { return };
+    let Ok((camera, cam_tr)) = cam.single() else { return };
+    let Ok((mut node, mut border, mut vis, kids)) = xh.single_mut() else { return };
+    let targets: Vec<(Entity, Vec2, bool)> = horses.iter().map(|(e, o)| (e, o.pos, o.fall_t > 0.0)).collect();
+    let target = aim_target(me, h.pos, h.heading, &targets);
+    let f = Vec2::new(h.heading.sin(), h.heading.cos());
+    let world = match target {
+        Some((te, tp)) => {
+            let sc = horses.get(te).map(|(_, o)| o.stats.scale).unwrap_or(1.0);
+            crate::track::gv3(tp, 2.2 * sc)
+        }
+        None => crate::track::gv3(h.pos + f * 40.0, 2.5),
+    };
+    let Ok(screen) = camera.world_to_viewport(cam_tr, world) else {
+        *vis = Visibility::Hidden;
+        return;
+    };
+    let k = (time.delta_secs() * 25.0).min(1.0);
+    let p = match *smooth {
+        Some(old) => old.lerp(screen, k),
+        None => screen,
+    };
+    *smooth = Some(p);
+    *vis = if h.fall_t > 0.0 { Visibility::Hidden } else { Visibility::Inherited };
+    node.left = Val::Px(p.x - XH * 0.5);
+    node.top = Val::Px(p.y - XH * 0.5);
+    let loaded = h.gun_cd <= 0.0;
+    let col = match (target.is_some(), loaded) {
+        (true, true) => Color::srgb(1.0, 0.15, 0.1),
+        (true, false) => Color::srgb(1.0, 0.7, 0.3),
+        (false, true) => Color::srgba(1.0, 1.0, 1.0, 0.55),
+        (false, false) => Color::srgba(1.0, 1.0, 1.0, 0.3),
+    };
+    border.set_all(col);
+    let size = if target.is_some() && loaded { XH * (0.85 + 0.08 * (time.elapsed_secs() * 10.0).sin()) } else { XH };
+    node.width = Val::Px(size);
+    node.height = Val::Px(size);
+    for k in kids.iter() {
+        if let Ok(mut d) = dots.get_mut(k) {
+            d.0 = col;
+        }
+    }
+    for (mut t, mut c) in &mut label {
+        let name = target.and_then(|(te, _)| horses.get(te).ok()).map(|(_, o)| o.name.clone());
+        t.0 = match (name, loaded) {
+            (Some(n), true) => format!("{n}  [F] FIRE"),
+            (Some(n), false) => format!("{n}  reloading {:.1}s", h.gun_cd),
+            (None, true) => String::new(),
+            (None, false) => format!("reloading {:.1}s", h.gun_cd),
+        };
+        c.0 = col;
+    }
+}
+
+/// Jar of flies: your eyes are full of bugs. Heavy depth-of-field blur that fades out with the swarm.
+fn flies_blur(mut commands: Commands, horses: Query<&Horse>, cam: Query<Entity, With<MainCamera>>, mut on: Local<bool>) {
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let Ok(c) = cam.single() else { return };
+    let k = (h.flies_t / 1.2).clamp(0.0, 1.0);
+    if k > 0.01 {
+        commands.entity(c).insert(DepthOfField {
+            mode: DepthOfFieldMode::Gaussian,
+            focal_distance: 0.4,
+            aperture_f_stops: 0.02,
+            max_circle_of_confusion_diameter: 6.0 + 58.0 * k,
+            ..default()
+        });
+        *on = true;
+    } else if *on {
+        commands.entity(c).remove::<DepthOfField>();
+        *on = false;
+    }
+}
+
+fn clear_blur(mut commands: Commands, cam: Query<Entity, With<MainCamera>>) {
+    for c in &cam {
+        commands.entity(c).remove::<DepthOfField>();
+    }
+}
