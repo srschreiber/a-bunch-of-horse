@@ -172,6 +172,12 @@ fn setup_global(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, sky_ma
         Transform::from_translation(SUN_DIR * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
         CascadeShadowConfigBuilder { num_cascades: 4, first_cascade_far_bound: 18.0, maximum_distance: 320.0, ..default() }.build(),
     ));
+    // Cool sky fill from the opposite side, no shadows: keeps dark coats (Clydesdale) and the shaded
+    // side of everything readable instead of going near-black.
+    commands.spawn((
+        DirectionalLight { illuminance: 2200.0, color: Color::srgb(0.7, 0.8, 1.0), shadow_maps_enabled: false, ..default() },
+        Transform::from_translation(Vec3::new(-SUN_DIR.x, 0.6, -SUN_DIR.z) * 100.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
 
     // Sky dome: vertex colours go from bright at the horizon to deeper at the zenith.
     let mut sky = Sphere::new(1.0).mesh().uv(128, 64);

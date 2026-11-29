@@ -753,6 +753,19 @@ pub fn spawn_track(
     });
     let mut dirt_mesh = track.ribbon(-hw, hw, 0.0);
     let _ = dirt_mesh.generate_tangents();
+    // Large-scale light/dark patches (world-space, non-repeating) so the 8 m texture tile doesn't
+    // read as a pattern at speed: damp and dry dirt, worn patches.
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = dirt_mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+        let cols: Vec<[f32; 4]> = p
+            .iter()
+            .map(|v| {
+                let k = 0.8 + 0.4 * wfbm(v[0] / 23.0, v[2] / 23.0, 71, 3);
+                let warm = wnoise(v[0] / 61.0, v[2] / 61.0, 72) - 0.5;
+                [k * (1.0 + 0.06 * warm), k, k * (1.0 - 0.08 * warm), 1.0]
+            })
+            .collect();
+        dirt_mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, cols);
+    }
     commands.spawn((
         Mesh3d(meshes.add(dirt_mesh)),
         MeshMaterial3d(mats.add(StandardMaterial {
@@ -953,6 +966,9 @@ pub fn spawn_track(
     let cow_m = flat(mats, Color::srgb(0.97, 0.97, 0.97));
     let spot_m = flat(mats, Color::srgb(0.08, 0.08, 0.08));
     let pink = flat(mats, Color::srgb(0.95, 0.6, 0.65));
+    let canopies: Vec<Handle<Mesh>> = (0..6).map(|s| meshes.add(canopy_mesh(s))).collect();
+    let pines: Vec<Handle<Mesh>> = (0..4).map(|s| meshes.add(pine_mesh(s))).collect();
+    let rocks: Vec<Handle<Mesh>> = (0..5).map(|s| meshes.add(rock_mesh(300 + s))).collect();
     let mut placed = 0;
     let mut tries = 0;
     while placed < 1400 && tries < 12000 {
@@ -992,30 +1008,18 @@ pub fn spawn_track(
                 ))
                 .with_children(|c| {
                     c.spawn((Mesh3d(trunk.clone()), MeshMaterial3d(trunk_m.clone()), Transform::from_xyz(0.0, 1.5, 0.0)));
-                    for (k, (y, r)) in [(3.2, 3.2), (4.6, 2.8), (6.0, 2.2), (7.3, 1.6), (8.4, 1.0)].into_iter().enumerate() {
-                        c.spawn((
-                            Mesh3d(ma.cone.clone()),
-                            MeshMaterial3d(gm.clone()),
-                            Transform::from_xyz(0.0, y, 0.0)
-                                .with_scale(Vec3::new(r * 2.0, 2.6 - k as f32 * 0.25, r * 2.0))
-                                .with_rotation(Quat::from_rotation_y(k as f32)),
-                        ));
-                    }
+                    c.spawn((Mesh3d(pines[rand::thread_rng().gen_range(0..pines.len())].clone()), MeshMaterial3d(gm.clone()), Transform::default()));
                 });
         } else if roll < 0.58 {
             // round lollipop tree: trunk + blobby canopy
             let s = rng.gen_range(0.8..1.5);
             let gm = g();
-            let blobs: Vec<(Vec3, f32)> = (0..7)
-                .map(|_| (Vec3::new(rng.gen_range(-1.2..1.2), rng.gen_range(4.6..6.2), rng.gen_range(-1.2..1.2)), rng.gen_range(2.2..3.4)))
-                .collect();
+            let canopy = canopies[rng.gen_range(0..canopies.len())].clone();
             commands
-                .spawn((Transform::from_translation(v3(p, gy - 0.2)).with_scale(Vec3::splat(s)), Visibility::default(), DespawnOnExit(GameState::Race)))
+                .spawn((Transform::from_translation(v3(p, gy - 0.2)).with_scale(Vec3::splat(s)).with_rotation(yaw), Visibility::default(), DespawnOnExit(GameState::Race)))
                 .with_children(|c| {
                     c.spawn((Mesh3d(trunk.clone()), MeshMaterial3d(trunk_m.clone()), Transform::from_xyz(0.0, 1.8, 0.0).with_scale(Vec3::new(0.9, 1.3, 0.9))));
-                    for (o, r) in blobs {
-                        c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(gm.clone()), Transform::from_translation(o).with_scale(Vec3::splat(r * 1.4))));
-                    }
+                    c.spawn((Mesh3d(canopy), MeshMaterial3d(gm.clone()), Transform::default()));
                 });
         } else if roll < 0.72 {
             // rock cluster
@@ -1023,7 +1027,7 @@ pub fn spawn_track(
                 let s = Vec3::new(rng.gen_range(1.5..4.0), rng.gen_range(1.0..2.5), rng.gen_range(1.5..4.0));
                 let o = Vec2::new(rng.gen_range(-2.0..2.0), rng.gen_range(-2.0..2.0));
                 commands.spawn((
-                    Mesh3d(ma.rock.clone()),
+                    Mesh3d(rocks[rng.gen_range(0..rocks.len())].clone()),
                     MeshMaterial3d(rock_ms[rng.gen_range(0..rock_ms.len())].clone()),
                     Transform::from_translation(v3(p + o, gy + s.y * 0.15)).with_rotation(yaw).with_scale(s),
                     DespawnOnExit(GameState::Race),
@@ -1202,6 +1206,82 @@ fn grass_tuft_mesh() -> Mesh {
         .with_inserted_indices(Indices::U32(idx))
 }
 // ------------------------------------------------------------ terrain, grass, normal maps
+
+// ------------------------------------------------------------ soft scenery meshes
+// Trees and rocks are merged into one mesh each, with normals bent toward "outward from the
+// centre of the shape". That gives the soft, rounded shading of the smoothed horses instead of
+// faceted low-poly blobs, and one entity per tree instead of 6-8.
+
+/// Appends `m` (transformed by `t`) to the vertex/index lists.
+fn append_mesh(m: &Mesh, t: Transform, pos: &mut Vec<Vec3>, nor: &mut Vec<Vec3>, idx: &mut Vec<u32>) {
+    use bevy::mesh::VertexAttributeValues as V;
+    let (Some(V::Float32x3(p)), Some(V::Float32x3(n))) = (m.attribute(Mesh::ATTRIBUTE_POSITION), m.attribute(Mesh::ATTRIBUTE_NORMAL)) else { return };
+    let base = pos.len() as u32;
+    let mat = t.compute_affine();
+    for (a, b) in p.iter().zip(n) {
+        pos.push(mat.transform_point3(Vec3::from_array(*a)));
+        nor.push((t.rotation * (Vec3::from_array(*b) / t.scale)).normalize_or_zero());
+    }
+    match m.indices() {
+        Some(i) => idx.extend(i.iter().map(|k| base + k as u32)),
+        None => idx.extend(base..pos.len() as u32),
+    }
+}
+
+/// Bends every normal toward the direction away from `centre` (weight `w`, 0 = untouched).
+fn soft_mesh(pos: Vec<Vec3>, nor: Vec<Vec3>, idx: Vec<u32>, centre: impl Fn(Vec3) -> Vec3, w: f32) -> Mesh {
+    let nor: Vec<[f32; 3]> = pos.iter().zip(&nor).map(|(p, n)| n.lerp((*p - centre(*p)).normalize_or_zero(), w).normalize_or_zero().to_array()).collect();
+    let pos: Vec<[f32; 3]> = pos.iter().map(|p| p.to_array()).collect();
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_indices(Indices::U32(idx))
+}
+
+/// Round broadleaf canopy: 7-9 overlapping blobs read as one soft cloud of leaves.
+fn canopy_mesh(seed: u64) -> Mesh {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let blob = Sphere::new(0.5).mesh().uv(18, 12);
+    let (mut p, mut n, mut i) = (vec![], vec![], vec![]);
+    for _ in 0..rng.gen_range(7..10) {
+        let o = Vec3::new(rng.gen_range(-1.3..1.3), rng.gen_range(4.5..6.3), rng.gen_range(-1.3..1.3));
+        append_mesh(&blob, Transform::from_translation(o).with_scale(Vec3::splat(rng.gen_range(3.0..4.6))), &mut p, &mut n, &mut i);
+    }
+    // centre slightly low so the top of the crown catches the sun and the underside darkens
+    soft_mesh(p, n, i, |_| Vec3::new(0.0, 4.6, 0.0), 0.75)
+}
+
+/// Pine: stacked cones whose shading reads as one soft spire.
+fn pine_mesh(seed: u64) -> Mesh {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let cone = Cone { radius: 0.5, height: 1.0 }.mesh().resolution(20).build();
+    let (mut p, mut n, mut i) = (vec![], vec![], vec![]);
+    for (k, (y, r)) in [(3.2, 3.2), (4.6, 2.8), (6.0, 2.2), (7.3, 1.6), (8.4, 1.0)].into_iter().enumerate() {
+        let r = r * rng.gen_range(0.9..1.1);
+        let t = Transform::from_xyz(0.0, y, 0.0).with_scale(Vec3::new(r * 2.0, 2.6 - k as f32 * 0.25, r * 2.0)).with_rotation(Quat::from_rotation_y(k as f32 + seed as f32));
+        append_mesh(&cone, t, &mut p, &mut n, &mut i);
+    }
+    // outward from the trunk axis (and a bit up), so tiers blend instead of showing hard rims
+    soft_mesh(p, n, i, |q| Vec3::new(0.0, q.y - 1.5, 0.0), 0.55)
+}
+
+/// Boulder: subdivided icosphere pushed around by noise, smooth-shaded.
+fn rock_mesh(seed: u32) -> Mesh {
+    let mut m = Sphere::new(0.5).mesh().ico(3).unwrap();
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+        for v in p.iter_mut() {
+            let d = Vec3::from_array(*v).normalize();
+            let k = 0.78 + 0.4 * wfbm(d.x * 2.2 + 5.0, d.z * 2.2 + d.y * 1.7, seed, 3);
+            // flatter underside so rocks sit on the ground
+            let flat = if d.y < -0.2 { 0.7 } else { 1.0 };
+            *v = (d * 0.5 * k * Vec3::new(1.0, flat, 1.0)).to_array();
+        }
+    }
+    m.compute_smooth_normals();
+    m
+}
 
 /// Non-tiling value noise in world space, [0,1].
 fn wnoise(x: f32, z: f32, seed: u32) -> f32 {

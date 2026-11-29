@@ -30,7 +30,8 @@ impl Plugin for GfxPlugin {
         app.add_plugins(MaterialPlugin::<GrassMaterial>::default())
             .add_plugins(MaterialPlugin::<SkyMaterial>::default())
             .add_systems(Startup, setup_volumetrics)
-            .add_systems(Update, (swap_sky, sync_sky, swap_grass, follow_fog, lens_fx));
+            .add_systems(Update, (swap_sky, sync_sky, swap_grass, follow_fog, lens_fx))
+            .add_systems(PostUpdate, sync_fill);
     }
 }
 
@@ -135,12 +136,12 @@ fn sync_sky(
     tint_src: Res<SkyMat>,
     std_mats: Res<Assets<StandardMaterial>>,
     mut mats: ResMut<Assets<SkyMaterial>>,
-    sun: Query<&GlobalTransform, With<DirectionalLight>>,
+    sun: Query<(&GlobalTransform, &DirectionalLight)>,
     state: Res<State<GameState>>,
 ) {
     let Some(sky) = sky else { return };
     let tint = std_mats.get(&tint_src.0).map(|m| m.base_color.to_linear()).unwrap_or(LinearRgba::rgb(0.3, 0.6, 0.95));
-    let sun_dir = sun.iter().next().map(|t| t.back().as_vec3()).unwrap_or(crate::SUN_DIR.normalize());
+    let sun_dir = sun.iter().find(|(_, l)| l.shadow_maps_enabled).map(|(t, _)| t.back().as_vec3()).unwrap_or(crate::SUN_DIR.normalize());
     let cover = if *state.get() == GameState::Race { 0.45 } else { 0.3 };
     let p = SkyParams { sun_dir: sun_dir.extend(0.0), tint: Vec4::new(tint.red, tint.green, tint.blue, cover) };
     // only touch the asset when something changed (re-uploads are cheap, but not free)
@@ -159,12 +160,15 @@ fn sync_sky(
 #[derive(Component)]
 struct CamFog;
 
-fn setup_volumetrics(mut commands: Commands, cams: Query<Entity, With<MainCamera>>, suns: Query<Entity, With<DirectionalLight>>) {
+fn setup_volumetrics(mut commands: Commands, cams: Query<Entity, With<MainCamera>>, suns: Query<(Entity, &DirectionalLight)>) {
     for c in &cams {
         commands.entity(c).insert(VolumetricFog { ambient_intensity: 0.0, step_count: 48, jitter: 0.5, ..default() });
     }
-    for s in &suns {
-        commands.entity(s).insert(VolumetricLight);
+    // Only the shadow-casting sun gets light shafts (not the soft sky fill light).
+    for (s, l) in &suns {
+        if l.shadow_maps_enabled {
+            commands.entity(s).insert(VolumetricLight);
+        }
     }
     commands.spawn((
         FogVolume {
@@ -180,6 +184,17 @@ fn setup_volumetrics(mut commands: Commands, cams: Query<Entity, With<MainCamera
         Transform::from_scale(Vec3::new(520.0, 140.0, 520.0)),
         CamFog,
     ));
+}
+
+/// The sky fill light (the unshadowed DirectionalLight) follows the sun's brightness at 20%.
+/// Menus/race set `illuminance` on every DirectionalLight, so this re-derives the fill afterwards.
+fn sync_fill(mut lights: Query<&mut DirectionalLight>) {
+    let Some(sun) = lights.iter().find(|l| l.shadow_maps_enabled).map(|l| l.illuminance) else { return };
+    for mut l in &mut lights {
+        if !l.shadow_maps_enabled && l.illuminance != sun * 0.2 {
+            l.illuminance = sun * 0.2;
+        }
+    }
 }
 
 fn follow_fog(cam: Query<&GlobalTransform, With<MainCamera>>, mut fog: Query<&mut Transform, With<CamFog>>) {

@@ -316,11 +316,12 @@ fn wind_audio(horses: Query<&Horse>, gv: Res<GlobalVolume>, mut sinks: Query<&mu
     }
 }
 
-/// Motion blur opens up as you go faster.
+/// Motion blur opens up a little as you go faster. Kept light: wind lines + the FOV kick sell speed,
+/// heavy blur just smears the track and your own horse.
 fn blur_scale(state: Res<State<GameState>>, horses: Query<&Horse>, mut cam: Query<&mut MotionBlur, With<MainCamera>>) {
     let k = if *state.get() == GameState::Race { player(&horses).map(|p| ((p.speed - 30.0) / 60.0).clamp(0.0, 1.0)).unwrap_or(0.0) } else { 0.0 };
     for mut mb in &mut cam {
-        mb.shutter_angle = 0.45 + 0.9 * k;
+        mb.shutter_angle = 0.2 + 0.25 * k;
     }
 }
 
