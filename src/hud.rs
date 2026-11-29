@@ -116,11 +116,12 @@ fn tx(font: &Handle<Font>, s: &str, size: f32, c: Color) -> (Text, TextFont, Tex
 /// Text with a soft drop shadow: a dark copy offset behind the real one. Both carry `kind`.
 fn shadowed(p: &mut ChildSpawnerCommands, font: &Handle<Font>, kind: HudText, s: &str, size: f32, c: Color, justify: Justify) {
     let off = (size * 0.045).clamp(1.5, 5.0);
-    p.spawn(Node { ..default() }).with_children(|w| {
+    // max_width lets long text wrap inside its column; the shadow copies the text's width so it wraps the same way.
+    p.spawn(Node { max_width: Val::Percent(100.0), ..default() }).with_children(|w| {
         w.spawn((
             tx(font, s, size, Color::srgba(0.0, 0.0, 0.0, 0.65)),
             TextLayout::justify(justify),
-            Node { position_type: PositionType::Absolute, left: Val::Px(off), top: Val::Px(off), ..default() },
+            Node { position_type: PositionType::Absolute, left: Val::Px(off), top: Val::Px(off), width: Val::Percent(100.0), ..default() },
             kind,
             Shadow,
         ));
@@ -221,9 +222,10 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
                 });
 
             // ---------------- centre: callout
-            root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: Val::Percent(20.0), justify_content: JustifyContent::Center, ..default() })
+            // centre column only: clear of the place/lap block (left) and the standings (right); long lines wrap
+            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Percent(21.0), width: Val::Percent(56.0), top: Val::Percent(20.0), justify_content: JustifyContent::Center, ..default() })
                 .with_children(|c| {
-                    shadowed(c, d, HudText::Callout, "", 72.0, Color::WHITE, Justify::Center);
+                    shadowed(c, d, HudText::Callout, "", 60.0, Color::WHITE, Justify::Center);
                 });
 
             // ---------------- bottom-left: status bars, ability chips, item
