@@ -23,8 +23,15 @@ Every AI field now has five riders at driving skill 0.1 / 0.3 / 0.5 / 0.7 / 0.9.
 | 5 | AI holds fire for the first 5 s | 29% | 0% | -0.21 | 0.88 |
 | 6 | Old Highway +18% top speed, AI takes it when quick | 35% | 0% | -0.26 | 1.53 |
 | 7 | AI crash assist cut (70% wall damage, can wipe out) | 50% | 6% | -0.35 | 1.06 |
+| 8 | pack pressure, slipstream-seeking, racing line, gentler Goat Trail | 13% | 6% | -0.22 | 1.44 |
+| 9 | slower base pace, boost soft cap, big hills, varying width, no fences | 27% | 20% | -0.04 | 1.80 |
+| 10 | fixed: grass slowdown stuck on in shortcuts; soft shortcut edges | 0% | 13% | +0.13 | 1.20 |
+| 11 | AI retuned for an open course (wide lines, slow to recover off the dirt) | 0% | 0% | -0.07 | 1.27 |
+| 12 | less tailgating, milder corner cutting, Highway +60% | 39% | 0% | -0.48 | 1.11 |
 
 18 races per round is noisy (one bucket = ~18 results); read trends across rounds, not single numbers.
+Round 8 onward also times every rider over each shortcut's stretch, scaled to a common top speed, so
+"does the shortcut pay" no longer depends on which horses chose it. It also logs seconds spent on the grass.
 
 ## Findings
 
@@ -54,11 +61,26 @@ Every AI field now has five riders at driving skill 0.1 / 0.3 / 0.5 / 0.7 / 0.9.
 - **Rearing start.** AI riders land roughly 35% perfect, 25% good, 35% too early and 5% botched. It's a skill
   check with a real cost when you mistime it.
 
-**Still needs work (not done)**
-- **Shortcuts don't pay off.** Riders who take a shortcut finish worse than riders on the main road (Goat Trail
-  3.8, Old Highway 3.7, main road 3.1 average place). The Goat Trail is 40% shorter but so twisty it's slower,
-  and the Highway bonus isn't enough. They need a clearer risk/reward.
-- **Runaway leaders among AIs.** The 1st-to-2nd gap averages about 9 s. Rubber-banding only pulls toward the
-  human, so the front of an all-AI pack spreads out. Mild AI-to-AI drafting or pack pressure would keep it bunched.
-- **Middle skill tiers blur.** Riders at 0.3, 0.5 and 0.7 finish close together; only the extremes stand out.
-- **Speed readout.** Starts show 140 MPH with a spur plus a perfect rear. Fun, but the number means little.
+**Fixed in rounds 8-12**
+- **Shortcuts now pay.** The Goat Trail's wiggles are gentler, so it's about 2 s quicker than the road it skips.
+  The Old Highway is shorter and gives +60% top speed on the asphalt. Riders who take a shortcut now average
+  3.2-3.3 place vs 3.9 on the main road (it was the other way round).
+- **Pack spread.** AI riders well behind the leading AI get a small push (up to 3.5%), and sharper riders
+  sometimes line up for a slipstream. The 1st-to-2nd gap is down from about 9 s to 5-6 s.
+- **Middle tiers separate.** Average place now steps down cleanly with skill (4.8 / 3.6 / 3.2 / 2.8 / 2.3).
+  Sharp riders cut bends to the inside and keep it on the dirt. Sloppy riders pick wide lines, wander onto the
+  grass and are slow to come back.
+- **Speed readout.** The tachometer is scaled to your own horse: white fills to your top speed, gold and red show
+  boost headroom. Boosts stack with diminishing returns (they used to reach about 2.5x base speed).
+- **Rearing start bugs.** The rear timer counted on the capped physics step while the countdown used the real
+  clock, so slow frames made riders land late ("botched"). AI riders meant to skip the rear reared instantly
+  instead (target +99 instead of -99), which caused most of the "too early" results.
+- **No fences.** At the player's request, the course is open: grass costs about 40% top speed, and an invisible
+  limit about 22 m out stops infield cutting. Wall wipeouts went from about 2-3 per race to 0.
+
+**Still needs work**
+- **Your horse starts at the back** (grid slot 4) and the autoplay driver averages 4.3 place with no wins in
+  round 12. The AI's rearing start is good, landing perfect more than half the time. Worth checking by hand
+  that a human can still fight through from the back.
+- **The Old Highway is still about 1 s slower on the clock** than the road it skips. The sharp kinks at both
+  ends cost the speed back. It pays off for fast horses, which are the ones meant to take it.

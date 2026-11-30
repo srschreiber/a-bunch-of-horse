@@ -13,7 +13,10 @@ use crate::model::ModelAssets;
 use crate::GameState;
 
 pub const SAMPLES: usize = 1200;
+/// Nominal half-width; the real one varies along the lap (`Track::hw`).
 pub const HALF_WIDTH: f32 = 12.0;
+/// How far past the dirt edge you can run on the grass before an invisible limit turns you back.
+pub const RUNOFF: f32 = 22.0;
 
 #[derive(Resource)]
 pub struct Track {
@@ -21,7 +24,10 @@ pub struct Track {
     pub tan: Vec<Vec2>,
     pub cum: Vec<f32>,
     pub len: f32,
+    /// Nominal half-width (HALF_WIDTH). Use `hw` / `hw_s` for the real, varying width.
     pub half_w: f32,
+    /// Half-width of the dirt at each sample: it swells and pinches along the lap.
+    pub hw: Vec<f32>,
     /// Height of the racing surface at each sample (hills along the lap).
     pub elev: Vec<f32>,
     /// Optional shortcuts off the main loop.
@@ -351,7 +357,38 @@ impl Track {
         for e in elev.iter_mut() {
             *e = (*e - base) * amp;
         }
-        if std::env::var("HORSE_TRACKCHECK").is_ok() {
+        // Rolling ground on top of the big swells: crests and dips every 100-200 m so the course
+        // never reads as flat. Whole waves per lap (so it closes), level on the start straight.
+        let k1 = (acc / 190.0).round().max(3.0);
+        let k2 = (acc / 115.0).round().max(5.0);
+        let roll = |s: f32| -> f32 {
+            let u = s / acc * tau;
+            let fade = ((s - 80.0) / 140.0).clamp(0.0, 1.0) * ((acc - 40.0 - s) / 80.0).clamp(0.0, 1.0);
+            let fade = fade * fade * (3.0 - 2.0 * fade);
+            (6.5 * (k1 * u + m.hill_phase * 2.3).sin() + 2.8 * (k2 * u + m.hill_phase * 0.7).sin()) * fade
+        };
+        let mut rolls: Vec<f32> = cum.iter().map(|&s| roll(s)).collect();
+        // keep the combined grade sane: shrink the rolls (not the big hills) if they'd make it too steep
+        for _ in 0..6 {
+            let mut worst: f32 = 0.0;
+            for i in 0..n {
+                let j = (i + 1) % n;
+                let run = pts[i].distance(pts[j]).max(0.1);
+                worst = worst.max(((elev[j] + rolls[j]) - (elev[i] + rolls[i])).abs() / run);
+            }
+            // the rolls may go a good deal steeper than the big swells: short, punchy crests
+            if worst <= m.max_grade + 0.12 {
+                break;
+            }
+            for r in rolls.iter_mut() {
+                *r *= 0.8;
+            }
+        }
+        let lo = rolls.iter().cloned().fold(0.0f32, f32::min);
+        for (e, r) in elev.iter_mut().zip(&rolls) {
+            *e += r - lo;
+        }
+        if std::env::var("HORSE_TRACKCHECK").is_ok() || std::env::var("HORSE_AUTOPLAY").is_ok() {
             // closest approach between parts of the lap that are far apart along it (overlap check)
             let mut worst = (f32::MAX, 0usize, 0usize);
             for i in (0..n).step_by(4) {
@@ -369,7 +406,25 @@ impl Track {
             let climb = elev.iter().cloned().fold(0.0f32, f32::max) - elev.iter().cloned().fold(f32::MAX, f32::min);
             println!("[horse] trackcheck {}: len={:.0}m min_gap={:.1}m (at {:?} / {:?}) climb={:.1}m", m.name, acc, worst.0, pts[worst.1], pts[worst.2], climb);
         }
-        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, elev, branches: vec![] };
+        // Width: swells and pinches along the lap, opens up through sharp bends, wide on the start straight.
+        let mut hw: Vec<f32> = (0..n)
+            .map(|i| {
+                let u = cum[i] / acc * tau;
+                let bend = wrap_angle(heading_of(tan[(i + 6) % n]) - heading_of(tan[(i + n - 6) % n])).abs();
+                let w = HALF_WIDTH + 3.2 * (4.0 * u + m.hill_phase * 3.1).sin() + 1.6 * (9.0 * u + 1.3).sin() + (bend * 9.0).min(3.5);
+                let s = cum[i];
+                let start = 1.0 - ((s.min(acc - s) - 60.0) / 80.0).clamp(0.0, 1.0);
+                (w + (15.0 - w) * start).clamp(8.0, 17.5)
+            })
+            .collect();
+        // smooth so the edges flow instead of zig-zagging
+        for _ in 0..8 {
+            let prev = hw.clone();
+            for i in 0..n {
+                hw[i] = (prev[(i + n - 1) % n] + 2.0 * prev[i] + prev[(i + 1) % n]) * 0.25;
+            }
+        }
+        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![] };
         track.build_branches();
         track.publish_ground();
         track
@@ -379,7 +434,8 @@ impl Track {
     /// highway around a twisty section. Both must stay clear of the main track.
     fn build_branches(&mut self) {
         let n = self.n();
-        let hw = self.half_w;
+        // widest the dirt gets: shortcuts must clear it everywhere
+        let hw = self.hw.iter().cloned().fold(0.0f32, f32::max);
         let step = 8;
         let mut taken: Vec<(f32, f32)> = vec![];
         let clear = |pts: &[Vec2], track: &Track| -> bool {
@@ -419,10 +475,10 @@ impl Track {
         }
         cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         for &(_, i, j, side) in cands.iter().take(60) {
-            let a0 = edge(self, i, side, hw - 1.0);
-            let a1 = edge(self, i, side, hw + 22.0);
-            let b1 = edge(self, j, side, hw + 22.0);
-            let b0 = edge(self, j, side, hw - 1.0);
+            let a0 = edge(self, i, side, self.hw[i] - 1.0);
+            let a1 = edge(self, i, side, self.hw[i] + 22.0);
+            let b1 = edge(self, j, side, self.hw[j] + 22.0);
+            let b0 = edge(self, j, side, self.hw[j] - 1.0);
             let dir = (b1 - a1).normalize();
             let perp = Vec2::new(-dir.y, dir.x);
             let chord = a1.distance(b1);
@@ -431,7 +487,8 @@ impl Track {
             let k = (chord / 4.0) as usize;
             for q in 1..k {
                 let u = q as f32 / k as f32;
-                poly.push(a1.lerp(b1, u) + perp * (u * waves * std::f32::consts::PI).sin() * 13.0);
+                // gentle enough to ride at speed: the saving is real, the risk is the bridge and the narrow edges
+                poly.push(a1.lerp(b1, u) + perp * (u * waves * std::f32::consts::PI).sin() * 7.0);
             }
             poly.push(b1);
             poly.push(b0);
@@ -466,13 +523,13 @@ impl Track {
             }
             let arc = self.cum[j] - self.cum[i];
             for side in [1.0f32, -1.0] {
-                let a0 = edge(self, i, side, hw - 1.0);
-                let a1 = edge(self, i, side, hw + 28.0);
-                let b1 = edge(self, j, side, hw + 28.0);
-                let b0 = edge(self, j, side, hw - 1.0);
+                let a0 = edge(self, i, side, self.hw[i] - 1.0);
+                let a1 = edge(self, i, side, self.hw[i] + 28.0);
+                let b1 = edge(self, j, side, self.hw[j] + 28.0);
+                let b0 = edge(self, j, side, self.hw[j] - 1.0);
                 let mid = (a1 + b1) * 0.5;
                 let out = (normal(self.tan[i]) * side + normal(self.tan[j]) * side).normalize_or_zero();
-                for bulge in [60.0f32, 100.0, 140.0, 190.0] {
+                for bulge in [20.0f32, 30.0, 40.0, 60.0, 100.0, 140.0, 190.0] {
                     let c = mid + out * bulge;
                     let mut poly = vec![a0, a1];
                     for q in 1..40 {
@@ -484,7 +541,7 @@ impl Track {
                     poly.push(b0);
                     let pts = smooth_resample(poly, 2.0);
                     let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-                    if len < arc * 1.05 || len > arc * 1.6 || !clear(&pts, self) {
+                    if len < arc * 1.02 || len > arc * 1.2 || !clear(&pts, self) {
                         continue;
                     }
                     taken.push((self.cum[i], self.cum[j]));
@@ -546,7 +603,8 @@ impl Track {
             for y in (lo.y.max(0.0) as usize)..(hi.y.min(gn as f32 - 1.0) as usize) {
                 for x in (lo.x.max(0.0) as usize)..(hi.x.min(gn as f32 - 1.0) as usize) {
                     let c = origin + Vec2::new(x as f32, y as f32) * cell;
-                    let d = c.distance(p);
+                    // distance as if the track were nominal width, so terrain code can use one half-width
+                    let d = c.distance(p) + (self.half_w - self.hw[i]);
                     let k = y * gn + x;
                     if d < dist[k] {
                         dist[k] = d;
@@ -587,6 +645,48 @@ impl Track {
         let seg_end = if j == 0 { self.len } else { self.cum[j] };
         let f = ((s - self.cum[i]) / (seg_end - self.cum[i]).max(1e-4)).clamp(0.0, 1.0);
         self.elev[i] + (self.elev[j] - self.elev[i]) * f
+    }
+
+    /// Dirt half-width at distance s along the lap.
+    pub fn hw_s(&self, s: f32) -> f32 {
+        let s = s.rem_euclid(self.len);
+        let n = self.n();
+        let i = self.cum.partition_point(|&c| c <= s).saturating_sub(1);
+        let j = (i + 1) % n;
+        let seg_end = if j == 0 { self.len } else { self.cum[j] };
+        let f = ((s - self.cum[i]) / (seg_end - self.cum[i]).max(1e-4)).clamp(0.0, 1.0);
+        self.hw[i] + (self.hw[j] - self.hw[i]) * f
+    }
+
+    /// A strip that follows the varying width: `f(half_width)` gives its (inner, outer) lateral offsets.
+    pub fn ribbon_w(&self, f: impl Fn(f32) -> (f32, f32), y: f32) -> Mesh {
+        let n = self.n();
+        let mut pos = Vec::with_capacity((n + 1) * 2);
+        let mut nor = Vec::with_capacity((n + 1) * 2);
+        let mut uv = Vec::with_capacity((n + 1) * 2);
+        for k in 0..=n {
+            let i = k % n;
+            let nn = normal(self.tan[i]);
+            let s = if k == n { self.len } else { self.cum[i] };
+            let (a, b) = f(self.hw[i]);
+            pos.push(v3(self.pts[i] + nn * a, y + self.elev[i]).to_array());
+            pos.push(v3(self.pts[i] + nn * b, y + self.elev[i]).to_array());
+            nor.push([0.0, 1.0, 0.0]);
+            nor.push([0.0, 1.0, 0.0]);
+            // u runs 0..1 across the strip whatever its width, so the dirt's rut texture stays put
+            uv.push([0.0, s / 8.0]);
+            uv.push([1.0, s / 8.0]);
+        }
+        let mut idx = Vec::with_capacity(n * 6);
+        for k in 0..n as u32 {
+            let (l0, r0, l1, r1) = (2 * k, 2 * k + 1, 2 * k + 2, 2 * k + 3);
+            idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
+        }
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+            .with_inserted_indices(Indices::U32(idx))
     }
 
     /// Uphill grade at sample i (rise / run, positive = climbing).
@@ -645,7 +745,7 @@ impl Track {
     }
 
     /// Vertical strip hanging under the track edge at lateral offset lat (hides the terrain seam).
-    pub fn skirt(&self, lat: f32, depth: f32) -> Mesh {
+    pub fn skirt(&self, side: f32, extra: f32, depth: f32) -> Mesh {
         let n = self.n();
         let mut pos = Vec::with_capacity((n + 1) * 2);
         let mut nor = Vec::with_capacity((n + 1) * 2);
@@ -653,6 +753,7 @@ impl Track {
         for k in 0..=n {
             let i = k % n;
             let nn = normal(self.tan[i]);
+            let lat = side * (self.hw[i] + extra);
             let q = self.pts[i] + nn * lat;
             pos.push(v3(q, self.elev[i] + 0.01).to_array());
             pos.push(v3(q, self.elev[i] - depth).to_array());
@@ -729,7 +830,8 @@ pub fn spawn_track(
     map: &MapDef,
 ) {
     let mut rng = rand::thread_rng();
-    let hw = track.half_w;
+    // width at the start line (checkerboard, arch, grandstand)
+    let hw = track.hw[0];
 
     // Ground: heightfield terrain (flat by the track, hills beyond, mountains on the horizon)
     spawn_terrain(commands, meshes, mats, images, track, map);
@@ -751,7 +853,7 @@ pub fn spawn_track(
         let divot = if hash((u * 24.0) as i32, (v * 24.0) as i32, 41) > 0.6 { -(0.15 - cell.length()).max(0.0) * 1.5 } else { 0.0 };
         fbm(u, v, 23) * 0.8 - 0.25 * lane + peb + divot + 0.25 * vnoise(u, v, 128, 77)
     });
-    let mut dirt_mesh = track.ribbon(-hw, hw, 0.0);
+    let mut dirt_mesh = track.ribbon_w(|w| (-w, w), 0.0);
     let _ = dirt_mesh.generate_tangents();
     // Large-scale light/dark patches (world-space, non-repeating) so the 8 m texture tile doesn't
     // read as a pattern at speed: damp and dry dirt, worn patches.
@@ -780,17 +882,17 @@ pub fn spawn_track(
         DespawnOnExit(GameState::Race),
     ));
     let skirt_m = flat(mats, map.dirt.mix(&Color::BLACK, 0.45));
-    for lat in [-hw - 0.6, hw + 0.6] {
-        commands.spawn((Mesh3d(meshes.add(track.skirt(lat, 2.5))), MeshMaterial3d(skirt_m.clone()), DespawnOnExit(GameState::Race)));
+    for side in [-1.0f32, 1.0] {
+        commands.spawn((Mesh3d(meshes.add(track.skirt(side, 0.6, 2.5))), MeshMaterial3d(skirt_m.clone()), DespawnOnExit(GameState::Race)));
     }
-    // a strip of verge just outside the dirt, so the fence stands on something
-    for (a, b) in [(hw, hw + 1.4), (-hw - 1.4, -hw)] {
-        commands.spawn((Mesh3d(meshes.add(track.ribbon(a, b, -0.02))), MeshMaterial3d(flat(mats, map.ground.mix(&Color::BLACK, 0.15))), DespawnOnExit(GameState::Race)));
+    // a strip of trampled verge just outside the dirt (no fence: you can run wide, the grass slows you)
+    for side in [-1.0f32, 1.0] {
+        commands.spawn((Mesh3d(meshes.add(track.ribbon_w(move |w| if side > 0.0 { (w, w + 1.4) } else { (-w - 1.4, -w) }, -0.02))), MeshMaterial3d(flat(mats, map.ground.mix(&Color::BLACK, 0.15))), DespawnOnExit(GameState::Race)));
     }
     let white = flat(mats, Color::srgb(0.95, 0.95, 0.92));
-    for (a, b) in [(hw - 0.5, hw), (-hw, -hw + 0.5)] {
+    for side in [-1.0f32, 1.0] {
         commands.spawn((
-            Mesh3d(meshes.add(track.ribbon(a, b, 0.02))),
+            Mesh3d(meshes.add(track.ribbon_w(move |w| if side > 0.0 { (w - 0.5, w) } else { (-w, -w + 0.5) }, 0.02))),
             MeshMaterial3d(white.clone()),
             DespawnOnExit(GameState::Race),
         ));
@@ -834,53 +936,52 @@ pub fn spawn_track(
         DespawnOnExit(GameState::Race),
     ));
 
-    // Fences: posts + two rails each side
+    // No fences: the course is open, the grass just slows you. Chevron boards on the outside of the
+    // sharper bends show which way it goes (and where the runoff ends).
     let post = meshes.add(Cuboid::new(0.25, 1.4, 0.25));
     let fence = flat(mats, Color::srgb(0.98, 0.98, 0.98));
-    let spacing = 5.0;
-    let count = (track.len / spacing) as usize;
-    for side in [-1.0f32, 1.0] {
-        let mut prev: Option<Vec3> = None;
-        let mut first: Option<Vec3> = None;
-        for k in 0..=count {
-            let (p, t) = track.point_at(k as f32 * spacing);
-            let q = p + normal(t) * (hw + 0.7) * side;
-            let qy = track.elev_s(k as f32 * spacing);
-            if track.branch_mouth(k as f32 * spacing, side).is_some() {
-                prev = None;
-                continue;
-            }
-            let q = Vec3::new(q.x, qy, q.y);
-            if k < count {
-                commands.spawn((
-                    Mesh3d(post.clone()),
-                    MeshMaterial3d(fence.clone()),
-                    Transform::from_translation(q + Vec3::Y * 0.7),
-                    DespawnOnExit(GameState::Race),
-                ));
-            }
-            let q = if k == count { first.unwrap_or(q) } else { q };
-            if first.is_none() {
-                first = Some(q);
-            }
-            if let Some(a) = prev {
-                let d = q - a;
-                let l = d.length();
-                if l > 0.01 {
-                    let mid = (a + q) * 0.5;
-                    let r = Quat::from_rotation_arc(Vec3::Z, d / l);
-                    let rail = meshes.add(Cuboid::new(0.1, 0.14, l + 0.1));
-                    for h in [0.55, 1.15] {
-                        commands.spawn((
-                            Mesh3d(rail.clone()),
-                            MeshMaterial3d(fence.clone()),
-                            Transform::from_translation(mid + Vec3::Y * h).with_rotation(r),
-                            DespawnOnExit(GameState::Race),
-                        ));
+    {
+        let board = meshes.add(Cuboid::new(2.6, 1.3, 0.12));
+        let bar = meshes.add(Cuboid::new(0.32, 1.0, 0.14));
+        let black_m = flat(mats, Color::srgb(0.06, 0.06, 0.06));
+        let yellow_m = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.82, 0.1), emissive: LinearRgba::rgb(0.25, 0.18, 0.0), perceptual_roughness: 0.6, ..default() });
+        let leg = meshes.add(Cuboid::new(0.14, 1.6, 0.14));
+        let wood = flat(mats, Color::srgb(0.4, 0.28, 0.16));
+        let n = track.n();
+        let mut s = 0.0;
+        let mut since = f32::MAX;
+        while s < track.len {
+            let i = track.cum.partition_point(|&c| c <= s).saturating_sub(1);
+            let bend = wrap_angle(heading_of(track.tan[(i + 8) % n]) - heading_of(track.tan[(i + n - 8) % n]));
+            since += 6.0;
+            if bend.abs() > 0.22 && since > 22.0 {
+                since = 0.0;
+                // outside of the bend: the side the track curves away from
+                let (p, t) = track.point_at(s);
+                let (p2, _) = track.point_at(s + 20.0);
+                let inside = (p2 - p).dot(normal(t)).signum();
+                let side = -inside;
+                let q = p + normal(t) * side * (track.hw_s(s) + 5.0);
+                if track.branch_mouth(s, side).is_none() {
+                    let gy = ground(q);
+                    // face the riders coming in
+                    let yaw = Quat::from_rotation_y(heading_of(-t));
+                    let base = v3(q, gy + 1.9);
+                    commands.spawn((Mesh3d(board.clone()), MeshMaterial3d(black_m.clone()), Transform::from_translation(base).with_rotation(yaw), DespawnOnExit(GameState::Race)));
+                    // a ">" pointing the way the track turns (two slanted bars, in front of the board)
+                    let toward = -side; // arrow points toward the inside of the bend, as seen from the rider
+                    for (dy, ang) in [(0.25f32, 0.7f32), (-0.25, -0.7)] {
+                        let rot = yaw * Quat::from_rotation_z(ang * toward);
+                        let off = yaw * Vec3::new(0.0, dy, 0.08);
+                        commands.spawn((Mesh3d(bar.clone()), MeshMaterial3d(yellow_m.clone()), Transform::from_translation(base + off).with_rotation(rot).with_scale(Vec3::new(1.0, 0.62, 1.0)), DespawnOnExit(GameState::Race)));
+                    }
+                    for o in [-1.0f32, 1.0] {
+                        let lp = q + (yaw * Vec3::X).xz() * o;
+                        commands.spawn((Mesh3d(leg.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(v3(lp, gy + 0.8)), DespawnOnExit(GameState::Race)));
                     }
                 }
             }
-            prev = Some(q);
+            s += 6.0;
         }
     }
 
@@ -935,7 +1036,7 @@ pub fn spawn_track(
         }
         // signboard at the mouth, set back from the main track's edge
         let i = track.cum.partition_point(|&c| c <= b.s_a).saturating_sub(1);
-        let sp = track.pts[i] - track.tan[i] * 12.0 + normal(track.tan[i]) * b.side * (hw + 4.0);
+        let sp = track.pts[i] - track.tan[i] * 12.0 + normal(track.tan[i]) * b.side * (track.hw[i] + 4.0);
         let board_m = flat(mats, if b.kind == Shortcut::Highway { Color::srgb(0.15, 0.4, 0.85) } else { Color::srgb(0.2, 0.55, 0.2) });
         let yaw = Quat::from_rotation_y(heading_of(track.tan[i]));
         let gy = ground(sp);
@@ -977,7 +1078,8 @@ pub fn spawn_track(
         let p = Vec2::new(rng.gen_range(-700.0..700.0), rng.gen_range(-700.0..700.0));
         let i = track.nearest_global(p);
         let d = track.pts[i].distance(p);
-        if d < hw + 5.0 || track.dist(p) < hw + 5.0 {
+        // nothing solid in the run-off grass (no fences now: you can ride out there)
+        if track.dist(p) < HALF_WIDTH + RUNOFF + 3.0 {
             continue;
         }
         let forest = wfbm(p.x / 90.0, p.y / 90.0, 55, 3);
@@ -1063,9 +1165,10 @@ pub fn spawn_track(
         let s = rng.gen_range(0.0..track.len);
         let (p, t) = track.point_at(s);
         let side = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
-        let lat = rng.gen_range(hw + 3.0..hw + 60.0);
+        let w = track.hw_s(s);
+        let lat = rng.gen_range(w + 3.0..w + 60.0);
         let q = p + normal(t) * lat * side;
-        if track.dist(q) < hw + 2.5 {
+        if track.dist(q) < HALF_WIDTH + 2.5 {
             continue;
         }
         let y = track.height_at(q, lat);
@@ -1086,7 +1189,7 @@ pub fn spawn_track(
     let stand_m = flat(mats, Color::srgb(0.55, 0.55, 0.6));
     let person = meshes.add(Cuboid::new(0.6, 1.0, 0.5));
     let side = 1.0;
-    let base = track.pts[0] + n0 * (hw + 6.0) * side;
+    let base = track.pts[0] + n0 * (hw + RUNOFF + 3.0) * side;
     for row in 0..4 {
         let h = row as f32 * 1.0;
         let off = n0 * row as f32 * 1.4 * side;
@@ -1445,7 +1548,7 @@ pub(crate) fn spawn_grass_fields(commands: &mut Commands, meshes: &mut Assets<Me
             let (p, t) = track.point_at(s);
             let side = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
             // denser right at the rail, thinning out into the field
-            let lat = hw + 1.05 + rng.gen::<f32>().powf(2.2) * 38.0;
+            let lat = track.hw_s(s) + 1.05 + rng.gen::<f32>().powf(2.2) * 38.0;
             let q = p + normal(t) * lat * side + Vec2::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0));
             if track.dist(q) < hw + 1.0 {
                 continue;

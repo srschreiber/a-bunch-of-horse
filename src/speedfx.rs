@@ -1,5 +1,5 @@
 //! Sense of speed: near-camera wind lines, a speed vignette, the sonic-boom vapour ring and flash at
-//! ~180 mph, slipstream wind, speed-scaled motion blur, a rushing wind loop and trackside flags for parallax.
+//! ~150 mph, slipstream wind, speed-scaled motion blur, a rushing wind loop and trackside flags for parallax.
 
 use std::f32::consts::TAU;
 use std::sync::Arc;
@@ -16,8 +16,8 @@ use crate::race::{CamShake, Horse, RaceSet, PACE};
 use crate::track::{gv3, normal, Track};
 use crate::{GameState, MainCamera};
 
-/// m/s for the sonic boom (≈ 180 mph).
-const BOOM_SPEED: f32 = 80.0;
+/// m/s for the sonic boom (about 160 mph on the speedo).
+const BOOM_SPEED: f32 = 66.0;
 
 pub struct SpeedFxPlugin;
 
@@ -243,7 +243,7 @@ fn wind_lines(
     let dt = time.delta_secs().min(0.05);
     let mut rng = rand::thread_rng();
     if let (Some(p), Ok(c)) = (player(&horses), cam.single()) {
-        let k = ((p.speed - 30.0) / (70.0 * PACE - 30.0)).clamp(0.0, 1.4);
+        let k = ((p.speed - 24.0) / (62.0 - 24.0)).clamp(0.0, 1.4);
         let rate = k * 70.0 + if p.boosting { 40.0 } else { 0.0 } + if p.drafting { 60.0 } else { 0.0 };
         let n = (rate * dt) as usize + (rng.gen::<f32>() < (rate * dt).fract()) as usize;
         let cf = c.forward().as_vec3();
@@ -282,7 +282,7 @@ fn wind_lines(
 fn overlays(time: Res<Time>, horses: Query<&Horse>, mut vig: Query<&mut BackgroundGradient, With<Vignette>>, mut cur: Local<(f32, Vec3)>) {
     let dt = time.delta_secs().min(0.05);
     let Some(p) = player(&horses) else { return };
-    let k = ((p.speed - 35.0) / 60.0).clamp(0.0, 1.0);
+    let k = ((p.speed - 28.0) / 40.0).clamp(0.0, 1.0);
     let (a, col) = if p.drunk > 0.0 {
         (0.4, Vec3::new(0.85, 0.55, 0.15))
     } else if p.boosting {
@@ -319,7 +319,7 @@ fn wind_audio(horses: Query<&Horse>, gv: Res<GlobalVolume>, mut sinks: Query<&mu
 /// Motion blur opens up a little as you go faster. Kept light: wind lines + the FOV kick sell speed,
 /// heavy blur just smears the track and your own horse.
 fn blur_scale(state: Res<State<GameState>>, horses: Query<&Horse>, mut cam: Query<&mut MotionBlur, With<MainCamera>>) {
-    let k = if *state.get() == GameState::Race { player(&horses).map(|p| ((p.speed - 30.0) / 60.0).clamp(0.0, 1.0)).unwrap_or(0.0) } else { 0.0 };
+    let k = if *state.get() == GameState::Race { player(&horses).map(|p| ((p.speed - 26.0) / 40.0).clamp(0.0, 1.0)).unwrap_or(0.0) } else { 0.0 };
     for mut mb in &mut cam {
         mb.shutter_angle = 0.2 + 0.25 * k;
     }
@@ -353,7 +353,8 @@ fn flags(
         let (p, tan) = track.point_at(s);
         let nn = normal(tan);
         for side in [-1.0f32, 1.0] {
-            let at = p + nn * side * (track.half_w + 1.6);
+            // just off the dirt edge (which varies in width): they double as edge markers now there's no fence
+            let at = p + nn * side * (track.hw_s(s) + 1.6);
             let base = gv3(at, 0.0);
             let m = &sa.flag_mats[(i + if side > 0.0 { 3 } else { 0 }) % sa.flag_mats.len()];
             commands

@@ -1,6 +1,7 @@
-# Regenerates the announcer lines in assets/voice/ (Windows only, built-in TTS, no downloads).
-# Voice: an old, slow, gravel-throated cowboy narrator. Windows "David" read low and slow via SSML,
-# then pitched down further (resampled), warmed with a low-pass, and roughened with soft clipping.
+﻿# Regenerates the announcer lines in assets/voice/ (Windows only, built-in TTS, no downloads).
+# Voice: an old, gravel-throated cowboy narrator. Windows "David" read low and a bit quick via SSML
+# (the pitch-down resample below slows it back to a normal pace), warmed with a low-pass, and
+# roughened with soft clipping.
 #
 #   powershell -ExecutionPolicy Bypass -File tools\make_voice.ps1            # all lines
 #   powershell -ExecutionPolicy Bypass -File tools\make_voice.ps1 bunch kick # just these
@@ -99,7 +100,7 @@ $tmp = Join-Path $env:TEMP "horse_voice_raw.wav"
 foreach ($k in $lines.Keys) {
     if ($Only -and ($Only -notcontains $k)) { continue }
     $text = [System.Security.SecurityElement]::Escape($lines[$k])
-    $ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><prosody pitch='x-low' rate='-25%'>$text</prosody></speak>"
+    $ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='en-US'><prosody pitch='x-low' rate='+50%'>$text</prosody></speak>"
     $s.SetOutputToWaveFile($tmp, $fmt)
     $s.SpeakSsml($ssml)
     $s.SetOutputToNull()

@@ -732,7 +732,7 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
         lines.insert(0, format!("MOST POINTS! Finished {} but out-scored everybody.", ordinal(r.player_place)));
     }
     if r.strike {
-        lines.push(format!("STRIKE {} / {} â€” three strikes and the run is glue.", run.strikes, MAX_STRIKES));
+        lines.push(format!("STRIKE {} / {} — three strikes and the run is glue.", run.strikes, MAX_STRIKES));
     }
     let over = run.is_over();
     let footer = if over {

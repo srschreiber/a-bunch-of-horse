@@ -98,6 +98,8 @@ struct HudFonts {
 
 const XH: f32 = 54.0;
 const TACH: usize = 26;
+/// Share of the tachometer that is your horse's own top speed (the rest is boost headroom).
+const TACH_TOP_FRAC: f32 = 0.45;
 const GOLD: Color = Color::srgb(1.0, 0.8, 0.22);
 const PANEL: Color = Color::srgba(0.03, 0.03, 0.05, 0.62);
 const PANEL_ME: Color = Color::srgba(0.45, 0.32, 0.05, 0.8);
@@ -677,13 +679,14 @@ fn hud_widgets(
         });
     }
 
-    // tachometer
-    let mph = h.speed.max(0.0) * 2.4;
-    let lit = ((mph / 260.0).clamp(0.0, 1.0) * TACH as f32).round() as usize;
+    // tachometer: scaled to YOUR horse. The white part fills to its own top speed; gold and red
+    // segments only light when a boost pushes past it, so the bar says how much extra you've got.
+    let top = (h.stats.top_speed * PACE).max(1.0);
+    let lit = ((h.speed.max(0.0) / (top * TACH_TOP_FRAC.recip())).clamp(0.0, 1.0) * TACH as f32).round() as usize;
     for (sg, mut bg) in &mut segs {
         bg.0 = if sg.0 < lit {
             let k = sg.0 as f32 / TACH as f32;
-            if k < 0.55 {
+            if k < TACH_TOP_FRAC {
                 Color::srgb(1.0, 1.0, 1.0)
             } else if k < 0.78 {
                 Color::srgb(1.0, 0.8, 0.2)

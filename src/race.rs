@@ -17,7 +17,11 @@ use crate::{AutoPlay, GameState, MainCamera, SkyMat};
 pub const FALL_TIME: f32 = 2.6;
 pub const NUM_RACERS: usize = 6;
 /// Global pace multiplier: everything goes this much faster than the breed stats say.
-pub const PACE: f32 = 1.5;
+pub const PACE: f32 = 1.35;
+/// Boost stacking soft cap: total boost approaches this (before PACE) however many you stack.
+const BOOST_SOFT: f32 = 45.0;
+/// Top-speed loss when fully out on the grass (before Mud Hooves).
+const OFFROAD_SLOW: f32 = 0.42;
 
 pub struct RacePlugin;
 
@@ -170,11 +174,6 @@ pub fn reload_time(weapon: u8) -> f32 {
         _ => RELOAD_TIME,
     }
 }
-/// Speed into the rail (m/s) before it counts as a crash, and the hit that throws you off outright.
-const WALL_CRASH_MIN: f32 = 11.0;
-/// Hits shallower than this (radians between travel and the rail) are scrapes: speed loss only.
-const WALL_GLANCE: f32 = 0.3;
-const WALL_WIPEOUT: f32 = 30.0;
 const BULLET_SPEED: f32 = 170.0;
 /// Hurdle jumps: airtime, peak height, and how high you must be to clear a hurdle.
 pub const JUMP_TIME: f32 = 0.75;
@@ -382,6 +381,14 @@ pub struct Horse {
     pub drunk_t: f32,
     /// Slipstream charge (negative = cooldown).
     pub draft_t: f32,
+    /// Critic timing: (branch, race time at its mouth, went down the shortcut) for the stretch a shortcut skips.
+    pub seg: Option<(usize, f32, bool)>,
+    /// 0 on the dirt, rising to 1 a few metres out onto the grass (slows you down).
+    pub offroad: f32,
+    /// Cooldown for the "wrong field" callout at the run-off limit.
+    pub out_warn_t: f32,
+    /// Seconds spent mostly on the grass this race (critic stat).
+    pub grass_t: f32,
 }
 
 #[derive(Component)]
@@ -868,7 +875,8 @@ fn setup_race(
                     rear_t: 0.0,
                     rear_used: false,
                     rear_prev: false,
-                    rear_aim: if rand::random::<f32>() < 0.5 - 0.4 * stats.ai_skill { 99.0 } else { (rand::random::<f32>() - 0.5) * (1.1 - stats.ai_skill) },
+                    // -99 = doesn't even try (countdown never gets that low)
+                    rear_aim: if rand::random::<f32>() < 0.5 - 0.4 * stats.ai_skill { -99.0 } else { (rand::random::<f32>() - 0.5) * (1.1 - stats.ai_skill) },
                     blind_t: 0.0,
                     trap_t: 0.0,
                     fall_t: 0.0,
@@ -896,6 +904,10 @@ fn setup_race(
                     spin_t: 0.0,
                     drunk_t: 0.0,
                     draft_t: 0.0,
+                    seg: None,
+                    offroad: 0.0,
+                    out_warn_t: 0.0,
+                    grass_t: 0.0,
                 },
                 DespawnOnExit(GameState::Race),
             ))
@@ -1029,7 +1041,7 @@ fn spawn_cows(commands: &mut Commands, track: &Track) {
         }
         placed.push(s);
         let (p, t) = track.point_at(s);
-        let lat = rng.gen_range(-0.6..0.6) * track.half_w;
+        let lat = rng.gen_range(-0.6..0.6) * track.hw_s(s);
         let pos = p + normal(t) * lat;
         let yaw = heading_of(t) + rng.gen_range(0.9..2.2) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
         let cow = commands
@@ -1058,13 +1070,14 @@ fn spawn_cows(commands: &mut Commands, track: &Track) {
 fn spawn_hurdles(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<StandardMaterial>, track: &Track) {
     let white = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.95, 0.92), perceptual_roughness: 0.5, ..default() });
     let red = mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.1, 0.08), perceptual_roughness: 0.5, ..default() });
-    let hw = track.half_w;
-    let sections = ((2.0 * hw) / 3.4).ceil().max(1.0) as usize;
-    let w = 2.0 * hw / sections as f32;
     let mut index = 0;
     // A few rows per lap, deterministic so every networked peer agrees.
     for frac in HURDLE_ROWS {
         let s = track.len * frac;
+        // spans the dirt only: you can swing wide round it on the grass, at the grass's price
+        let hw = track.hw_s(s);
+        let sections = ((2.0 * hw) / 3.4).ceil().max(1.0) as usize;
+        let w = 2.0 * hw / sections as f32;
         let (p, t) = track.point_at(s);
         let n = normal(t);
         let yaw = heading_of(t);
@@ -1357,9 +1370,11 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
     let player_prog = q.iter().filter(|h| h.human).map(|h| h.progress).fold(f32::MIN, f32::max).max(0.0);
     let progs: Vec<f32> = q.iter().map(|h| h.progress).collect();
     let avg_top = q.iter().map(|h| h.stats.top_speed).sum::<f32>() / q.iter().count().max(1) as f32;
+    // the leading AI rival (pack pressure: the rest of the AI field won't let it vanish up the road)
+    let ai_lead = q.iter().filter(|h| !h.human && h.finished.is_none()).map(|h| h.progress).fold(f32::MIN, f32::max);
     let others: Vec<(Vec2, bool)> = q.iter().map(|h| (h.pos, h.fall_t > 0.0)).collect();
+    let ahead_of: Vec<(Vec2, f32)> = q.iter().map(|h| (h.pos, h.progress)).collect();
     let mut rng = rand::thread_rng();
-    let hw = track.half_w;
     for mut h in &mut q {
         let local_auto = h.is_player && auto.0;
         // Clients only ever drive their own horse (and only in autoplay); the host drives everything else.
@@ -1371,14 +1386,30 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             continue;
         }
         let h = &mut *h;
+        // the dirt's half-width here (it varies along the lap)
+        let hw = track.hw[h.idx];
         let wsq = h.weight().sqrt();
         let skinny = h.weight() <= BRIDGE_LIMIT;
         let sk = h.stats.ai_skill.clamp(0.0, 1.0);
         let b = &mut h.brain;
         b.timer -= dt;
         if b.timer <= 0.0 {
-            b.lane_target = rng.gen_range(-hw * 0.6..hw * 0.6);
+            // sloppy riders pick lines that wander right out to (and over) the edge of the dirt
+            let spread = 0.55 + 0.6 * (1.0 - sk);
+            b.lane_target = rng.gen_range(-hw * spread..hw * spread);
             b.timer = rng.gen_range(1.5..4.0);
+            // sharp riders sometimes look for a tow: line up behind a rival a few lengths ahead
+            // (not always: right behind a rival is where its haybales and mule kicks land)
+            if rng.gen::<f32>() < 0.4 * sk {
+                if let Some((p, _)) = ahead_of.iter().find(|(_, pr)| {
+                    let g = pr - h.progress;
+                    g > 5.0 && g < 30.0
+                }) {
+                    let (_, l) = track.project(*p, h.idx);
+                    b.lane_target = l.clamp(-hw * 0.6, hw * 0.6);
+                    b.timer = rng.gen_range(1.0..2.0);
+                }
+            }
         }
         b.lane += (b.lane_target - b.lane) * dt * 0.8;
         let (along, lat) = track.project(h.pos, h.idx);
@@ -1424,20 +1455,31 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         }
         if on_br.is_some() {
             lane_now = 0.0;
-        } else if lat.abs() > hw * 0.55 && lane_now.abs() <= hw {
-            // Fences hurt now: drift back toward the middle when running wide.
+        } else if lat.abs() > hw * 0.55 && lane_now.abs() <= hw * 1.2 && rng.gen::<f32>() < 0.25 + 0.75 * sk {
+            // Running wide: get back onto the dirt before the grass bites (sharp riders do it at once,
+            // sloppy ones dither).
             b.lane = b.lane * 0.9 + lat * 0.1 - lat.signum() * hw * 0.1;
             b.lane_target = b.lane_target.clamp(-hw * 0.3, hw * 0.3);
             lane_now = b.lane;
         }
         let look = 8.0 + h.speed.abs() * if on_br.is_some() { 0.25 } else { 0.45 };
         let (p, t) = path_at(look);
+        // Racing line: the sharper the rider, the more they cut to the inside of the next bend.
+        if on_br.is_none() && b.take.is_none() && lane_now.abs() <= hw * 0.6 {
+            let (p2, _) = path_at(look + 25.0);
+            let bend = (p2 - p).normalize_or_zero().dot(normal(t));
+            if bend.abs() > 0.08 {
+                let inside = bend.signum() * hw * 0.45;
+                let k = (0.75 * sk) * ((bend.abs() - 0.08) * 4.0).min(1.0);
+                lane_now += (inside - lane_now) * k;
+            }
+        }
         let target = p + normal(t) * lane_now;
         let desired = heading_of(target - h.pos);
         let diff = wrap(desired - h.heading);
         let mut steer = (-diff * 2.5).clamp(-1.0, 1.0);
         // weaker riders wander off the racing line
-        steer += ((race.time * 1.3 + b.seed).sin() * 0.6 + (race.time * 2.9 + b.seed * 1.7).sin() * 0.4) * 0.3 * (1.0 - sk);
+        steer += ((race.time * 1.3 + b.seed).sin() * 0.6 + (race.time * 2.9 + b.seed * 1.7).sin() * 0.4) * 0.45 * (1.0 - sk);
         if h.blind_t > 0.0 {
             steer += (race.time * 6.0 + b.seed).sin() * 0.9;
         }
@@ -1451,8 +1493,9 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             let (_, ta) = path_at(d);
             let (_, tb) = path_at(d + 10.0);
             let curv = wrap(heading_of(tb) - heading_of(ta)).abs() / 10.0;
-            // sharp riders carry more speed into bends
-            let safe = turn_rate * (0.64 + 0.3 * sk) / curv.max(1e-4);
+            // sharp riders carry more speed into bends, but never so much they slide off onto the grass;
+            // sloppy ones overcook it (and pay on the grass) or brake far too early
+            let safe = turn_rate * (0.62 + 0.2 * sk + 0.12 * (1.0 - sk) * (race.time * 0.7 + b.seed).sin()) / curv.max(1e-4);
             v_allow = v_allow.min((safe * safe + 2.0 * BRAKE_DECEL * 0.8 * d).sqrt());
         }
         let over = h.speed - v_allow;
@@ -1561,7 +1604,10 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         } else {
             let gap = player_prog - h.progress;
             // Ease off hard when ahead of the human; only a gentle push when behind.
-            (1.0 + (gap / 350.0).clamp(-0.03, 0.08)) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
+            // Pack pressure: AI riders well behind the leading AI dig in a little, so an all-AI front
+            // doesn't string out. Small, so the sharper rider still pulls clear.
+            let pack = ((ai_lead - h.progress - 40.0) / 1800.0).clamp(0.0, 0.035);
+            (1.0 + (gap / 350.0).clamp(-0.03, 0.08) + pack) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
         };
     }
 }
@@ -1616,7 +1662,8 @@ fn horse_physics(
         }
         // ---- rearing start: Shift during the countdown rears the horse up; land it right on GO
         if h.rear_t > 0.0 {
-            h.rear_t -= dt;
+            // same clock as the countdown (not the capped physics step), so a slow frame can't make you late
+            h.rear_t -= time.delta_secs();
             if h.rear_t <= 0.0 {
                 h.rear_t = 0.0;
                 // + = came down before GO, - = after
@@ -1840,38 +1887,44 @@ fn horse_physics(
         let mut cap = st.top_speed * h.rubber;
         // Old Highway: smooth asphalt, a real top-speed gain to pay for the longer way round.
         if h.on.is_some_and(|bi| track.branches[bi].kind == Shortcut::Highway) {
-            cap *= 1.18;
+            cap *= 1.6;
         }
+        // Boosts add up with diminishing returns: one boost is a big kick, but stacking spur + carrot +
+        // a pad doesn't triple your speed (it used to reach ~2.5x base).
+        let mut bonus = 0.0;
         if h.spur_t > 0.0 {
-            cap += 11.0 * st.spur_power;
+            bonus += 11.0 * st.spur_power;
         }
         if h.nitrous_on {
-            cap += CARROT_BONUS;
+            bonus += CARROT_BONUS;
         }
         if h.fart_t > 0.0 {
-            cap += 18.0;
+            bonus += 18.0;
         }
         if h.pad_t > 0.0 {
-            cap += 14.0;
+            bonus += 14.0;
         }
         if h.rocket_t > 0.0 {
-            cap += 48.0;
+            bonus += 48.0;
         }
         if h.buffalo_t > 0.0 {
-            cap += 6.0;
+            bonus += 6.0;
         }
         if h.lep_t > 0.0 {
-            cap += LEP_BONUS;
+            bonus += LEP_BONUS;
         }
         if h.drunk_t > 0.0 {
-            cap += 30.0;
+            bonus += 30.0;
         }
+        cap += BOOST_SOFT * bonus / (BOOST_SOFT + bonus);
         if h.health < st.max_health * 0.25 {
             cap *= 0.9;
         }
         if h.mule_t > 0.0 {
             cap = cap.min(st.top_speed * 0.62);
         }
+        // grass off the dirt: a real speed tax (Mud Hooves upgrades shrink it)
+        cap *= 1.0 - OFFROAD_SLOW * h.offroad * st.wall_damage.clamp(0.35, 1.0);
         cap *= PACE;
         // Hit by a trap / kick / shot / poop: slowed hard for a moment, never fully stopped.
         let slowed = h.trap_t > 0.0;
@@ -2032,7 +2085,7 @@ fn horse_physics(
         h.idx = ni;
         let (mut along, mut lat, mut lim, mut nn, mut tan_here) = {
             let (a, l) = track.project(h.pos, ni);
-            (a, l, track.half_w - 0.9 * st.scale, normal(track.tan[ni]), track.tan[ni])
+            (a, l, track.hw_s(track.cum[ni] + a) - 0.9 * st.scale, normal(track.tan[ni]), track.tan[ni])
         };
         if let (Some((bl, blim, bn, bt)), Some(_)) = (contact, h.on) {
             lat = bl;
@@ -2060,57 +2113,55 @@ fn horse_physics(
                     lim = br.half_w - 0.9 * st.scale;
                     nn = normal(br.tan[h.bidx]);
                     tan_here = br.tan[h.bidx];
-                } else {
-                    // the exit mouth: open fence, but it's one-way, so keep the rail
                 }
             }
         }
         let _ = &tan_here;
-        if lat.abs() > lim {
-            h.pos -= nn * (lat - lat.signum() * lim);
-            // ---- wall crash: how fast we were going INTO the rail. Glancing scrapes just slow you;
-            // hitting it square hurts a lot, and a big enough hit throws you off (fall + reset to track).
-            let into = (f.dot(nn * lat.signum()) * h.speed).max(0.0);
-            let steep = wrap(heading_of(f) - heading_of(tan_here)).abs().min(PI - wrap(heading_of(f) - heading_of(tan_here)).abs()) > WALL_GLANCE;
-            if steep && into > WALL_CRASH_MIN && h.wall_cd <= 0.0 && h.fall_t <= 0.0 && h.invuln_t <= 0.0 {
-                h.wall_cd = 0.8;
-                let armour = if h.buffalo_t > 0.0 { 0.4 } else { 1.0 };
-                // AI rivals get a little crash assist (less damage, a higher wipeout bar), but sloppy ones still pay.
-                let assist = if h.human { 1.0 } else { 0.7 };
-                let dmg = ((into - WALL_CRASH_MIN) * 3.2 + 8.0).min(140.0) * st.wall_damage * armour * assist;
-                h.health -= dmg;
-                h.speed *= (1.0 - 0.9 * into / h.speed.abs().max(1.0)).clamp(0.2, 0.9);
-                debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.0), 6 + (into as usize).min(20), 4.0 + into * 0.3);
-                let wipeout = h.health <= 0.0 || into * armour > WALL_WIPEOUT / st.wall_damage.max(0.3) * if h.human { 1.0 } else { 1.35 };
-                if h.human {
-                    shake.add(h.slot, (0.4 + into * 0.04).min(1.6));
-                    if !wipeout {
-                        callout.say_to(h.slot, format!("{}  -{:.0}", pick(&["WALL!", "CRUNCH!", "THE FENCE WON", "OOF. FENCE.", "*rail noises*"]), dmg), RED, 1.0);
-                    }
-                }
-                if auto_log() {
-                    println!("[horse] wall hit: {} into={:.1} dmg={:.0} wipeout={} speed={:.1} lat={:.1} lim={:.1} ang={:.2} idx={} drift={} hp={:.0}", h.name, into, dmg, wipeout, h.speed, lat, lim, wrap(heading_of(f) - heading_of(tan_here)), ni, h.drifting, h.health);
-                }
-                if wipeout {
-                    knock_down(h, &mut race, &mut callout, &mut feed);
-                    if h.human {
-                        callout.say_to(h.slot, pick(&["WIPEOUT! horse vs fence: fence wins", "you hugged the wall too hard", "CRASHED. walls are not shortcuts."]), RED, 2.4);
-                    } else {
-                        feed.push(format!("{} ate the fence", h.name));
-                    }
+        if h.on.is_none() {
+            // ---- open course: no fence. Past the dirt edge you're on the grass, which slows you
+            // (see `offroad` in the speed section). Way out past the run-off an invisible limit
+            // turns you back so nobody cuts across the infield.
+            let out = lat.abs() - lim;
+            h.offroad = (out / 3.0).clamp(0.0, 1.0);
+            h.out_warn_t -= dt;
+            if h.offroad > 0.5 && h.finished.is_none() {
+                h.grass_t += dt;
+            }
+            let hard = lim + RUNOFF;
+            if lat.abs() > hard {
+                h.pos -= nn * (lat - lat.signum() * hard);
+                h.speed *= (1.0 - 3.0 * dt).max(0.0);
+                let t = tan_here;
+                let th = if f.dot(t) >= 0.0 { heading_of(t) } else { heading_of(-t) };
+                h.heading += wrap(th - h.heading) * (2.0 * dt).min(1.0);
+                h.move_h += wrap(th - h.move_h) * (2.0 * dt).min(1.0);
+                if h.human && h.out_warn_t <= 0.0 {
+                    h.out_warn_t = 4.0;
+                    callout.say_to(h.slot, pick(&["WRONG FIELD, PARTNER", "the race is THAT way", "you're grazing. RACE."]), RED, 1.2);
                 }
             }
-            // Scraping the rail costs real speed: clean lines win races.
-            h.speed *= (1.0 - 4.5 * dt).max(0.0);
-            let t = tan_here;
-            let th = if f.dot(t) >= 0.0 { heading_of(t) } else { heading_of(-t) };
-            h.heading += wrap(th - h.heading) * (3.0 * dt).min(1.0);
-            h.move_h += wrap(th - h.move_h) * (3.0 * dt).min(1.0);
-            if h.human && h.speed > 15.0 {
-                shake.add(h.slot, 0.6 * dt);
-                if rng.gen::<f32>() < dt * 2.0 {
-                    debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.0), 3, 5.0);
+            if h.human && h.offroad > 0.5 && h.speed > 12.0 {
+                shake.add(h.slot, 0.25 * dt);
+                if rng.gen::<f32>() < dt * 3.0 {
+                    debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 0.4), 2, 3.0);
                 }
+            }
+        } else {
+            // ---- shortcut trails: open edges too. Off the trail is rough scrub (slower), and a few
+            // metres out the trail's edge posts turn you back. No crash damage: the grass is the price.
+            let out = lat.abs() - lim;
+            h.offroad = (out / 2.0).clamp(0.0, 1.0);
+            let hard = lim + 5.0;
+            if lat.abs() > hard {
+                h.pos -= nn * (lat - lat.signum() * hard);
+                h.speed *= (1.0 - 3.0 * dt).max(0.0);
+                let t = tan_here;
+                let th = if f.dot(t) >= 0.0 { heading_of(t) } else { heading_of(-t) };
+                h.heading += wrap(th - h.heading) * (3.0 * dt).min(1.0);
+                h.move_h += wrap(th - h.move_h) * (3.0 * dt).min(1.0);
+            }
+            if h.human && h.offroad > 0.5 && h.speed > 12.0 {
+                shake.add(h.slot, 0.25 * dt);
             }
         }
         // Heads-up for upcoming shortcuts.
@@ -2132,6 +2183,33 @@ fn horse_physics(
             }
             None => h.lap as f32 * track.len + track.cum[ni] + along,
         };
+        // Critic: time every horse over each shortcut's stretch, by whichever way it went.
+        if auto_log() && race.started {
+            let s_lap = h.progress.rem_euclid(track.len);
+            match h.seg {
+                None => {
+                    if h.on.is_none() {
+                        for (bi, br) in track.branches.iter().enumerate() {
+                            if (br.s_a - 8.0..br.s_a + 1.0).contains(&s_lap) {
+                                h.seg = Some((bi, race.time, false));
+                            }
+                        }
+                    }
+                }
+                Some((bi, t0, via)) => {
+                    let br = &track.branches[bi];
+                    let via = via || h.on == Some(bi);
+                    h.seg = Some((bi, t0, via));
+                    if h.on.is_none() && s_lap >= br.s_b - 1.0 && s_lap < br.s_b + 30.0 {
+                        h.seg = None;
+                        let way = if via { "shortcut" } else { "main" };
+                        println!("[horse] segment {} via={} t={:.2} top={:.1} skill={:.1} human={}", br.kind.name(), way, race.time - t0, st.top_speed, st.ai_skill, h.human);
+                    } else if race.time - t0 > 60.0 || s_lap < br.s_a - 10.0 {
+                        h.seg = None;
+                    }
+                }
+            }
+        }
 
         if h.finished.is_none() && h.lap >= LAPS {
             h.finished = Some(race.time);
@@ -3225,7 +3303,7 @@ fn check_finish(
     if auto_log() {
         // critic harness: one line per horse, in finishing order
         for (i, h) in race.order.iter().filter_map(|e| q.get(*e).ok()).enumerate() {
-            println!("[horse] RESULT race={} place={} name={:?} player={} roster={} skill={:.1} time={:.1} combat={} falls={} hp={:.0} top={:.1}", run.race_index + 1, i + 1, h.name, h.is_player, h.roster_idx, if h.is_player { -1.0 } else { h.stats.ai_skill }, h.finished.unwrap_or(-1.0), h.score, h.falls, h.health, h.stats.top_speed);
+            println!("[horse] RESULT race={} place={} name={:?} player={} roster={} skill={:.1} time={:.1} combat={} falls={} hp={:.0} top={:.1} grass={:.1}", run.race_index + 1, i + 1, h.name, h.is_player, h.roster_idx, if h.is_player { -1.0 } else { h.stats.ai_skill }, h.finished.unwrap_or(-1.0), h.score, h.falls, h.health, h.stats.top_speed, h.grass_t);
         }
     }
     let standings: Vec<Standing> = race

@@ -80,6 +80,7 @@ pub struct Sounds {
     snap: Handle<AudioSource>,
     munch: Handle<AudioSource>,
     bling: Handle<AudioSource>,
+    carrot: Handle<AudioSource>,
     beep: Handle<AudioSource>,
     go: Handle<AudioSource>,
     moo: Handle<AudioSource>,
@@ -116,6 +117,7 @@ impl FromWorld for Sounds {
         let snap = add(snap());
         let munch = add(munch());
         let bling = add(bling());
+        let carrot = add(carrot_ready());
         let beep = add(tone(660.0, 0.18));
         let go = add(tone(990.0, 0.5));
         let moo = add(moo());
@@ -173,6 +175,7 @@ impl FromWorld for Sounds {
             snap,
             munch,
             bling,
+            carrot,
             beep,
             go,
             moo,
@@ -281,6 +284,7 @@ struct Snap {
     kick_anim: f32,
     gas: f32,
     has_item: bool,
+    carrot_full: bool,
     lap: i32,
     finished: bool,
 }
@@ -374,6 +378,7 @@ fn race_sounds(
             kick_anim: h.kick_anim,
             gas: h.gas,
             has_item: h.item.is_some(),
+            carrot_full: h.energy >= h.stats.max_energy,
             lap: h.lap,
             finished: h.finished.is_some(),
         };
@@ -427,6 +432,10 @@ fn race_sounds(
         }
         if is_p && cur.gas > prev.gas + 5.0 {
             play(&mut commands, &sounds.munch, 0.6, rng.gen_range(0.9..1.2));
+        }
+        // carrot fully charged: crunch + rising two-note chime, so you know SHIFT is worth pressing
+        if is_p && cur.carrot_full && !prev.carrot_full {
+            play(&mut commands, &sounds.carrot, 0.6, 1.0);
         }
         if is_p && cur.has_item && !prev.has_item {
             play(&mut commands, &sounds.bling, 0.45, 1.0);
@@ -792,6 +801,33 @@ fn bling() -> Vec<f32> {
         let f = if t < 0.08 { 880.0 } else if t < 0.16 { 1108.7 } else { 1318.5 };
         let lt = t % 0.08;
         *x = (TAU * f * t).sin() * (-lt * 10.0).exp() * if t > 0.16 { (-(t - 0.16) * 6.0).exp() } else { 1.0 };
+    }
+    normalize(&mut s, 0.6);
+    s
+}
+
+/// Carrot charged: a crunchy bite, then a bright rising two-note ding.
+fn carrot_ready() -> Vec<f32> {
+    let mut s = buf(0.5);
+    let mut seed: u32 = 0x9e37_79b9;
+    let mut lp = 0.0f32;
+    for (i, x) in s.iter_mut().enumerate() {
+        let t = t_of(i);
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let n = (seed >> 9) as f32 / (1u32 << 23) as f32 * 2.0 - 1.0;
+        lp += (n - lp) * 0.35;
+        // crunch: two quick noise bites
+        let bite = |c: f32| if (t - c).abs() < 0.03 { (1.0 - (t - c).abs() / 0.03) * 0.9 } else { 0.0 };
+        let mut v = lp * (bite(0.02) + bite(0.07));
+        // ding-DING: G5 then D6, with a little square-ish edge
+        for (start, f) in [(0.1f32, 784.0f32), (0.2, 1174.7)] {
+            if t >= start {
+                let lt = t - start;
+                let ph = TAU * f * lt;
+                v += (ph.sin() + 0.25 * (3.0 * ph).sin() + 0.4 * (2.0 * ph).sin()) * (-lt * 9.0).exp() * (lt * 400.0).min(1.0) * 0.7;
+            }
+        }
+        *x = v;
     }
     normalize(&mut s, 0.6);
     s

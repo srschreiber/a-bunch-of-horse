@@ -31,8 +31,8 @@ $lines = Get-Content $Log
 $rid = 0
 $res = foreach ($l in $lines) {
     if ($l -match "RESULT race=\d+ place=1 ") { $rid++ }
-    if ($l -match 'RESULT race=(\d+) place=(\d+) name="([^"]*)" player=(\w+) roster=(\d+) skill=([-\d.]+) time=([-\d.]+) combat=(\d+) falls=(\d+) hp=([-\d.]+) top=([\d.]+)') {
-        [pscustomobject]@{ Race = $rid; RunRace = [int]$matches[1]; Place = [int]$matches[2]; Name = $matches[3]; Player = $matches[4] -eq 'true'; Roster = [int]$matches[5]; Skill = [double]$matches[6]; Time = [double]$matches[7]; Combat = [int]$matches[8]; Falls = [int]$matches[9]; Hp = [double]$matches[10]; Top = [double]$matches[11] }
+    if ($l -match 'RESULT race=(\d+) place=(\d+) name="([^"]*)" player=(\w+) roster=(\d+) skill=([-\d.]+) time=([-\d.]+) combat=(\d+) falls=(\d+) hp=([-\d.]+) top=([\d.]+)(?: grass=([\d.]+))?') {
+        [pscustomobject]@{ Race = $rid; RunRace = [int]$matches[1]; Place = [int]$matches[2]; Name = $matches[3]; Player = $matches[4] -eq 'true'; Roster = [int]$matches[5]; Skill = [double]$matches[6]; Time = [double]$matches[7]; Combat = [int]$matches[8]; Falls = [int]$matches[9]; Hp = [double]$matches[10]; Top = [double]$matches[11]; Grass = $(if ($matches[12]) { [double]$matches[12] } else { 0.0 }) }
     }
 }
 $nRaces = @($res | Where-Object Place -eq 1).Count
@@ -44,7 +44,7 @@ $res | Group-Object Skill | Sort-Object { [double]$_.Name } | ForEach-Object {
     $g = $_.Group
     $wins = @($g | Where-Object Place -eq 1).Count
     $last = @($g | Where-Object Place -eq 6).Count
-    "skill {0,4} {1,-7} avgPlace {2:N2}  wins {3,2} ({4,3:N0}%)  last {5,2}  avgTop {6:N1}  avgCombat {7,5:N0}  falls/race {8:N2}" -f $_.Name, ($(if ($g[0].Player) { "(you)" } else { "" })), ($g | Measure-Object Place -Average).Average, $wins, (100 * $wins / $g.Count), $last, ($g | Measure-Object Top -Average).Average, ($g | Measure-Object Combat -Average).Average, ($g | Measure-Object Falls -Average).Average
+    "skill {0,4} {1,-7} avgPlace {2:N2}  wins {3,2} ({4,3:N0}%)  last {5,2}  avgTop {6:N1}  avgCombat {7,5:N0}  falls/race {8:N2}  grass s/race {9:N1}" -f $_.Name, ($(if ($g[0].Player) { "(you)" } else { "" })), ($g | Measure-Object Place -Average).Average, $wins, (100 * $wins / $g.Count), $last, ($g | Measure-Object Top -Average).Average, ($g | Measure-Object Combat -Average).Average, ($g | Measure-Object Falls -Average).Average, ($g | Measure-Object Grass -Average).Average
 }
 # Spearman-ish: correlation between roster rank and place among AIs
 $ai = $res | Where-Object { -not $_.Player }
@@ -96,3 +96,19 @@ $sc = foreach ($l in $lines) {
     elseif ($l -match 'RESULT race=\d+ place=(\d+) name="([^"]*)"') { $inRes = $true; [pscustomobject]@{ Place = [int]$matches[1]; Way = $(if ($took[$matches[2]]) { $took[$matches[2]] } else { "main road only" }) } }
 }
 $sc | Group-Object Way | ForEach-Object { "{0,-15} n={1,-4} avgPlace {2:N2}  wins {3}" -f $_.Name, $_.Count, ($_.Group | Measure-Object Place -Average).Average, @($_.Group | Where-Object Place -eq 1).Count }
+
+# The fair test: time over the stretch a shortcut skips, shortcut vs main road, scaled to a common top speed
+# (so it doesn't matter which horses chose which way).
+"`n-- Shortcut stretch times (scaled to top speed 30) --"
+$seg = foreach ($l in $lines) { if ($l -match 'segment (.+) via=(\w+) t=([\d.]+) top=([\d.]+) skill=([\d.]+)') { [pscustomobject]@{ Kind = $matches[1]; Via = $matches[2]; T = [double]$matches[3] * [double]$matches[4] / 30.0 } } }
+$seg | Group-Object Kind | ForEach-Object {
+    $k = $_.Name; $g = $_.Group
+    $sh = @($g | Where-Object Via -eq 'shortcut'); $mn = @($g | Where-Object Via -eq 'main')
+    if ($sh.Count -and $mn.Count) {
+        $a = ($sh | Measure-Object T -Average).Average; $b = ($mn | Measure-Object T -Average).Average
+        "{0,-12} shortcut {1:N1}s (n={2})  main road {3:N1}s (n={4})  -> shortcut saves {5:N1}s" -f $k, $a, $sh.Count, $b, $mn.Count, ($b - $a)
+    } else { "{0,-12} shortcut n={1}  main n={2} (not enough data)" -f $k, $sh.Count, $mn.Count }
+}
+
+"`n-- Terrain (per track built) --"
+$lines | Where-Object { $_ -match 'trackcheck' } | Select-Object -Unique
