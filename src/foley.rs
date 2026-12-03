@@ -34,9 +34,9 @@ struct Foley {
     slide: Handle<AudioSource>,
     swish: Handle<AudioSource>,
     rattle: Handle<AudioSource>,
-    snort: Handle<AudioSource>,
+    snort: Vec<Handle<AudioSource>>,
     land: Handle<AudioSource>,
-    bump: Handle<AudioSource>,
+    bump: Vec<Handle<AudioSource>>,
     wing: Handle<AudioSource>,
     boing: Handle<AudioSource>,
     tier: Handle<AudioSource>,
@@ -54,6 +54,9 @@ enum LoopKind {
 
 impl FromWorld for Foley {
     fn from_world(world: &mut World) -> Self {
+        // real recordings where there are some (assets/sfx), the rest is synthesized below
+        let server = world.resource::<AssetServer>().clone();
+        let sfx = |n: &str| server.load(format!("sfx/{n}.wav"));
         let mut a = world.resource_mut::<Assets<AudioSource>>();
         let mut add = |s: Vec<f32>| a.add(AudioSource { bytes: Arc::from(wav(&s).into_boxed_slice()) });
         Foley {
@@ -62,15 +65,15 @@ impl FromWorld for Foley {
             hard: (0..4).map(|i| add(hoof_hard(20 + i))).collect(),
             slide: add(slide()),
             swish: add(swish()),
-            rattle: add(rattle()),
-            snort: add(snort()),
+            rattle: sfx("rattle"),
+            snort: (0..3).map(|i| sfx(&format!("snort{i}"))).collect(),
             land: add(land()),
-            bump: add(bump()),
+            bump: (0..3).map(|i| sfx(&format!("bump{i}"))).collect(),
             wing: add(wing()),
             boing: add(boing()),
             tier: add(tier()),
-            roar: add(roar()),
-            whistle: add(whistle()),
+            roar: sfx("roar"),
+            whistle: sfx("whistle"),
             chuff: add(chuff()),
         }
     }
@@ -158,7 +161,7 @@ fn one_shots(mut commands: Commands, time: Res<Time>, f: Res<Foley>, horses: Que
         let air = h.air() - h.deck;
         if att > 0.02 {
             if h.jump_t > w.jump_t + 0.3 {
-                play(&mut commands, &f.snort, 0.45 * att, rng.gen_range(0.95..1.15));
+                play(&mut commands, &f.snort[rng.gen_range(0..f.snort.len())], 0.45 * att, rng.gen_range(0.95..1.15));
             }
             if w.air > 0.5 && air <= 0.15 && h.fall_t <= 0.0 {
                 play(&mut commands, &f.land, 0.75 * att, rng.gen_range(0.9..1.05));
@@ -167,7 +170,7 @@ fn one_shots(mut commands: Commands, time: Res<Time>, f: Res<Foley>, horses: Que
                 play(&mut commands, &f.boing, 0.6 * att, 1.0);
             }
             if h.bumped_t > w.bumped_t + 0.3 {
-                play(&mut commands, &f.bump, 0.7 * att, rng.gen_range(0.85..1.1));
+                play(&mut commands, &f.bump[rng.gen_range(0..f.bump.len())], 0.7 * att, rng.gen_range(0.85..1.1));
             }
             if h.buffalo_t > w.form_t + 0.5 {
                 match h.stats.form {
@@ -198,7 +201,7 @@ fn one_shots(mut commands: Commands, time: Res<Time>, f: Res<Foley>, horses: Que
             w.breath -= time.delta_secs();
             if w.breath <= 0.0 {
                 w.breath = rng.gen_range(1.4..2.6) * (40.0 / h.speed).clamp(0.5, 1.2);
-                play(&mut commands, &f.snort, 0.14 + 0.1 * (h.speed / 70.0).min(1.0), rng.gen_range(0.75..0.95));
+                play(&mut commands, &f.snort[rng.gen_range(0..f.snort.len())], 0.14 + 0.1 * (h.speed / 70.0).min(1.0), rng.gen_range(0.75..0.95));
             }
         }
         w.form_t = h.buffalo_t;
@@ -221,7 +224,7 @@ fn loops(time: Res<Time>, gv: Res<GlobalVolume>, race: Res<RaceState>, track: Op
     let want = [
         if h.drifting && grounded { 0.25 + 0.45 * sp } else { 0.0 },
         if grounded && race.started { 0.4 * h.offroad * sp } else { 0.0 },
-        (1.0 - snake / 22.0).clamp(0.0, 1.0) * 0.5,
+        (1.0 - snake / 30.0).clamp(0.0, 1.0) * 0.5,
     ];
     let k = (time.delta_secs() * 12.0).min(1.0);
     for (kind, mut s) in &mut sinks {
@@ -312,35 +315,6 @@ fn swish() -> Vec<f32> {
     s
 }
 
-fn rattle() -> Vec<f32> {
-    let mut s = buf(1.2);
-    let mut n = Noise(61);
-    let mut y = 0.0f32;
-    for (i, x) in s.iter_mut().enumerate() {
-        let w = n.next();
-        y += 0.6 * (w - y);
-        *x = (w - y) * (TAU * 25.0 * t_of(i)).sin().max(0.0).powi(3);
-    }
-    let mut s = seamless(s);
-    normalize(&mut s, 0.6);
-    s
-}
-
-/// A horse blowing through its nose: fluttering air.
-fn snort() -> Vec<f32> {
-    let mut s = buf(0.42);
-    let mut n = Noise(333);
-    let mut y = 0.0f32;
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        let k = t / 0.42;
-        y += 0.28 * (n.next() - y);
-        *x = y * (0.55 + 0.45 * (TAU * (34.0 - 12.0 * k) * t).sin()) * (k * 14.0).min(1.0) * (1.0 - k).powf(1.4);
-    }
-    normalize(&mut s, 0.8);
-    s
-}
-
 fn land() -> Vec<f32> {
     let mut s = buf(0.45);
     let mut n = Noise(512);
@@ -354,20 +328,6 @@ fn land() -> Vec<f32> {
         *x = (ph.sin() + y * 0.9) * env;
     }
     normalize(&mut s, 0.95);
-    s
-}
-
-/// Two horses colliding: a meaty slap and a leather creak.
-fn bump() -> Vec<f32> {
-    let mut s = buf(0.3);
-    let mut n = Noise(77);
-    let mut y = 0.0f32;
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        y += 0.4 * (n.next() - y);
-        *x = (TAU * (110.0 - 120.0 * t) * t).sin() * (-t * 20.0).exp() + y * 0.9 * (-t * 45.0).exp() + (TAU * 310.0 * t + 4.0 * (TAU * 37.0 * t).sin()).sin() * 0.12 * (-t * 12.0).exp();
-    }
-    normalize(&mut s, 0.9);
     s
 }
 
@@ -407,22 +367,6 @@ fn tier() -> Vec<f32> {
     s
 }
 
-fn roar() -> Vec<f32> {
-    let mut s = buf(1.5);
-    let mut n = Noise(6565);
-    let (mut ph, mut y) = (0.0f32, 0.0f32);
-    for (i, x) in s.iter_mut().enumerate() {
-        let k = t_of(i) / 1.5;
-        ph += TAU * (70.0 + 75.0 * (PI * k).sin()) * (1.0 + 0.05 * (TAU * 27.0 * t_of(i)).sin()) / 22050.0;
-        y += 0.18 * (n.next() - y);
-        let throat = (ph.fract_wave() * 1.2 + y * 2.2).tanh();
-        *x = throat * (0.7 + 0.3 * (TAU * 31.0 * t_of(i)).sin()) * (k * 9.0).min(1.0) * (1.0 - k).powf(0.7);
-    }
-    lowpass(&mut s, 0.45);
-    normalize(&mut s, 0.95);
-    s
-}
-
 trait Wave {
     fn fract_wave(self) -> f32;
 }
@@ -431,26 +375,6 @@ impl Wave for f32 {
     fn fract_wave(self) -> f32 {
         (self / TAU).fract() * 2.0 - 1.0
     }
-}
-
-/// Three-note steam whistle, breathy, with a little scoop at each end.
-fn whistle() -> Vec<f32> {
-    let mut s = buf(1.3);
-    let mut n = Noise(88);
-    let mut ph = [0.0f32; 3];
-    for (i, x) in s.iter_mut().enumerate() {
-        let k = t_of(i) / 1.3;
-        let env = (k * 14.0).min(1.0) * ((1.0 - k) * 7.0).min(1.0);
-        let bend = 0.94 + 0.06 * env;
-        let mut v = n.next() * 0.16;
-        for (p, f) in ph.iter_mut().zip([466.0f32, 587.0, 698.0]) {
-            *p += TAU * f * bend / 22050.0;
-            v += p.sin() * 0.3 + (2.0 * *p).sin() * 0.08;
-        }
-        *x = v * env;
-    }
-    normalize(&mut s, 0.8);
-    s
 }
 
 fn chuff() -> Vec<f32> {

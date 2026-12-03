@@ -254,7 +254,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::WhoopieCushion, 24.0),
             (Item::BeanCan, 14.0),
             (Item::Haybale, 7.0),
-            (Item::GoldenCarrot, 18.0),
+            (Item::GoldenCarrot, 10.0),
             (Item::BearTrap, 12.0),
             (Item::PoopBomb, 3.0),
             (Item::Lasso, 5.0),
@@ -263,7 +263,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
         ],
         3..=4 => &[
             (Item::WhoopieCushion, 12.0),
-            (Item::GoldenCarrot, 13.0),
+            (Item::GoldenCarrot, 10.0),
             (Item::BeanCan, 10.0),
             (Item::GhostPepper(3), 4.0),
             (Item::Pegasus, 11.0),
@@ -544,7 +544,7 @@ pub fn apply_item_uses(
             Item::Pegasus => {
                 let Ok((_, mut mh)) = horses.get_mut(e) else { continue };
                 mh.wings_t = WINGS_TIME;
-                mh.speed += 9.0 * PACE;
+                mh.speed += 20.0 * PACE;
                 if human {
                     shake.add(slot, 0.6);
                     callout.say_to(slot, "PEGASUS WINGS: HOOVES UP, YOU'RE FLYING", GOLD, 1.8);
@@ -715,15 +715,17 @@ pub fn item_sim(
         }
         let f = Vec2::new(h.heading.sin(), h.heading.cos());
         let n = Vec2::new(-f.y, f.x);
+        // a spoiler grabs the air from further back, and sooner
+        let wing = h.stats.rig[crate::data::RIG_SPOILER] as f32;
         let drafting = h.speed > 25.0
             && h.fall_t <= 0.0
             && bodies.iter().any(|(oe, p, sp)| {
                 let rel = *p - h.pos;
                 let ahead = rel.dot(f);
-                *oe != e && *sp > 15.0 && ahead > 3.0 && ahead < 22.0 && rel.dot(n).abs() < 3.0
+                *oe != e && *sp > 15.0 && ahead > 3.0 && ahead < 22.0 + 4.0 * wing && rel.dot(n).abs() < 3.0 + 0.5 * wing
             });
         if drafting {
-            h.draft_t += dt;
+            h.draft_t += dt * (1.0 + 0.25 * wing);
             if h.draft_t > 1.1 {
                 h.draft_t = -2.5;
                 h.speed += 7.0 * PACE;

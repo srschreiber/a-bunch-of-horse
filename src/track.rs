@@ -59,9 +59,9 @@ impl Shortcut {
     }
     pub fn blurb(self) -> &'static str {
         match self {
-            Shortcut::GoatTrail => "short + twisty. the bridge is probably fine",
+            Shortcut::GoatTrail => "no traffic, all corners. bring handling",
             Shortcut::Highway => "long + fast. bring top speed",
-            Shortcut::SkyRoad => "held up by balloons. do NOT look down. stay off the edges",
+            Shortcut::SkyRoad => "no traffic up there. stay off the edges",
         }
     }
 }
@@ -502,21 +502,29 @@ impl Track {
         let overlaps = |a: f32, b: f32, taken: &[(f32, f32)]| taken.iter().any(|(x, y)| a < *y + 60.0 && b > *x - 60.0);
         let edge = |track: &Track, i: usize, side: f32, off: f32| track.pts[i] + normal(track.tan[i]) * side * off;
 
-        // ---- goat trail: biggest saving, very wiggly
+        // Shortcuts are a different way round, not a faster one: a horse covers about 0.7 m of trail or
+        // planks in the time it does 1 m of main road, so each one is as long as that makes it.
+        let fair = |len: f32, arc: f32| (0.64..=0.76).contains(&(len / arc));
+
+        // ---- goat trail: twisty all the way, for horses that corner
         let mut cands: Vec<(f32, usize, usize, f32)> = vec![];
         for i in (0..n).step_by(step) {
             for j in ((i + step)..n).step_by(step) {
                 let arc = self.cum[j] - self.cum[i];
                 let chord = self.pts[j].distance(self.pts[i]);
-                if !(120.0..=320.0).contains(&chord) || arc < chord * 1.8 || arc > 620.0 || self.cum[i] < 90.0 || self.cum[j] > self.len - 90.0 {
+                if !(120.0..=420.0).contains(&chord) || !(230.0..=620.0).contains(&arc) || self.cum[i] < 90.0 || self.cum[j] > self.len - 90.0 {
                     continue;
                 }
                 let side = (self.pts[j] - self.pts[i]).dot(normal(self.tan[i])).signum();
-                cands.push((arc - chord * 1.45, i, j, side));
+                // prefer the ones that need the least padding out
+                cands.push(((arc * 0.7 - chord * 1.12).abs(), i, j, side));
             }
         }
-        cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-        for &(_, i, j, side) in cands.iter().take(60) {
+        cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        'goat: for &(_, i, j, side) in cands.iter().take(500) {
+            if overlaps(self.cum[i], self.cum[j], &taken) {
+                continue;
+            }
             let a0 = edge(self, i, side, self.hw[i] - 1.0);
             // peel off at a shallow angle (no handbrake turn to get in), rejoin the same way
             let a1 = edge(self, i, side, self.hw[i] + 22.0) + self.tan[i] * 40.0;
@@ -525,23 +533,26 @@ impl Track {
             let dir = (b1 - a1).normalize();
             let perp = Vec2::new(-dir.y, dir.x);
             let chord = a1.distance(b1);
-            let waves = (chord / 42.0).round().max(3.0);
-            let mut poly = vec![a0, a1];
+            let waves = (chord / 46.0).round().max(3.0);
             let k = (chord / 4.0) as usize;
-            for q in 1..k {
-                let u = q as f32 / k as f32;
-                // gentle enough to ride at speed: the saving is real, the risk is the edges
-                poly.push(a1.lerp(b1, u) + perp * (u * waves * std::f32::consts::PI).sin() * 7.0);
+            for bulge in [0.0f32, 25.0, -25.0, 50.0, -50.0, 80.0, -80.0] {
+                let mut poly = vec![a0, a1];
+                for q in 1..k {
+                    let u = q as f32 / k as f32;
+                    let weave = (u * waves * std::f32::consts::PI).sin() * 9.0;
+                    poly.push(a1.lerp(b1, u) + perp * (weave + bulge * (u * std::f32::consts::PI).sin()));
+                }
+                poly.push(b1);
+                poly.push(b0);
+                let pts = smooth_resample(poly, 2.0);
+                let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+                if !fair(len, self.cum[j] - self.cum[i]) || !clear(&pts, self) {
+                    continue;
+                }
+                taken.push((self.cum[i], self.cum[j]));
+                self.push_branch(Shortcut::GoatTrail, pts, i, j, side, 8.5);
+                break 'goat;
             }
-            poly.push(b1);
-            poly.push(b0);
-            let pts = smooth_resample(poly, 2.0);
-            if !clear(&pts, self) || overlaps(self.cum[i], self.cum[j], &taken) {
-                continue;
-            }
-            taken.push((self.cum[i], self.cum[j]));
-            self.push_branch(Shortcut::GoatTrail, pts, i, j, side, 8.5);
-            break;
         }
 
         // ---- highway: around the twistiest stretch, wide and gentle, longer than what it skips
@@ -600,15 +611,15 @@ impl Track {
             for j in ((i + step)..n).step_by(step) {
                 let arc = self.cum[j] - self.cum[i];
                 let chord = self.pts[j].distance(self.pts[i]);
-                if !(110.0..=300.0).contains(&chord) || arc < chord * 1.5 || arc > 700.0 || self.cum[i] < 120.0 || self.cum[j] > self.len - 90.0 {
+                if !(140.0..=420.0).contains(&chord) || !(230.0..=700.0).contains(&arc) || self.cum[i] < 120.0 || self.cum[j] > self.len - 90.0 {
                     continue;
                 }
                 let side = (self.pts[j] - self.pts[i]).dot(normal(self.tan[i])).signum();
-                cands.push((arc - chord, i, j, side));
+                cands.push(((arc * 0.7 - chord).abs(), i, j, side));
             }
         }
-        cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-        for &(_, i, j, side) in cands.iter().take(80) {
+        cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        'sky: for &(_, i, j, side) in cands.iter().take(500) {
             if overlaps(self.cum[i], self.cum[j], &taken) {
                 continue;
             }
@@ -617,19 +628,24 @@ impl Track {
             let a1 = edge(self, i, side, self.hw[i] + 18.0) + self.tan[i] * 30.0;
             let b1 = edge(self, j, side, self.hw[j] + 22.0) - self.tan[j] * 40.0;
             let b0 = edge(self, j, side, self.hw[j] - 1.0);
-            let mut poly = vec![a0, a1];
-            for q in 1..20 {
-                poly.push(a1.lerp(b1, q as f32 / 20.0));
+            let perp = normal((b1 - a1).normalize());
+            for bulge in [0.0f32, 25.0, -25.0, 50.0, -50.0, 80.0, -80.0] {
+                let mut poly = vec![a0, a1];
+                for q in 1..20 {
+                    let u = q as f32 / 20.0;
+                    poly.push(a1.lerp(b1, u) + perp * bulge * (u * std::f32::consts::PI).sin());
+                }
+                poly.push(b1);
+                poly.push(b0);
+                let pts = smooth_resample(poly, 2.0);
+                let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+                if !fair(len, self.cum[j] - self.cum[i]) || !clear(&pts, self) {
+                    continue;
+                }
+                taken.push((self.cum[i], self.cum[j]));
+                self.push_branch(Shortcut::SkyRoad, pts, i, j, side, 7.0);
+                break 'sky;
             }
-            poly.push(b1);
-            poly.push(b0);
-            let pts = smooth_resample(poly, 2.0);
-            if !clear(&pts, self) {
-                continue;
-            }
-            taken.push((self.cum[i], self.cum[j]));
-            self.push_branch(Shortcut::SkyRoad, pts, i, j, side, 7.0);
-            break;
         }
         for b in &self.branches {
             println!("[horse] shortcut {:?}: {:.0} m (skips {:.0} m) side {}", b.kind, b.len, b.s_b - b.s_a, b.side);

@@ -160,7 +160,7 @@ impl Plugin for RealModelsPlugin {
             // PostUpdate: after menus/race despawn horses this frame, so we never attach to a dead entity.
             .add_systems(PostUpdate, (build_graphs, attach_real, attach_rider, hook_players, recolor, tag_bones, dress_rider, drive_anims).chain().before(bevy::app::AnimationSystems))
             .add_systems(PostUpdate, (reveal_static, hop_seahorses).chain().after(attach_real).before(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Update, (lace_up, show_sneakers, saw_off, find_necks))
+            .add_systems(Update, (lace_up, show_sneakers, fit_blinders, (show_blinders, gild), saw_off, find_necks))
             .add_systems(PostUpdate, (turn_heads, pose_rider).after(bevy::app::AnimationSystems).before(bevy::transform::TransformSystems::Propagate));
     }
 }
@@ -1164,6 +1164,91 @@ fn lace_up(
     }
 }
 
+// ============================================================ blinders
+
+#[derive(Component)]
+struct Blinder {
+    root: Entity,
+}
+
+#[derive(Component)]
+struct Fitted;
+
+/// Where each model's eyes are (thousandths of a unit, its own space), and how big to make its blinders.
+fn eyes(sp: Species) -> Option<(Vec3, f32)> {
+    Some(match sp {
+        Species::Horse | Species::Giraffe | Species::Long => (Vec3::new(2.8, -29.2, 41.4), 1.0),
+        Species::Donkey => (Vec3::new(2.7, -24.6, 31.4), 1.0),
+        Species::Stag => (Vec3::new(3.4, -24.5, 38.6), 1.0),
+        Species::Alpaca => (Vec3::new(2.6, -20.6, 47.9), 0.9),
+        Species::Shiba => (Vec3::new(2.7, -20.2, 27.1), 0.75),
+        Species::Raptor => (Vec3::new(1.2, -11.6, 14.2), 0.5),
+        _ => return None,
+    })
+}
+
+/// Leather cups beside the eyes, flared at the front, on a bridle.
+fn blinders_mesh(eye: Vec3, k: f32) -> Mesh {
+    let mut v = vec![];
+    let paint = |m: Mesh, c: [f32; 4]| {
+        let n = m.count_vertices();
+        m.with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, vec![c; n])
+    };
+    let (black, brass) = ([0.02, 0.012, 0.01, 1.0], [0.85, 0.55, 0.12, 1.0]);
+    for s in [-1.0f32, 1.0] {
+        let at = Vec3::new(s * (eye.x + 0.75 * k), eye.y + 0.1 * k, eye.z + 0.1 * k);
+        // hinged at the cheek, open toward the nose
+        let turn = Quat::from_rotation_z(-s * 0.5);
+        v.push(paint(Mesh::from(Cuboid::new(0.35 * k, 3.4 * k, 3.6 * k)).rotated_by(turn).translated_by(at), black));
+        v.push(paint(Mesh::from(Sphere::new(0.55 * k)).scaled_by(Vec3::new(0.5, 1.0, 1.0)).translated_by(at + Vec3::X * s * 0.25 * k), brass));
+        // cheek strap down to the bit
+        v.push(paint(Mesh::from(Cuboid::new(0.3 * k, 0.55 * k, 4.6 * k)).rotated_by(Quat::from_rotation_x(-0.5)).translated_by(at + Vec3::new(-s * 0.7, -1.2, -3.2) * k), black));
+    }
+    join(v).scaled_by(Vec3::splat(0.001))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_blinders(
+    mut commands: Commands,
+    skins: Query<(Entity, &bevy::mesh::skinning::SkinnedMesh), Without<Fitted>>,
+    binds: Res<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
+    names: Query<&Name>,
+    fitted: Query<(), With<Fitted>>,
+    parents: Query<&ChildOf>,
+    bodies: Query<&RealBody>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut kit: Local<std::collections::HashMap<Species, (Handle<Mesh>, Handle<StandardMaterial>)>>,
+) {
+    let mut done: Vec<Entity> = vec![];
+    for (e, sk) in &skins {
+        let Some(ib) = binds.get(&sk.inverse_bindposes) else { continue };
+        commands.entity(e).try_insert(Fitted);
+        let Some(body) = find_body(e, &parents, &bodies) else { continue };
+        let Some((eye, k)) = eyes(body.species) else { continue };
+        let Some((j, m)) = sk.joints.iter().zip(ib.iter()).find(|(j, _)| names.get(**j).is_ok_and(|n| n.as_str() == "Head")) else { continue };
+        // several mesh pieces share one head
+        if fitted.contains(*j) || done.contains(j) {
+            continue;
+        }
+        done.push(*j);
+        let (mesh, mat) = kit
+            .entry(body.species)
+            .or_insert_with(|| (meshes.add(blinders_mesh(eye, k)), mats.add(StandardMaterial { perceptual_roughness: 0.4, ..default() })))
+            .clone();
+        commands.entity(*j).try_insert(Fitted).with_child((Mesh3d(mesh), MeshMaterial3d(mat), Transform::from_matrix(*m), Visibility::Hidden, Blinder { root: body.root }));
+    }
+}
+
+fn show_blinders(roots: Query<&HorseAnim>, mut q: Query<(&Blinder, &mut Visibility)>) {
+    for (s, mut v) in &mut q {
+        let want = if roots.get(s.root).is_ok_and(|a| a.blinders) { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
+        }
+    }
+}
+
 fn show_sneakers(roots: Query<&HorseAnim>, mut q: Query<(&Sneaker, &mut Visibility)>) {
     for (s, mut v) in &mut q {
         let on = roots.get(s.root).is_ok_and(|a| a.sneakers);
@@ -1227,6 +1312,48 @@ fn saw_off(mut commands: Commands, q: Query<(Entity, &Name), Added<Name>>, paren
     for (e, n) in &q {
         if n.as_str() == "Stag_Horns" && find_body(e, &parents, &bodies).is_some_and(|b| b.species == Species::Moose) {
             commands.entity(e).try_insert(Visibility::Hidden);
+        }
+    }
+}
+
+/// What a gilded part looks like when it isn't gold.
+#[derive(Component)]
+struct Plain(Handle<StandardMaterial>);
+
+/// Golden Carrot: horse, rider and everything bolted to them turn solid gold, then turn back.
+fn gild(
+    mut commands: Commands,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut gold: Local<Option<Handle<StandardMaterial>>>,
+    mut is_gold: Local<std::collections::HashSet<Entity>>,
+    horses: Query<(Entity, &HorseAnim)>,
+    kids: Query<&Children>,
+    parts: Query<(&MeshMaterial3d<StandardMaterial>, Option<&Plain>)>,
+) {
+    is_gold.retain(|e| horses.contains(*e));
+    for (e, a) in &horses {
+        if a.gold == is_gold.contains(&e) {
+            continue;
+        }
+        let m = gold
+            .get_or_insert_with(|| mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.74, 0.16), metallic: 0.85, perceptual_roughness: 0.25, emissive: LinearRgba::rgb(0.5, 0.26, 0.02), ..default() }))
+            .clone();
+        for k in kids.iter_descendants(e) {
+            let Ok((now, plain)) = parts.get(k) else { continue };
+            match plain {
+                None if a.gold => {
+                    commands.entity(k).try_insert((Plain(now.0.clone()), MeshMaterial3d(m.clone())));
+                }
+                Some(p) if !a.gold => {
+                    commands.entity(k).try_insert(MeshMaterial3d(p.0.clone())).try_remove::<Plain>();
+                }
+                _ => {}
+            }
+        }
+        if a.gold {
+            is_gold.insert(e);
+        } else {
+            is_gold.remove(&e);
         }
     }
 }

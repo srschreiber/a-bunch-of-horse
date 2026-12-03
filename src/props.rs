@@ -225,7 +225,7 @@ pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
         }
         return;
     }
-    spawn_spooks(commands, mats, &k, track);
+    spawn_spooks(commands, meshes, mats, &k, track);
     let wind = Vec2::from_angle(rng.gen_range(0.0..TAU));
     let mut used: Vec<(Vec2, f32)> = vec![];
     let tractor_cols = [Color::srgb(0.12, 0.45, 0.15), Color::srgb(0.75, 0.12, 0.08), Color::srgb(0.9, 0.55, 0.1)];
@@ -360,10 +360,11 @@ fn sign_hits(
                 h.tag_hit(pusher);
                 h.health -= 10.0 * h.stats.armor[1];
             }
-            h.speed *= if h.plowing() { 0.9 } else { 0.5 };
+            let ow = h.stats.ram();
+            h.speed *= if h.plowing() { 0.9 } else { 1.0 - 0.5 * ow };
             if crash && !h.plowing() {
-                h.health -= 8.0 * h.stats.armor[1];
-                h.trap_t = h.trap_t.max(0.35);
+                h.health -= 8.0 * ow * h.stats.armor[1];
+                h.trap_t = h.trap_t.max(0.35 * ow);
             }
             sfx.0.push((crate::audio::Sfx::Thud, p));
             if let Some(fx) = fx.as_deref() {
@@ -1171,8 +1172,8 @@ fn weed_pos(track: &Track, w: &(f32, f32, f32, f32), time: f32) -> Option<Vec2> 
 /// Where the spooks are right now, with how close a horse has to get to be bothered.
 pub fn spook_spots(track: &Track, time: f32) -> Vec<(Vec2, f32)> {
     let l = spook_layout(track);
-    let mut v: Vec<(Vec2, f32)> = l.weeds.iter().filter_map(|w| weed_pos(track, w, time)).map(|p| (p, 7.0)).collect();
-    v.extend(l.snakes.iter().map(|p| (*p, 4.5)));
+    let mut v: Vec<(Vec2, f32)> = l.weeds.iter().filter_map(|w| weed_pos(track, w, time)).map(|p| (p, 15.0)).collect();
+    v.extend(l.snakes.iter().map(|p| (*p, 11.0)));
     v
 }
 
@@ -1184,17 +1185,89 @@ pub fn snake_spots(track: &Track) -> Vec<Vec2> {
 #[derive(Component)]
 struct Tumbleweed(usize);
 
-fn spawn_spooks(commands: &mut Commands, mats: &mut Assets<StandardMaterial>, k: &Kit, track: &Track) {
+/// A ball of dry, springy twigs: long curls wound round and round, with loose ends sticking out.
+fn tangle(seed: u64) -> Mesh {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+    let (mut pos, mut nor, mut col, mut idx) = (vec![], vec![], vec![], vec![]);
+    for k in 0..150 {
+        let mut any = || Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0), rng.gen_range(-1.0f32..1.0)).normalize_or(Vec3::Y);
+        let (a, axis, b) = (any(), any(), any());
+        let x = a;
+        let y = axis.cross(a).normalize_or(b);
+        let stray = k % 5 == 0;
+        let turn = if stray { rng.gen_range(0.5..1.1) } else { rng.gen_range(1.2..3.2) };
+        let r = if stray { 1.0 } else { 1.15 * rng.gen_range(0.35f32..1.0).sqrt() };
+        let thick = rng.gen_range(0.012..0.03);
+        let shade = rng.gen_range(0.55..1.25f32);
+        let wob = rng.gen_range(0.0..TAU);
+        const N: usize = 9;
+        let at = |t: f32| {
+            let ang = t * turn;
+            let out = r * (1.0 + 0.1 * (t * 9.0 + wob).sin()) + if stray { 0.55 * t * t } else { 0.0 };
+            (x * ang.cos() + y * ang.sin()) * out + b * 0.12 * (t * 5.0 + wob).sin()
+        };
+        let first = pos.len() as u32;
+        for n in 0..=N {
+            let t = n as f32 / N as f32;
+            let p = at(t);
+            let d = (at(t + 0.03) - at(t - 0.03)).normalize_or(Vec3::Y);
+            let u = d.cross(p).normalize_or(Vec3::X);
+            let w = d.cross(u);
+            let g = thick * (1.1 - t * 0.8);
+            // dark in the middle of the ball, bleached on the outside
+            let c = shade * (0.25 + 0.75 * (p.length() / 1.2).min(1.2).powi(2));
+            for q in 0..3 {
+                let (s, co) = (q as f32 * TAU / 3.0).sin_cos();
+                let o = u * co + w * s;
+                pos.push((p + o * g).to_array());
+                nor.push((o * 0.6 + p.normalize_or(Vec3::Y) * 0.6).normalize_or(Vec3::Y).to_array());
+                col.push([0.52 * c, 0.36 * c, 0.17 * c, 1.0]);
+            }
+            if n < N {
+                let i = first + 3 * n as u32;
+                for q in 0..3 {
+                    let q2 = (q + 1) % 3;
+                    idx.extend([i + q, i + q2, i + 3 + q, i + 3 + q, i + q2, i + 3 + q2]);
+                }
+            }
+        }
+    }
+    Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+        .with_inserted_indices(bevy::mesh::Indices::U32(idx))
+}
+
+fn spawn_spooks(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, k: &Kit, track: &Track) {
     let l = spook_layout(track);
-    let twig = col(mats, Color::srgb(0.62, 0.5, 0.3), 1.0);
-    let twig2 = col(mats, Color::srgb(0.48, 0.38, 0.22), 1.0);
-    let mut rng = rand::thread_rng();
+    let weed = mats.add(StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.15, cull_mode: None, ..default() });
+    let felt = col(mats, Color::srgb(0.3, 0.17, 0.08), 0.9);
+    let tin = mats.add(StandardMaterial { base_color: Color::srgb(0.75, 0.76, 0.78), metallic: 0.9, perceptual_roughness: 0.35, ..default() });
+    let bone = col(mats, Color::srgb(0.88, 0.84, 0.72), 0.8);
+    let tangle = [meshes.add(tangle(3)), meshes.add(tangle(11)), meshes.add(tangle(29))];
     for idx in 0..l.weeds.len() {
         root(commands, Transform::from_translation(Vec3::new(0.0, -100.0, 0.0))).insert((Tumbleweed(idx), Visibility::Hidden)).with_children(|c| {
-            for j in 0..34 {
-                let dir = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0)).normalize_or(Vec3::Y);
-                let rot = Quat::from_rotation_arc(Vec3::Y, dir) * Quat::from_rotation_y(rng.gen_range(0.0..TAU));
-                put(c, &k.cube, if j % 2 == 0 { &twig } else { &twig2 }, Transform::from_translation(dir * rng.gen_range(0.2..0.6)).with_rotation(rot).with_scale(Vec3::new(0.05, rng.gen_range(0.8..1.5), 0.05)));
+            put(c, &tangle[idx % 3], &weed, Transform::IDENTITY);
+            // it picks things up along the way
+            match idx % 4 {
+                0 => {
+                    let hat = Transform::from_xyz(0.75, 0.75, 0.2).with_rotation(Quat::from_rotation_z(-0.8));
+                    put(c, &k.cyl, &felt, hat.with_scale(Vec3::new(1.0, 0.05, 1.0)));
+                    put(c, &k.cyl, &felt, (hat * Transform::from_xyz(0.0, 0.2, 0.0)).with_scale(Vec3::new(0.5, 0.4, 0.55)));
+                }
+                1 => put(c, &k.cyl, &tin, Transform::from_xyz(-0.7, 0.6, 0.5).with_rotation(Quat::from_rotation_x(0.9)).with_scale(Vec3::new(0.3, 0.42, 0.3))),
+                2 => {
+                    // a cow skull
+                    put(c, &k.ball, &bone, Transform::from_xyz(0.3, 0.9, 0.6).with_scale(Vec3::new(0.5, 0.42, 0.4)));
+                    put(c, &k.ball, &bone, Transform::from_xyz(0.3, 0.82, 0.92).with_scale(Vec3::new(0.3, 0.26, 0.55)));
+                    for s in [-1.0f32, 1.0] {
+                        put(c, &k.ball, &bone, Transform::from_xyz(0.3 + 0.42 * s, 1.02, 0.5).with_rotation(Quat::from_rotation_z(0.5 * s)).with_scale(Vec3::new(0.6, 0.12, 0.12)));
+                        put(c, &k.ball, &k.black, Transform::from_xyz(0.3 + 0.15 * s, 0.97, 0.78).with_scale(Vec3::splat(0.12)));
+                    }
+                }
+                _ => {}
             }
         });
     }
@@ -1222,7 +1295,7 @@ fn spawn_spooks(commands: &mut Commands, mats: &mut Assets<StandardMaterial>, k:
     }
 }
 
-fn tumbleweeds(race: Res<crate::race::RaceState>, track: Option<Res<Track>>, mut q: Query<(&Tumbleweed, &mut Transform, &mut Visibility)>, mut layout: Local<Option<(f32, SpookLayout)>>) {
+fn tumbleweeds(time: Res<Time>, mut commands: Commands, fx: Option<Res<PropFx>>, race: Res<crate::race::RaceState>, track: Option<Res<Track>>, mut q: Query<(&Tumbleweed, &mut Transform, &mut Visibility)>, mut layout: Local<Option<(f32, SpookLayout)>>) {
     let Some(track) = track else { return };
     if layout.as_ref().map_or(true, |(len, _)| *len != track.len) {
         *layout = Some((track.len, spook_layout(&track)));
@@ -1234,8 +1307,19 @@ fn tumbleweeds(race: Res<crate::race::RaceState>, track: Option<Res<Track>>, mut
         match weed_pos(&track, weed, t) {
             Some(p) => {
                 *vis = Visibility::Inherited;
-                let hop = (t * 5.0 + w.0 as f32).sin().abs() * 0.6;
-                tr.translation = v3(p, ground(p) + 0.9 + hop);
+                // big loping bounces, every third one higher, kicking up dust where it lands
+                let b = (t * 0.95 + w.0 as f32 * 0.37).rem_euclid(3.0);
+                let u = b.fract();
+                let high = if b < 1.0 { 2.1 } else { 0.9 };
+                tr.translation = v3(p, ground(p) + 1.1 + 4.0 * u * (1.0 - u) * high);
+                let squash = 0.2 * (1.0 - (u.min(1.0 - u) / 0.1).min(1.0));
+                tr.scale = Vec3::splat(1.15 - squash * 0.5);
+                if let Some(fx) = fx.as_deref().filter(|_| u * 1.06 < time.delta_secs()) {
+                    for k in 0..5 {
+                        let a = k as f32 * 1.26;
+                        spawn_blob(&mut commands, fx, &fx.dust, v3(p, ground(p) + 0.3), Vec3::new(a.cos() * 2.2, 1.3, a.sin() * 2.2), 0.5, 0.9, 0.9, 1.0);
+                    }
+                }
                 // rolling across
                 let (_, tan) = track.point_at(weed.0);
                 tr.rotation = Quat::from_axis_angle(v3(tan, 0.0).normalize_or(Vec3::Z), -weed.3 * t * WEED_SPEED / 1.0);

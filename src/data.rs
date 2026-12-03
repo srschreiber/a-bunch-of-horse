@@ -294,9 +294,9 @@ pub struct HorseStats {
     /// Multiplier on points scored by hurting rivals.
     #[serde(default = "one")]
     pub bounty: f32,
-    /// Sponsor Deal level: shows the sponsor's logo on the horse.
+    /// Parts bolted to the horse, by level: see RIG_*.
     #[serde(default)]
-    pub sponsor: u8,
+    pub rig: [u8; RIG],
     /// AI riders only: driving skill 0..1 (racing line, corner speed, jump timing, item and boost smarts).
     #[serde(default)]
     pub ai_skill: f32,
@@ -341,6 +341,11 @@ fn three() -> u8 {
 }
 
 impl HorseStats {
+    /// How much running into things hurts (a Cow Catcher helps).
+    pub fn ram(&self) -> f32 {
+        1.0 - 0.2 * self.rig[RIG_CATCHER].min(4) as f32
+    }
+
     pub fn base(b: Breed) -> Self {
         let i = b.info();
         // Every breed rides the same: the breed is the look. All the difference comes from upgrades.
@@ -369,7 +374,7 @@ impl HorseStats {
             armor: [1.0, 1.0],
             spur_max: 3,
             bounty: 1.0,
-            sponsor: 0,
+            rig: [0; RIG],
             ai_skill: 0.6,
             form: FORM_NONE,
             drift_grip: 0.0,
@@ -550,7 +555,7 @@ pub struct UpgradeDef {
     pub max: u8,
 }
 
-pub const NUM_UPGRADES: usize = 13;
+pub const NUM_UPGRADES: usize = 16;
 /// Where every skill stat starts (out of 15).
 pub const BASE_LEVEL: u8 = 3;
 pub const UP_CARROT: usize = 0;
@@ -560,12 +565,18 @@ pub const UP_SPURS: usize = 3;
 pub const UP_HANDLING: usize = 4;
 pub const UP_BUFFALO: usize = 5;
 pub const UP_ACCEL: usize = 6;
-pub const UP_SPONSOR: usize = 7;
-pub const UP_BOUNTY: usize = 8;
-pub const UP_SADDLE: usize = 9;
-pub const UP_SNEAKERS: usize = 10;
-pub const UP_BLINDERS: usize = 11;
-pub const UP_JOUST: usize = 12;
+/// Car parts for horses: the first of them, and how many there are.
+pub const UP_RIG: usize = 7;
+pub const RIG: usize = 4;
+pub const RIG_SPOILER: usize = 0;
+pub const RIG_PIPES: usize = 1;
+pub const RIG_WHEELS: usize = 2;
+pub const RIG_CATCHER: usize = 3;
+pub const UP_BOUNTY: usize = 11;
+pub const UP_SADDLE: usize = 12;
+pub const UP_SNEAKERS: usize = 13;
+pub const UP_BLINDERS: usize = 14;
+pub const UP_JOUST: usize = 15;
 
 pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     UpgradeDef { name: "Carrot", desc: "Bigger carrot (energy) bar and faster refill: longer Shift boosts.", currency: Currency::Skill, base_cost: 1, max: 15 },
@@ -576,10 +587,31 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     UpgradeDef { name: "Transformation", desc: "Your [Q] transformation lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef {
-        name: "Sponsor Deal",
-        desc: "A feed store puts its logo on your horse. +20% cash from race points per level.",
+        name: "Spoiler",
+        desc: "Adds downforce. The horse had plenty. Slipstreams catch you from further back and kick in sooner.",
         currency: Currency::Money,
-        base_cost: 250,
+        base_cost: 180,
+        max: 4,
+    },
+    UpgradeDef {
+        name: "Exhaust Pipes",
+        desc: "Chrome. Connected to the horse. Boosts from pads, drifts and slipstreams last longer.",
+        currency: Currency::Money,
+        base_cost: 220,
+        max: 4,
+    },
+    UpgradeDef {
+        name: "Training Wheels",
+        desc: "The horse is insulted but steadier. You get going again sooner after a hit.",
+        currency: Currency::Money,
+        base_cost: 200,
+        max: 4,
+    },
+    UpgradeDef {
+        name: "Cow Catcher",
+        desc: "Catches cows. Cows, fences and road signs hurt less and barely slow you down.",
+        currency: Currency::Money,
+        base_cost: 140,
         max: 4,
     },
     UpgradeDef {
@@ -619,10 +651,8 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     },
 ];
 
-/// Buying a skill point with cash: gets pricier each time.
-pub fn sp_price(bought: u32) -> u32 {
-    200 + 100 * bought
-}
+/// Skill points for every race, wherever you finish.
+pub const SP_PER_RACE: u32 = 2;
 
 // ---------------------------------------------------------------- outfitter (clothes, guns, spurs)
 
@@ -651,7 +681,7 @@ pub const GEAR: [GearDef; NUM_GEAR] = [
     GearDef { name: "Stun Grenades", desc: "Replaces the pistol. Lob a flashbang: little damage, but everyone nearby is dazed and slowed.", price: 350, weapon: Some(4) },
     GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total).", price: 300, weapon: None },
     GearDef { name: "Golden Rowels", desc: "Solid gold spurs. Two extra charges (5 total) and they come back 25% faster.", price: 700, weapon: None },
-    GearDef { name: "Saddle Bags", desc: "Leather bags either side: carry a second item. Pick up a horseshoe with your hands full and it goes in the bag.", price: 350, weapon: None },
+    GearDef { name: "Saddle Bags", desc: "Carry a second item. Pick one up with your hands full and it goes in the bag; use the first and it comes out.", price: 350, weapon: None },
 ];
 
 pub fn upgrade_cost(i: usize, lvl: u8) -> u32 {
@@ -864,8 +894,6 @@ pub struct Run {
     pub bets: [u32; 2],
     /// Per-run seed for picking each race's mode.
     pub seed: u32,
-    /// Skill points bought with cash so far (each one costs more).
-    pub sp_bought: u32,
 }
 
 impl Default for Run {
@@ -887,7 +915,6 @@ impl Default for Run {
             deathmatch: false,
             bets: [0; 2],
             seed: rand::random(),
-            sp_bought: 0,
         }
     }
 }
@@ -933,6 +960,11 @@ impl Run {
         self.race_index >= RACES_PER_RUN || self.strikes >= MAX_STRIKES
     }
 
+    /// Levels of the parts bolted to the horse.
+    pub fn rig(&self) -> [u8; RIG] {
+        std::array::from_fn(|k| self.levels[UP_RIG + k])
+    }
+
     pub fn player_stats(&self) -> HorseStats {
         let mut s = HorseStats::base(self.breed);
         // skill stats start at BASE_LEVEL; only the levels bought on top of that change anything
@@ -951,7 +983,7 @@ impl Run {
         s.buffalo_recharge -= 1.2 * l(UP_BUFFALO);
         s.accel *= 1.0 + 0.08 * l(UP_ACCEL);
         s.bounty = 1.0 + 0.2 * l(UP_BOUNTY);
-        s.sponsor = self.levels[UP_SPONSOR];
+        s.rig = self.rig();
         s.weapon = self.weapon;
         s.form = self.form;
         s.drift_grip = 0.12 * l(UP_SADDLE);
@@ -977,8 +1009,6 @@ impl Run {
     }
 }
 
-pub const PLACE_MONEY: [u32; 6] = [600, 450, 350, 250, 175, 100];
-pub const PLACE_SP: [u32; 6] = [3, 2, 2, 1, 1, 1];
 
 pub fn ordinal(n: usize) -> String {
     let suf = match n {

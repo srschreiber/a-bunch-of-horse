@@ -73,10 +73,10 @@ pub struct Sounds {
     farts: Vec<Handle<AudioSource>>,
     fart_small: Vec<Handle<AudioSource>>,
     rocket: Handle<AudioSource>,
-    gun: Handle<AudioSource>,
-    boom: Handle<AudioSource>,
+    gun: Vec<Handle<AudioSource>>,
+    boom: Vec<Handle<AudioSource>>,
     whip: Handle<AudioSource>,
-    whinny: Handle<AudioSource>,
+    whinny: Vec<Handle<AudioSource>>,
     clops: Vec<Handle<AudioSource>>,
     whoosh: Handle<AudioSource>,
     buzz: Handle<AudioSource>,
@@ -86,15 +86,18 @@ pub struct Sounds {
     carrot: Handle<AudioSource>,
     beep: Handle<AudioSource>,
     go: Handle<AudioSource>,
-    moo: Handle<AudioSource>,
+    moo: Vec<Handle<AudioSource>>,
+    scream: Vec<Handle<AudioSource>>,
+    ricochet: Handle<AudioSource>,
+    yip: Handle<AudioSource>,
+    bray: Handle<AudioSource>,
     screech: Handle<AudioSource>,
     bell: Handle<AudioSource>,
     cheer: Handle<AudioSource>,
     thud: Handle<AudioSource>,
-    music_race: Handle<AudioSource>,
-    music_menu: Handle<AudioSource>,
-    /// Public-domain 1925 fiddle records (assets/music). Races pick one at random.
-    records: Vec<Handle<AudioSource>>,
+    /// Country records (assets/music): races shuffle through `RACE_MUSIC`, the menus through `MENU_MUSIC`.
+    race_music: Vec<(Handle<AudioSource>, f32)>,
+    menu_music: Vec<(Handle<AudioSource>, f32)>,
     voice: HashMap<&'static str, Handle<AudioSource>>,
     taunts: Vec<Handle<AudioSource>>,
     /// Rivals' catchphrases, by RIVAL_PHRASES index.
@@ -107,39 +110,56 @@ macro_rules! voice {
     };
 }
 
+/// How loud the music plays.
+const MUSIC_DB: f32 = -18.0;
+/// Tracks and their average level in dB, so they can all play equally loud (the 1925 records are very quiet).
+const RACE_MUSIC: [(&str, f32); 11] = [
+    ("hillbilly_swing", -16.7),
+    ("guts_and_bourbon", -10.4),
+    ("river_valley_breakdown", -13.4),
+    ("corncob", -14.8),
+    ("fireflies_and_stardust", -15.1),
+    ("hyperfun", -24.6),
+    ("still_pickin", -16.5),
+    ("bama_country", -19.3),
+    ("cripple_creek", -42.1),
+    ("dixie_division", -34.4),
+    ("sour_wood_mountains", -41.1),
+];
+const MENU_MUSIC: [(&str, f32); 5] = [("drankin_song", -17.8), ("cattails", -16.2), ("bama_country", -19.3), ("still_pickin", -16.5), ("sour_wood_mountains", -41.1)];
+
 impl FromWorld for Sounds {
+
     fn from_world(world: &mut World) -> Self {
-        // the music records stream from assets/music (loaded before the synthesized sounds borrow the store)
-        let records: Vec<Handle<AudioSource>> = {
-            let server = world.resource::<AssetServer>();
-            ["music/cripple_creek.mp3", "music/sour_wood_mountains.mp3", "music/dixie_division.mp3"].iter().map(|p| server.load(*p)).collect()
-        };
+        // music and recorded effects (loaded before the synthesized sounds borrow the store)
+        let server = world.resource::<AssetServer>().clone();
+        let records = |names: &[(&str, f32)]| names.iter().map(|(n, db)| (server.load(format!("music/{n}.mp3")), 10f32.powf((MUSIC_DB - db) / 20.0))).collect::<Vec<(Handle<AudioSource>, f32)>>();
+        let sfx = |n: &str| server.load(format!("sfx/{n}.wav"));
+        let some = |n: &str, k: usize| (0..k).map(|i| sfx(&format!("{n}{i}"))).collect::<Vec<Handle<AudioSource>>>();
         let rivals: Vec<Handle<AudioSource>> = (0..crate::data::RIVAL_PHRASES.len()).map(|i| world.resource::<AssetServer>().load(format!("voice/rivals/{i}.wav"))).collect();
         let mut a = world.resource_mut::<Assets<AudioSource>>();
         let mut add = |s: Vec<f32>| a.add(AudioSource { bytes: Arc::from(wav(&s).into_boxed_slice()) });
-        let farts = (0..4).map(|i| add(fart(0.55 + 0.2 * i as f32, 70.0 + 18.0 * i as f32, i))).collect();
+        let farts = some("fart", 3);
         let fart_small = (0..3).map(|i| add(fart(0.18, 110.0 + 30.0 * i as f32, 10 + i))).collect();
         let rocket = add(rocket_roar());
-        let gun = add(gunshot());
-        let boom = add(explosion());
-        let whip = add(whip());
-        let whinny = add(whinny());
+        let gun = some("gun", 2);
+        let boom = some("boom", 3);
+        let whip = sfx("whip");
+        let whinny = some("whinny", 4);
         let clops = (0..4).map(|i| add(clop(i))).collect();
         let whoosh = add(whoosh());
         let buzz = add(buzz());
         let snap = add(snap());
-        let munch = add(munch());
+        let munch = sfx("munch");
         let bling = add(bling());
         let carrot = add(carrot_ready());
         let beep = add(tone(660.0, 0.18));
         let go = add(tone(990.0, 0.5));
-        let moo = add(moo());
+        let moo = some("moo", 2);
         let screech = add(screech());
-        let bell = add(bell());
-        let cheer = add(cheer());
-        let thud = add(thud());
-        let music_race = add(hoedown(150.0, true, 7));
-        let music_menu = add(hoedown(112.0, false, 3));
+        let bell = sfx("bell");
+        let cheer = sfx("cheer");
+        let thud = sfx("fall");
         let mut voice = HashMap::new();
         let mut taunts = vec![];
         for (name, bytes) in [
@@ -196,9 +216,12 @@ impl FromWorld for Sounds {
             bell,
             cheer,
             thud,
-            music_race,
-            music_menu,
-            records,
+            race_music: records(&RACE_MUSIC),
+            menu_music: records(&MENU_MUSIC),
+            scream: some("scream", 4),
+            ricochet: sfx("ricochet"),
+            yip: sfx("yip"),
+            bray: sfx("bray"),
             voice,
             taunts,
             rivals,
@@ -263,33 +286,26 @@ fn toggle_mute(
     }
 }
 
-fn music(
-    mut commands: Commands,
-    state: Res<State<GameState>>,
-    sounds: Res<Sounds>,
-    playing: Query<Entity, With<MusicPlayer>>,
-    mut last: Local<Option<bool>>,
-) {
+/// One record after another, shuffled, never the same one twice running.
+fn music(mut commands: Commands, state: Res<State<GameState>>, sounds: Res<Sounds>, playing: Query<Entity, With<MusicPlayer>>, mut last: Local<(Option<bool>, Option<AssetId<AudioSource>>)>) {
     let is_race = *state.get() == GameState::Race;
-    if *last == Some(is_race) {
-        return;
-    }
-    *last = Some(is_race);
-    for e in &playing {
-        commands.entity(e).despawn();
-    }
-    // the old 78s if they're there (a random one each race; Sour Wood Mountains in the menus),
-    // otherwise the synthesized hoedown
-    let track = if sounds.records.is_empty() {
-        if is_race { sounds.music_race.clone() } else { sounds.music_menu.clone() }
-    } else if is_race {
-        rnd(&sounds.records)
+    if last.0 == Some(is_race) {
+        // (the player entity goes away when its record ends)
+        if !playing.is_empty() {
+            return;
+        }
     } else {
-        sounds.records[1.min(sounds.records.len() - 1)].clone()
-    };
+        for e in &playing {
+            commands.entity(e).despawn();
+        }
+    }
+    last.0 = Some(is_race);
+    let fresh: Vec<_> = if is_race { &sounds.race_music } else { &sounds.menu_music }.iter().filter(|(h, _)| Some(h.id()) != last.1).cloned().collect();
+    let (track, gain) = rnd(&fresh);
+    last.1 = Some(track.id());
     commands.spawn((
         AudioPlayer::new(track),
-        PlaybackSettings { mode: PlaybackMode::Loop, volume: Volume::Linear(if is_race { 0.45 } else { 0.5 }), ..default() },
+        PlaybackSettings { mode: PlaybackMode::Despawn, volume: Volume::Linear(gain), ..default() },
         MusicPlayer,
     ));
 }
@@ -304,6 +320,7 @@ struct Snap {
     rocket_t: f32,
     buffalo_t: f32,
     flies_t: f32,
+    mule_t: f32,
     pad_t: f32,
     kick_anim: f32,
     gas: f32,
@@ -317,6 +334,7 @@ struct Snap {
 struct RaceAudioState {
     snaps: HashMap<Entity, Snap>,
     last_count: i32,
+    last_out: i32,
     started: bool,
     clop_step: i64,
     nitro_t: f32,
@@ -367,8 +385,18 @@ fn race_sounds(
     } else if !st.started {
         st.started = true;
         play(&mut commands, &sounds.go, 0.6, 1.0);
-        play(&mut commands, &sounds.whinny, 0.5, 1.0);
+        play(&mut commands, &sounds.yip, 0.6, 1.0);
+        play(&mut commands, &rnd(&sounds.whinny), 0.5, 1.0);
         announce(&mut commands, "go", true, &mut ann);
+    }
+
+    // elimination round: the last five seconds tick down out loud
+    let out = race.elim_t.ceil() as i32;
+    if race.eliminator && race.started && race.finish_timer.is_none() && out != st.last_out {
+        st.last_out = out;
+        if (1..=5).contains(&out) {
+            play(&mut commands, &sounds.beep, 0.45, 1.3);
+        }
     }
 
     let player = horses.iter().find(|(_, h, _)| h.is_player).map(|(e, h, a)| (e, h.pos, h.place, a.phase, h.speed));
@@ -389,6 +417,7 @@ fn race_sounds(
             rocket_t: h.rocket_t,
             buffalo_t: h.buffalo_t,
             flies_t: h.flies_t,
+            mule_t: h.mule_t,
             pad_t: h.pad_t,
             kick_anim: h.kick_anim,
             gas: h.gas,
@@ -403,14 +432,17 @@ fn race_sounds(
         if cur.spur_t > prev.spur_t + 0.5 {
             play(&mut commands, &sounds.whip, 0.6 * att, rng.gen_range(0.9..1.1));
             if is_p || rng.gen_bool(0.3) {
-                play(&mut commands, &sounds.whinny, 0.45 * att, pitch * rng.gen_range(0.9..1.15));
+                play(&mut commands, &rnd(&sounds.whinny), 0.45 * att, pitch * rng.gen_range(0.9..1.15));
             }
         }
         if cur.fart_t > prev.fart_t + 0.5 {
             play(&mut commands, &rnd(&sounds.farts), 0.9 * att, rng.gen_range(0.8..1.2));
         }
         if cur.gun_cd > prev.gun_cd + 1.0 {
-            play(&mut commands, &sounds.gun, 0.85 * att.max(if d < 150.0 { 0.25 } else { 0.0 }), rng.gen_range(0.9..1.1));
+            play(&mut commands, &rnd(&sounds.gun), 0.85 * att.max(if d < 150.0 { 0.25 } else { 0.0 }), rng.gen_range(0.9..1.1));
+            if rng.gen_bool(0.4) {
+                play(&mut commands, &sounds.ricochet, 0.4 * att, rng.gen_range(0.9..1.2));
+            }
             if is_p && rng.gen_bool(0.35) {
                 announce(&mut commands, "shot", false, &mut ann);
             }
@@ -419,8 +451,10 @@ fn race_sounds(
             play(&mut commands, &sounds.thud, 0.6 * att, rng.gen_range(0.85..1.1));
         }
         if cur.fall_t > 0.0 && prev.fall_t <= 0.0 {
+            // the Wilhelm scream, obviously
+            play(&mut commands, &rnd(&sounds.scream), 0.7 * att, rng.gen_range(0.95..1.08));
             play(&mut commands, &sounds.thud, 0.9 * att, 0.7);
-            play(&mut commands, &sounds.whinny, 0.6 * att, pitch * 0.7);
+            play(&mut commands, &rnd(&sounds.whinny), 0.6 * att, pitch * 0.7);
             if is_p || rng.gen_bool(0.25) {
                 announce(&mut commands, if rng.gen_bool(0.5) { "fall1" } else { "fall2" }, is_p, &mut ann);
             }
@@ -434,7 +468,7 @@ fn race_sounds(
         if cur.buffalo_t > prev.buffalo_t + 0.5 {
             // (the T-Rex and the train make their own noise: foley.rs)
             if !matches!(h.stats.form, crate::data::FORM_TREX | crate::data::FORM_TRAIN) {
-                play(&mut commands, &sounds.moo, 1.0 * att.max(0.3), if h.stats.form == crate::data::FORM_MOOSE { 1.35 } else { 1.0 });
+                play(&mut commands, &rnd(&sounds.moo), 1.0 * att.max(0.3), if h.stats.form == crate::data::FORM_MOOSE { 1.35 } else { 1.0 });
             }
             if h.stats.form == crate::data::FORM_BUFFALO {
                 announce(&mut commands, "buffalo", is_p, &mut ann);
@@ -442,6 +476,9 @@ fn race_sounds(
         }
         if cur.kick_anim > prev.kick_anim + 0.5 && (is_p || d < 40.0) {
             announce(&mut commands, "kick", true, &mut ann);
+        }
+        if cur.mule_t > prev.mule_t + 0.5 && (is_p || rng.gen_bool(0.25)) {
+            play(&mut commands, &sounds.bray, 0.7 * att, rng.gen_range(0.9..1.15));
         }
         if is_p && cur.flies_t > prev.flies_t + 0.5 {
             announce(&mut commands, "flies", false, &mut ann);
@@ -497,7 +534,7 @@ fn race_sounds(
         let att = (1.0 - d / 120.0).clamp(0.15, 1.0);
         match kind {
             Sfx::Boom => {
-                play(&mut commands, &sounds.boom, 1.0 * att, rng.gen_range(0.9..1.1));
+                play(&mut commands, &rnd(&sounds.boom), 1.0 * att, rng.gen_range(0.9..1.1));
                 play(&mut commands, &rnd(&sounds.farts), 0.8 * att, 0.6);
                 if d < 60.0 && rng.gen_bool(0.5) {
                     announce(&mut commands, "poop", false, &mut ann);
@@ -689,63 +726,6 @@ fn rocket_roar() -> Vec<f32> {
     a
 }
 
-fn gunshot() -> Vec<f32> {
-    let mut s = buf(0.7);
-    let mut n = Noise(77);
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        *x = n.next() * (-t * 22.0).exp() + (TAU * 55.0 * t).sin() * (-t * 9.0).exp() * 0.8;
-    }
-    lowpass(&mut s, 0.45);
-    normalize(&mut s, 1.0);
-    s
-}
-
-fn explosion() -> Vec<f32> {
-    let mut s = buf(1.6);
-    let mut n = Noise(31337);
-    let mut b = 0.0;
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        b = (b + n.next() * 0.12) * 0.985;
-        *x = (b * 3.0 + n.next() * 0.3 * (-t * 8.0).exp()) * (-t * 2.6).exp() + (TAU * 38.0 * t).sin() * (-t * 3.0).exp() * 0.7;
-    }
-    lowpass(&mut s, 0.3);
-    normalize(&mut s, 1.0);
-    s
-}
-
-fn whip() -> Vec<f32> {
-    let mut s = buf(0.18);
-    let mut n = Noise(5);
-    let mut prev = 0.0;
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        let v = n.next();
-        *x = (v - prev) * (-t * 40.0).exp() * (t * 900.0).min(1.0);
-        prev = v;
-    }
-    normalize(&mut s, 0.9);
-    s
-}
-
-fn whinny() -> Vec<f32> {
-    let mut s = buf(1.0);
-    let mut ph = 0.0;
-    let l = s.len();
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        let k = i as f32 / l as f32;
-        let f = (950.0 - 450.0 * k) * (1.0 + 0.06 * (TAU * 17.0 * t).sin());
-        ph += TAU * f / SR as f32;
-        let env = (t * 20.0).min(1.0) * (1.0 - k).powf(1.3) * (0.6 + 0.4 * (TAU * 9.0 * t).sin().abs());
-        *x = (ph.sin() + 0.5 * (2.0 * ph).sin() + 0.25 * (3.0 * ph).sin()) * env;
-    }
-    lowpass(&mut s, 0.5);
-    normalize(&mut s, 0.7);
-    s
-}
-
 fn clop(v: u32) -> Vec<f32> {
     let mut s = buf(0.09);
     let mut n = Noise(100 + v);
@@ -803,19 +783,6 @@ fn snap() -> Vec<f32> {
     s
 }
 
-fn munch() -> Vec<f32> {
-    let mut s = buf(0.45);
-    let mut n = Noise(21);
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        let bite = (t * 7.0).fract();
-        *x = n.next() * (-bite * 18.0).exp();
-    }
-    lowpass(&mut s, 0.35);
-    normalize(&mut s, 0.7);
-    s
-}
-
 fn bling() -> Vec<f32> {
     let mut s = buf(0.45);
     for (i, x) in s.iter_mut().enumerate() {
@@ -865,24 +832,6 @@ fn tone(f: f32, len: f32) -> Vec<f32> {
     s
 }
 
-fn moo() -> Vec<f32> {
-    let mut s = buf(1.4);
-    let mut ph = 0.0f32;
-    let mut n = Noise(66);
-    let l = s.len();
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        let k = i as f32 / l as f32;
-        let f = 95.0 - 30.0 * k + 6.0 * (TAU * 4.0 * t).sin();
-        ph = (ph + f / SR as f32).fract();
-        let env = (t * 6.0).min(1.0) * (1.0 - k).powf(0.6);
-        *x = ((ph * 2.0 - 1.0) + n.next() * 0.25) * env;
-    }
-    lowpass(&mut s, 0.12);
-    normalize(&mut s, 1.0);
-    s
-}
-
 fn screech() -> Vec<f32> {
     let mut s = buf(0.5);
     let mut n = Noise(8);
@@ -895,160 +844,7 @@ fn screech() -> Vec<f32> {
     s
 }
 
-fn bell() -> Vec<f32> {
-    let mut s = buf(1.4);
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        *x = ((TAU * 523.0 * t).sin() + 0.6 * (TAU * 1307.0 * t).sin() + 0.3 * (TAU * 2090.0 * t).sin()) * (-t * 3.0).exp();
-    }
-    normalize(&mut s, 0.6);
-    s
-}
-
-fn cheer() -> Vec<f32> {
-    let mut s = buf(2.5);
-    let mut n = Noise(2024);
-    let mut y = 0.0;
-    let l = s.len();
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        let k = i as f32 / l as f32;
-        y += 0.15 * (n.next() - y);
-        let crowd = 0.7 + 0.3 * (TAU * 2.7 * t).sin() * (TAU * 4.1 * t).sin();
-        *x = y * crowd * (k * 8.0).min(1.0) * (1.0 - k).powf(0.8);
-    }
-    normalize(&mut s, 0.8);
-    s
-}
-
-fn thud() -> Vec<f32> {
-    let mut s = buf(0.35);
-    let mut n = Noise(3);
-    for (i, x) in s.iter_mut().enumerate() {
-        let t = t_of(i);
-        *x = (TAU * (90.0 - 60.0 * t) * t).sin() * (-t * 12.0).exp() + n.next() * 0.4 * (-t * 40.0).exp();
-    }
-    lowpass(&mut s, 0.3);
-    normalize(&mut s, 0.9);
-    s
-}
-
-/// Karplus–Strong plucked string mixed into `out` at `start` seconds.
-fn pluck(out: &mut [f32], start: f32, freq: f32, len: f32, amp: f32, bright: f32, seed: u32) {
-    let p = ((SR as f32 / freq) as usize).max(2);
-    let mut n = Noise(seed.wrapping_mul(2654435761).max(1));
-    let mut ring: Vec<f32> = (0..p).map(|_| n.next()).collect();
-    lowpass(&mut ring, bright);
-    let s0 = (start * SR as f32) as usize;
-    let count = (len * SR as f32) as usize;
-    let mut idx = 0;
-    for j in 0..count {
-        let o = s0 + j;
-        if o >= out.len() {
-            break;
-        }
-        let a = ring[idx];
-        let b = ring[(idx + 1) % p];
-        ring[idx] = 0.497 * (a + b);
-        out[o] += a * amp;
-        idx = (idx + 1) % p;
-    }
-}
-
-fn midi(n: f32) -> f32 {
-    440.0 * 2f32.powf((n - 69.0) / 12.0)
-}
-
 const MAJOR: [f32; 7] = [0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0];
-
-/// Move `n` by `steps` degrees of the major scale on `key` (n is snapped onto the scale first).
-fn scale_step(n: f32, key: f32, steps: i32) -> f32 {
-    let rel = n - key;
-    let oct = (rel / 12.0).floor();
-    let pc = rel - oct * 12.0;
-    let deg = MAJOR.iter().enumerate().min_by(|a, b| (a.1 - pc).abs().partial_cmp(&(b.1 - pc).abs()).unwrap()).unwrap().0 as i32;
-    let d = deg + oct as i32 * 7 + steps;
-    key + d.div_euclid(7) as f32 * 12.0 + MAJOR[d.rem_euclid(7) as usize]
-}
-
-fn chord_tones(root: f32, minor: bool) -> [f32; 3] {
-    [root, root + if minor { 3.0 } else { 4.0 }, root + 7.0]
-}
-
-/// Nearest tone of the chord (any octave) to `n`.
-fn nearest_chord_tone(n: f32, ch: [f32; 3]) -> f32 {
-    let mut best = ch[0];
-    for k in -2..=3 {
-        for c in ch {
-            let v = c + 12.0 * k as f32;
-            if (v - n).abs() < (best - n).abs() {
-                best = v;
-            }
-        }
-    }
-    best
-}
-
-/// Short noise burst (washboard, hi-hat, clap). `bright` takes the difference of samples (thin, hissy).
-fn noise_hit(out: &mut [f32], t: f32, len: f32, amp: f32, decay: f32, bright: bool, n: &mut Noise) {
-    let s0 = (t * SR as f32) as usize;
-    let mut prev = 0.0;
-    for j in 0..(len * SR as f32) as usize {
-        if s0 + j >= out.len() {
-            break;
-        }
-        let x = n.next();
-        let v = if bright { x - prev } else { x };
-        prev = x;
-        out[s0 + j] += v * amp * (-(j as f32) / SR as f32 * decay).exp();
-    }
-}
-
-fn kick(out: &mut [f32], t: f32, amp: f32) {
-    let s0 = (t * SR as f32) as usize;
-    let mut ph = 0.0f32;
-    for j in 0..(0.3 * SR as f32) as usize {
-        if s0 + j >= out.len() {
-            break;
-        }
-        let tt = j as f32 / SR as f32;
-        ph += (45.0 + 90.0 * (-tt * 30.0).exp()) / SR as f32;
-        out[s0 + j] += (TAU * ph).sin() * amp * (-tt * 9.0).exp();
-    }
-}
-
-fn snare(out: &mut [f32], t: f32, amp: f32, n: &mut Noise) {
-    let s0 = (t * SR as f32) as usize;
-    for j in 0..(0.18 * SR as f32) as usize {
-        if s0 + j >= out.len() {
-            break;
-        }
-        let tt = j as f32 / SR as f32;
-        out[s0 + j] += amp * ((TAU * 185.0 * tt).sin() * 0.6 * (-tt * 30.0).exp() + n.next() * 0.7 * (-tt * 16.0).exp());
-    }
-}
-
-/// Bowed fiddle note: two slightly detuned saws, scooped attack, delayed vibrato.
-fn fiddle_note(out: &mut [f32], t: f32, dur: f32, note: f32, amp: f32) {
-    let f = midi(note);
-    let s0 = (t * SR as f32) as usize;
-    let len = (dur * SR as f32) as usize;
-    let (mut p1, mut p2) = (0.0f32, 0.3f32);
-    for j in 0..len {
-        if s0 + j >= out.len() {
-            break;
-        }
-        let tt = j as f32 / SR as f32;
-        let scoop = -0.4 * (1.0 - (tt * 25.0).min(1.0)); // slide up into the note
-        let vib = 0.011 * (TAU * 5.6 * tt).sin() * ((tt - 0.12) * 5.0).clamp(0.0, 1.0);
-        let fr = f * 2f32.powf(scoop / 12.0) * (1.0 + vib);
-        p1 = (p1 + fr / SR as f32).fract();
-        p2 = (p2 + fr * 1.004 / SR as f32).fract();
-        let k = j as f32 / len as f32;
-        let env = (tt * 30.0).min(1.0) * if k > 0.85 { (1.0 - k) / 0.15 } else { 1.0 } * (1.0 + 0.15 * (TAU * 3.0 * tt).sin());
-        out[s0 + j] += (p1 * 2.0 - 1.0 + p2 * 2.0 - 1.0) * 0.5 * amp * env;
-    }
-}
 
 struct Section {
     /// (root midi, minor) per bar, before the key shift
@@ -1057,221 +853,6 @@ struct Section {
     key: f32,
     /// 0 = intro (banjo + washboard), 1 = verse, 2 = bridge, 3 = breakdown, 4 = all-in finale
     kind: u8,
-}
-
-/// Hoedown in G with an arrangement: banjo intro, A tune, minor-ish B part, a stomp-and-clap breakdown,
-/// then the A tune again a step higher with everything in. Banjo rolls change per section, the bass walks
-/// into chord changes, drums (kick/snare/washboard hat), guitar strums, and a fiddle tune built from
-/// call-and-response phrases with a harmony line in the finale.
-fn hoedown(bpm: f32, fiddle: bool, seed: u32) -> Vec<f32> {
-    const G: f32 = 55.0;
-    const C: f32 = 60.0;
-    const D: f32 = 62.0;
-    const E: f32 = 52.0;
-    const A: f32 = 57.0;
-    const INTRO: &[(f32, bool)] = &[(G, false), (G, false), (D, false), (G, false)];
-    const VERSE: &[(f32, bool)] = &[
-        (G, false), (G, false), (C, false), (G, false), (G, false), (G, false), (D, false), (D, false),
-        (G, false), (G, false), (C, false), (G, false), (D, false), (D, false), (G, false), (G, false),
-    ];
-    const BRIDGE: &[(f32, bool)] = &[
-        (E, true), (E, true), (C, false), (C, false), (G, false), (G, false), (D, false), (D, false),
-        (E, true), (E, true), (C, false), (C, false), (A, true), (D, false), (G, false), (G, false),
-    ];
-    const BREAK: &[(f32, bool)] = &[(C, false), (C, false), (G, false), (G, false), (D, false), (D, false), (G, false), (D, false)];
-    let sections: Vec<Section> = if fiddle {
-        vec![
-            Section { prog: INTRO, key: 0.0, kind: 0 },
-            Section { prog: VERSE, key: 0.0, kind: 1 },
-            Section { prog: BRIDGE, key: 0.0, kind: 2 },
-            Section { prog: VERSE, key: 0.0, kind: 1 },
-            Section { prog: BREAK, key: 0.0, kind: 3 },
-            Section { prog: VERSE, key: 2.0, kind: 4 },
-        ]
-    } else {
-        vec![
-            Section { prog: INTRO, key: 0.0, kind: 0 },
-            Section { prog: VERSE, key: 0.0, kind: 1 },
-            Section { prog: BRIDGE, key: 0.0, kind: 2 },
-            Section { prog: BREAK, key: 0.0, kind: 3 },
-        ]
-    };
-    let beat = 60.0 / bpm;
-    let eighth = beat / 2.0;
-    let bar_len = 4.0 * beat;
-    let n_bars: usize = sections.iter().map(|s| s.prog.len()).sum();
-    let mut out = vec![0.0; (n_bars as f32 * bar_len * SR as f32) as usize];
-    let mut rn = Noise(seed * 1013 + 7);
-    let rolls: [[usize; 8]; 3] = [
-        [0, 2, 4, 0, 2, 4, 0, 3], // forward roll
-        [3, 2, 0, 3, 2, 0, 3, 2], // backward roll
-        [0, 4, 1, 4, 2, 4, 1, 4], // alternating thumb
-    ];
-    // fiddle phrase rhythms (in eighths, each sums to 16 = two bars)
-    let rhythms: [&[usize]; 4] = [
-        &[1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2, 2],
-        &[2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 2],
-        &[1, 1, 2, 1, 1, 2, 1, 1, 1, 1, 4],
-        &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2],
-    ];
-    let steps = [-2, -1, -1, 1, 1, 2, 0, 3, -3, 1, -1];
-    let mut note = 74.0f32;
-    let mut bar_i = 0usize;
-    for sec in &sections {
-        let key = G + sec.key;
-        let nb = sec.prog.len();
-        // fiddle phrases for this section: pairs share rhythm + contour (call and response)
-        let mut contour: Vec<i32> = vec![];
-        let mut rhythm: &[usize] = rhythms[0];
-        for b in 0..nb {
-            let (r0, minor) = sec.prog[b];
-            let root = r0 + sec.key;
-            let ch = chord_tones(root, minor);
-            let next_root = sec.prog.get(b + 1).map(|p| p.0 + sec.key).unwrap_or(root);
-            let bar_t = (bar_i + b) as f32 * bar_len;
-            let k = sec.kind;
-            let fill = b % 4 == 3; // last bar of each 4-bar phrase
-
-            // ---- banjo
-            if k != 3 {
-                let roll = &rolls[match k { 2 => 1, 4 => (b / 2) % 3, _ => (b / 4) % 2 * 2 }];
-                let tones = [root, ch[1], ch[2], root + 12.0, key + 24.0];
-                let amp = if k == 0 { 0.4 } else { 0.28 };
-                for e in 0..8 {
-                    let t = bar_t + e as f32 * eighth;
-                    let mut n = tones[roll[e]] + 12.0;
-                    // hammer-on now and then: start a step low and snap up
-                    if e == 2 && rn.next() > 0.3 {
-                        pluck(&mut out, t, midi(scale_step(n, key, -1)), 0.06, amp * 0.8, 0.6, (bar_i * 8 + e) as u32 + seed + 77);
-                        n = scale_step(n, key, 0);
-                        pluck(&mut out, t + 0.06, midi(n), 0.6, amp, 0.6, (bar_i * 8 + e) as u32 + seed);
-                        continue;
-                    }
-                    pluck(&mut out, t, midi(n), 0.7, amp, 0.6, ((bar_i + b) * 8 + e) as u32 + seed);
-                }
-            }
-
-            // ---- bass: boom-chick, walking into chord changes
-            for q in 0..4 {
-                let t = bar_t + q as f32 * beat;
-                let n = if q == 3 && next_root != root {
-                    scale_step(next_root - 12.0, key, if next_root > root { -1 } else { 1 })
-                } else if k == 3 && q % 2 == 1 {
-                    continue; // breakdown: half-time bass
-                } else if q % 2 == 0 {
-                    root - 12.0
-                } else {
-                    root - 5.0 // the fifth, below the root
-                };
-                pluck(&mut out, t, midi(n), beat * 1.1, 0.55, 0.25, 500 + ((bar_i + b) * 4 + q) as u32);
-            }
-
-            // ---- guitar strums on 2 and 4 (and the "and" of 4) in the bridge and finale
-            if k == 2 || k == 4 || (k == 1 && !fiddle) {
-                for (hit, amp) in [(1.0, 0.13), (3.0, 0.13), (3.5, 0.08)] {
-                    let t = bar_t + hit * beat;
-                    for (i, tn) in [ch[0], ch[1], ch[2], ch[0] + 12.0].iter().enumerate() {
-                        pluck(&mut out, t + i as f32 * 0.012, midi(tn + 12.0), 0.35, amp, 0.45, 900 + ((bar_i + b) * 16 + i) as u32);
-                    }
-                }
-            }
-
-            // ---- percussion
-            for e in 0..8 {
-                let t = bar_t + e as f32 * eighth;
-                match k {
-                    0 => {
-                        if e % 2 == 1 {
-                            noise_hit(&mut out, t, 0.05, 0.16, 60.0, false, &mut rn);
-                        }
-                    }
-                    3 => {
-                        // stomp-clap: kick on 1 & 3, clap (three quick bursts) on 2 & 4
-                        if e % 4 == 0 {
-                            kick(&mut out, t, 0.9);
-                        }
-                        if e % 4 == 2 {
-                            for d in 0..3 {
-                                noise_hit(&mut out, t + d as f32 * 0.011, 0.04, 0.22, 45.0, true, &mut rn);
-                            }
-                        }
-                    }
-                    _ => {
-                        if !fiddle {
-                            if e % 2 == 1 {
-                                noise_hit(&mut out, t, 0.05, 0.14, 60.0, false, &mut rn);
-                            }
-                            continue;
-                        }
-                        let full = k == 4 || k == 2;
-                        if e % 4 == 0 {
-                            kick(&mut out, t, if full { 0.85 } else { 0.6 });
-                        }
-                        if e % 4 == 2 {
-                            snare(&mut out, t, if full { 0.32 } else { 0.2 }, &mut rn);
-                        }
-                        // washboard hat on every eighth, accented on the off-beat
-                        noise_hit(&mut out, t, 0.04, if e % 2 == 1 { 0.16 } else { 0.07 }, 70.0, true, &mut rn);
-                        // snare roll fill at the end of each 8-bar half
-                        if b % 8 == 7 && e >= 6 {
-                            for d in 0..2 {
-                                snare(&mut out, t + d as f32 * eighth / 2.0, 0.16, &mut rn);
-                            }
-                        }
-                    }
-                }
-            }
-            if fill && k == 4 && b % 8 == 7 {
-                kick(&mut out, bar_t + 3.5 * beat, 0.7);
-            }
-
-            // ---- fiddle
-            if fiddle && k != 0 {
-                if b % 2 == 0 {
-                    let phrase = b / 2;
-                    if phrase % 2 == 0 {
-                        // new call: fresh rhythm and contour
-                        rhythm = if k == 3 { &[4, 4, 4, 4] } else { rhythms[((rn.next() * 0.5 + 0.5) * 3.99) as usize] };
-                        contour = rhythm.iter().map(|_| steps[((rn.next() * 0.5 + 0.5) * (steps.len() as f32 - 0.01)) as usize]).collect();
-                    }
-                    // play the two bars of this phrase (the response reuses the call's rhythm + contour on the new chords)
-                    let mut slot = 0usize;
-                    for (ni, &dur) in rhythm.iter().enumerate() {
-                        let bb = (b + slot / 8).min(nb - 1);
-                        let (cr, cm) = sec.prog[bb];
-                        let cch = chord_tones(cr + sec.key, cm);
-                        note = scale_step(note, key, contour[ni]);
-                        if slot % 2 == 0 {
-                            note = nearest_chord_tone(note, cch); // land on chord tones on the beat
-                        }
-                        while note > 86.0 {
-                            note -= 12.0;
-                        }
-                        while note < 67.0 {
-                            note += 12.0;
-                        }
-                        // the last note of a response resolves to the root
-                        if phrase % 2 == 1 && ni + 1 == rhythm.len() {
-                            note = nearest_chord_tone(note, [cr + sec.key; 3]);
-                        }
-                        let t = bar_t + slot as f32 * eighth;
-                        let d = dur as f32 * eighth * 0.97;
-                        let amp = if k == 3 { 0.05 } else { 0.075 };
-                        fiddle_note(&mut out, t, d, note, amp);
-                        if k == 4 {
-                            // harmony a third below
-                            fiddle_note(&mut out, t, d, scale_step(note, key, -2), amp * 0.55);
-                        }
-                        slot += dur;
-                    }
-                }
-            }
-        }
-        bar_i += nb;
-    }
-    lowpass(&mut out, 0.6);
-    normalize(&mut out, 0.85);
-    out
 }
 
 /// Rivals say their catchphrase, each in their own voice: whenever they use an item near you, and (the few

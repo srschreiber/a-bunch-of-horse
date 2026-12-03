@@ -14,7 +14,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, load_fonts)
             .add_systems(OnEnter(GameState::Race), (spawn_hud, spawn_points))
-            .add_systems(Update, (update_hud, update_spurs, update_points, hud_widgets, crosshair, flies_blur, minimap).run_if(in_state(GameState::Race)))
+            .add_systems(Update, (update_hud, update_spurs, update_points, (hud_widgets, elim_banner, bag_slot), crosshair, flies_blur, minimap).run_if(in_state(GameState::Race)))
             .add_systems(OnExit(GameState::Race), clear_blur);
     }
 }
@@ -250,15 +250,37 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                     c.spawn((tx(d, "", 22.0, Color::srgba(1.0, 0.95, 0.85, 0.85)), HudText::Feed));
                 });
 
+            // ---------------- top-centre: elimination round banner (clock, are you in the cutoff)
+            root.spawn((Node { position_type: PositionType::Absolute, left: Val::Percent(21.0), width: Val::Percent(56.0), top: Val::Px(14.0), justify_content: JustifyContent::Center, ..default() }, Visibility::Hidden, Elim::Root)).with_children(|c| {
+                c.spawn((
+                    Node { width: Val::Px(620.0), flex_direction: FlexDirection::Column, border: UiRect::all(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(8.0)), overflow: Overflow::clip(), ..default() },
+                    BackgroundColor(Color::srgba(0.03, 0.03, 0.05, 0.8)),
+                    BorderColor::all(Color::WHITE),
+                    Elim::Frame,
+                ))
+                .with_children(|b| {
+                    b.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(18.0), padding: UiRect::axes(Val::Px(18.0), Val::Px(2.0)), ..default() }).with_children(|r| {
+                        r.spawn((Node { width: Val::Px(84.0), justify_content: JustifyContent::Center, ..default() },)).with_children(|n| {
+                            n.spawn((tx(d, "15", 84.0, Color::WHITE), Elim::Clock));
+                        });
+                        r.spawn(Node { flex_direction: FlexDirection::Column, ..default() }).with_children(|t| {
+                            t.spawn((tx(d, "", 21.0, Color::srgba(1.0, 1.0, 1.0, 0.75)), Elim::Head));
+                            t.spawn((tx(d, "", 38.0, Color::WHITE), Elim::Status));
+                        });
+                    });
+                    b.spawn((Node { width: Val::Percent(100.0), height: Val::Px(7.0), ..default() }, BackgroundColor(Color::WHITE), Elim::Bar));
+                });
+            });
+
             // ---------------- centre: callout
             // centre column only: clear of the place/lap block (left) and the standings (right); long lines wrap
-            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Percent(21.0), width: Val::Percent(56.0), top: Val::Percent(20.0), justify_content: JustifyContent::Center, ..default() })
+            root.spawn((Node { position_type: PositionType::Absolute, left: Val::Percent(21.0), width: Val::Percent(56.0), top: Val::Percent(20.0), justify_content: JustifyContent::Center, ..default() }, BelowBanner(20.0)))
                 .with_children(|c| {
                     shadowed(c, d, HudText::Callout, "", 60.0, Color::WHITE, Justify::Center);
                 });
 
             // what you just picked up, above the callout
-            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Percent(21.0), width: Val::Percent(56.0), top: Val::Percent(5.5), justify_content: JustifyContent::Center, ..default() })
+            root.spawn((Node { position_type: PositionType::Absolute, left: Val::Percent(21.0), width: Val::Percent(56.0), top: Val::Percent(5.5), justify_content: JustifyContent::Center, ..default() }, BelowBanner(5.5)))
                 .with_children(|c| {
                     c.spawn(icon(&icons, IconSpot::Got, 130.0));
                     if std::env::var("HORSE_ICONS").is_ok() {
@@ -280,8 +302,17 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                         .with_children(|b| {
                             b.spawn(icon(&icons, IconSpot::Slot, 86.0));
                             b.spawn((tx(d, "", 17.0, Color::WHITE), TextLayout::new(Justify::Center, LineBreak::NoWrap), HudText::ItemName));
-                            b.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(-14.0), top: Val::Px(-14.0), ..default() }).with_children(|s| {
-                                s.spawn(icon(&icons, IconSpot::Spare, 50.0));
+                            // saddle bag: the second item, in its own slot (shown once you own bags)
+                            b.spawn((
+                                Node { position_type: PositionType::Absolute, left: Val::Px(-3.0), top: Val::Px(-92.0), width: Val::Px(74.0), height: Val::Px(82.0), border: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::Column, justify_content: JustifyContent::FlexEnd, align_items: AlignItems::Center, border_radius: BorderRadius::all(Val::Px(10.0)), ..default() },
+                                BackgroundColor(PANEL),
+                                BorderColor::all(Color::srgb(0.62, 0.38, 0.18)),
+                                Visibility::Hidden,
+                                BagSlot,
+                            ))
+                            .with_children(|s| {
+                                s.spawn(icon(&icons, IconSpot::Spare, 54.0));
+                                s.spawn(tx(d, "BAG", 16.0, Color::srgba(1.0, 1.0, 1.0, 0.7)));
                             });
                         });
                         it.spawn(tx(d, "ITEM  [E]", 18.0, Color::srgba(1.0, 1.0, 1.0, 0.6)));
@@ -605,6 +636,10 @@ fn update_hud(
     let slot_place = |i: usize| if race.deathmatch { None } else { slot_place(i, order.len(), my_place) };
     let boost_tag = if h.lep_t > 0.0 {
         "LEPRECHAUN!!"
+    } else if h.gold_t > 0.0 {
+        "SOLID GOLD"
+    } else if h.flying() && !race.cloud {
+        "PEGASUS"
     } else if h.drunk_t > 0.0 {
         "MOONSHINE *HIC*"
     } else if h.mule_t > 0.0 {
@@ -640,8 +675,6 @@ fn update_hud(
             HudText::Lap => {
                 if race.deathmatch {
                     "LAST ONE RIDING WINS".to_string()
-                } else if race.eliminator {
-                    format!("LAP {}/{}  OUT IN {:.0}", (h.lap + 1).clamp(1, LAPS), LAPS, race.elim_t.ceil().max(0.0))
                 } else {
                     format!("LAP {}/{}", (h.lap + 1).clamp(1, LAPS), LAPS)
                 }
@@ -699,8 +732,107 @@ fn update_hud(
         }
     }
 }
+
+/// Pieces of the elimination round banner.
+#[derive(Component, Clone, Copy, PartialEq)]
+enum Elim {
+    Root,
+    Frame,
+    Clock,
+    Head,
+    Status,
+    Bar,
+}
+
+#[derive(Component)]
+struct BagSlot;
+
+fn bag_slot(horses: Query<&Horse>, mut q: Query<&mut Visibility, With<BagSlot>>) {
+    let on = horses.iter().any(|h| h.is_player && h.stats.bags);
+    for mut v in &mut q {
+        v.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
+    }
+}
+
+/// Sits under the elimination banner when there is one (its usual top, in %).
+#[derive(Component)]
+struct BelowBanner(f32);
+
+#[allow(clippy::type_complexity)]
+fn elim_banner(
+    time: Res<Time>,
+    race: Res<RaceState>,
+    horses: Query<&Horse>,
+    mut q: Query<(&Elim, &mut Node, Option<&mut Visibility>, Option<&mut Text>, Option<&mut TextColor>, Option<&mut BorderColor>, Option<&mut BackgroundColor>), Without<BelowBanner>>,
+    mut below: Query<(&BelowBanner, &mut Node)>,
+) {
+    let on = race.eliminator && race.finish_timer.is_none();
+    for (b, mut n) in &mut below {
+        let top = Val::Percent(b.0 + if on { 12.5 } else { 0.0 });
+        if n.top != top {
+            n.top = top;
+        }
+    }
+    let me = horses.iter().find(|h| h.is_player);
+    // whoever is still up for elimination, last place first
+    let mut pack: Vec<&Horse> = horses.iter().filter(|h| h.eliminated.is_none() && h.finished.is_none() && !h.doomed).collect();
+    pack.sort_by(|a, b| a.progress.total_cmp(&b.progress));
+    let (green, amber, red) = (Color::srgb(0.35, 0.95, 0.45), Color::srgb(1.0, 0.75, 0.2), Color::srgb(1.0, 0.25, 0.2));
+    let gap = |a: &Horse, b: &Horse| (a.progress - b.progress).abs().round().max(1.0) as i32;
+    let (status, c) = match me {
+        Some(h) if h.eliminated.is_some() => ("YOU'RE OUT".to_string(), red),
+        Some(h) if h.doomed => ("TOO SLOW. BIGFOOT IS COMING".to_string(), red),
+        Some(h) if h.finished.is_some() => ("YOU MADE IT".to_string(), green),
+        Some(_) if !race.started => ("DON'T BE LAST WHEN IT HITS ZERO".to_string(), amber),
+        Some(h) => match pack.iter().position(|o| o.is_player) {
+            Some(0) if pack.len() > 1 => (format!("YOU'RE LAST! PASS {} ({} M)", pack[1].name.to_uppercase(), gap(pack[1], h)), red),
+            Some(1) if pack.len() > 2 => (format!("DANGER: ONLY {} M FROM LAST", gap(h, pack[0])), amber),
+            Some(k) => (format!("SAFE  \u{2022}  {k} BEHIND YOU"), green),
+            None => (String::new(), green),
+        },
+        None => (String::new(), green),
+    };
+    let t = race.elim_t.max(0.0);
+    let pulse = if c == red { 0.55 + 0.45 * (time.elapsed_secs() * 9.0).sin().abs() } else { 1.0 };
+    for (kind, mut node, vis, text, color, border, bg) in &mut q {
+        let mut say = |s: String, c: Color, text: Option<Mut<Text>>, color: Option<Mut<TextColor>>| {
+            if let Some(mut x) = text.filter(|x| x.0 != s) {
+                x.0 = s;
+            }
+            if let Some(mut x) = color {
+                x.0 = c;
+            }
+        };
+        match kind {
+            Elim::Root => {
+                if let Some(mut v) = vis {
+                    *v = if on { Visibility::Inherited } else { Visibility::Hidden };
+                }
+            }
+            Elim::Frame => {
+                if let Some(mut b) = border {
+                    *b = BorderColor::all(c.with_alpha(pulse));
+                }
+                if let Some(mut b) = bg {
+                    b.0 = if c == red { Color::srgba(0.35 * pulse, 0.02, 0.02, 0.85) } else { Color::srgba(0.03, 0.03, 0.05, 0.8) };
+                }
+            }
+            Elim::Clock => say(format!("{:.0}", t.ceil()), if t < 5.0 { red } else { Color::WHITE }, text, color),
+            Elim::Head => say(format!("ELIMINATION ROUND  \u{2022}  {} LEFT", race.alive), Color::srgba(1.0, 1.0, 1.0, 0.75), text, color),
+            Elim::Status => say(status.clone(), c, text, color),
+            Elim::Bar => {
+                node.width = Val::Percent(100.0 * t / crate::race::ELIM_EVERY);
+                if let Some(mut b) = bg {
+                    b.0 = c;
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn hud_widgets(
+
     time: Res<Time>,
     race: Res<RaceState>,
     horses: Query<&Horse>,

@@ -5,7 +5,7 @@ use std::f32::consts::PI;
 
 use bevy::prelude::*;
 
-use crate::data::{Breed, RiderLook};
+use crate::data::{Breed, RiderLook, RIG, RIG_CATCHER, RIG_PIPES, RIG_SPOILER, RIG_WHEELS};
 
 #[derive(Resource)]
 pub struct ModelAssets {
@@ -16,6 +16,9 @@ pub struct ModelAssets {
     /// Unit capsule: radius 0.5, total height 2 (scale y by height/2).
     pub capsule: Handle<Mesh>,
     pub rock: Handle<Mesh>,
+    /// Draped over a horse's back (a saddle blanket), and a plain strap the same shape.
+    pub blanket: Handle<Mesh>,
+    pub strap: Handle<Mesh>,
 }
 
 impl FromWorld for ModelAssets {
@@ -28,7 +31,57 @@ impl FromWorld for ModelAssets {
             cyl: meshes.add(Cylinder::new(0.5, 1.0)),
             capsule: meshes.add(Capsule3d::new(0.5, 1.0).mesh().rings(4).latitudes(16).longitudes(24)),
             rock: meshes.add(Sphere::new(0.5).mesh().ico(1).unwrap()),
+            blanket: meshes.add(drape(1.25, true)),
+            strap: meshes.add(drape(0.16, false)),
         }
+    }
+}
+
+/// A strip of cloth hung over a horse: the middle of its back is the origin, `len` along the spine.
+fn drape(len: f32, stripes: bool) -> Mesh {
+    const ACROSS: usize = 24;
+    let along = if stripes { 40 } else { 1 };
+    let (mut pos, mut nor, mut col, mut idx) = (vec![], vec![], vec![], vec![]);
+    for k in 0..=along {
+        let u = k as f32 / along as f32;
+        // navajo-ish bands, mirrored front to back
+        let band = ((u - 0.5).abs() * 18.0) as usize;
+        let c = match band {
+            _ if !stripes => [1.0, 1.0, 1.0, 1.0],
+            0 | 4 => [0.5, 0.03, 0.03, 1.0],
+            1 | 8 => [0.02, 0.02, 0.03, 1.0],
+            2 | 6 => [0.8, 0.7, 0.5, 1.0],
+            3 | 7 => [0.03, 0.22, 0.28, 1.0],
+            _ => [0.75, 0.3, 0.04, 1.0],
+        };
+        for j in 0..=ACROSS {
+            let a = (j as f32 / ACROSS as f32 * 2.0 - 1.0) * 1.75;
+            let (s, co) = a.sin_cos();
+            pos.push([s * 0.54, (co - 1.0) * 0.56, (u - 0.5) * len]);
+            nor.push(Vec3::new(s, co, 0.0).normalize().to_array());
+            col.push(c);
+        }
+        if k < along {
+            for j in 0..ACROSS as u32 {
+                let i = (k * (ACROSS + 1)) as u32 + j;
+                let n = i + ACROSS as u32 + 1;
+                idx.extend([i, n, i + 1, i + 1, n, n + 1]);
+            }
+        }
+    }
+    Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+        .with_inserted_indices(bevy::mesh::Indices::U32(idx))
+}
+
+/// How high the middle of each breed's back is.
+fn back_height(b: Breed) -> f32 {
+    match b {
+        Breed::Donkey | Breed::Alpaca | Breed::Shiba | Breed::Raptor | Breed::Triceratops | Breed::Seahorse => 2.2,
+        Breed::Deer => 2.38,
+        _ => 2.62,
     }
 }
 
@@ -58,14 +111,21 @@ pub struct HorseAnim {
     pub dead: bool,
     /// 1 while a dancing leprechaun is aboard.
     pub lep: f32,
+    /// Golden Carrot: horse and rider are solid gold.
+    pub gold: bool,
     /// Spur kick: 1 at the jab, decays to 0.
     pub spur: f32,
     /// 0..1: carrot-on-a-stick held out (Shift boost).
     pub carrot: f32,
     /// 0..1: Mule Curse (swaps the body for a donkey).
     pub mule: f32,
-    /// Sponsor Deal level (0 = no logos).
-    pub sponsor: u8,
+    /// Levels of the parts bolted on (RIG_*, 0 = not fitted).
+    pub rig: [u8; RIG],
+    /// What else it's wearing.
+    pub saddle: bool,
+    pub blinders: bool,
+    /// Saddle bags: 0 = none, 1 = empty, 2 = something stashed.
+    pub bags: u8,
     /// How much carrot is left (energy fraction): the carrot on the pole shrinks as you boost.
     pub carrot_len: f32,
     /// 0..1: rearing up on the hind legs (start-line trick).
@@ -102,8 +162,12 @@ pub enum PartKind {
     FormGroup(u8),
     /// Mule Curse body (hidden unless cursed).
     MuleGroup,
-    /// Sponsor logo patch; shown once the Sponsor Deal reaches this level.
-    Sponsor(u8),
+    /// A part bolted on (RIG_*), shown from this level up.
+    Rig(usize, u8),
+    Saddle,
+    Bags,
+    /// Fire out of an exhaust pipe while boosting.
+    PipeFire,
     Leg { off: f32, front: bool },
     Tail,
     Rider,
@@ -497,36 +561,119 @@ pub fn spawn_horse_model(
             b.pivot(m, PartKind::MuleGroup, Transform::from_scale(Vec3::splat(0.9)))
                 .insert((Visibility::Hidden, crate::real::WantsReal { breed: Breed::Donkey, coat: Color::srgb(0.48, 0.44, 0.4), mane: Color::srgb(0.2, 0.18, 0.16), species: Some(crate::real::Species::Donkey) }));
 
-            // ---------------- sponsor patches: "BIG AL'S FEED & SEED" (a horseshoe on a yellow shield)
+            // ---------------- tack: blanket and saddle, saddle bags
             {
-                let patch_bg = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.82, 0.12), perceptual_roughness: 0.5, ..default() });
-                let patch_red = mats.add(StandardMaterial { base_color: Color::srgb(0.75, 0.08, 0.06), perceptual_roughness: 0.5, ..default() });
-                let patch_ink = mats.add(StandardMaterial { base_color: Color::srgb(0.08, 0.05, 0.04), perceptual_roughness: 0.6, ..default() });
-                // (pivot position, rotation, min level): both flanks, then the rump at level 3+
-                for (pos, rot, lvl) in [
-                    (Vec3::new(0.66, 1.78, -0.25), Quat::from_rotation_y(PI / 2.0), 1u8),
-                    (Vec3::new(-0.66, 1.78, -0.25), Quat::from_rotation_y(-PI / 2.0), 1),
-                    (Vec3::new(0.0, 1.95, -1.22 - long), Quat::from_rotation_y(PI) * Quat::from_rotation_x(-0.25), 3),
-                ] {
-                    b.pivot(m, PartKind::Sponsor(lvl), Transform::from_translation(pos).with_rotation(rot)).insert(Visibility::Hidden).with_children(|s| {
-                        // local +Z faces out of the horse; the patch lies in local XY
-                        s.spawn((Mesh3d(a.cube.clone()), MeshMaterial3d(patch_red.clone()), Transform::from_scale(Vec3::new(0.78, 0.5, 0.02))));
-                        s.spawn((Mesh3d(a.cube.clone()), MeshMaterial3d(patch_bg.clone()), Transform::from_xyz(0.0, 0.0, 0.012).with_scale(Vec3::new(0.7, 0.42, 0.02))));
-                        // horseshoe: two legs and a rounded top
-                        for x in [-0.09f32, 0.09] {
-                            s.spawn((Mesh3d(a.cube.clone()), MeshMaterial3d(patch_red.clone()), Transform::from_xyz(x, -0.02, 0.025).with_scale(Vec3::new(0.05, 0.2, 0.02))));
+                let leather = mats.add(StandardMaterial { base_color: Color::srgb(0.36, 0.17, 0.07), perceptual_roughness: 0.45, ..default() });
+                let worn = mats.add(StandardMaterial { base_color: Color::srgb(0.52, 0.29, 0.13), perceptual_roughness: 0.6, ..default() });
+                let wool = mats.add(StandardMaterial { base_color: Color::WHITE, perceptual_roughness: 0.95, cull_mode: None, ..default() });
+                let strap = mats.add(StandardMaterial { base_color: Color::srgb(0.3, 0.14, 0.06), perceptual_roughness: 0.5, cull_mode: None, ..default() });
+                let brass = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.72, 0.28), metallic: 1.0, perceptual_roughness: 0.25, ..default() });
+                let top = back_height(breed);
+                b.pivot(m, PartKind::Saddle, Transform::from_xyz(0.0, top, 0.05)).insert(Visibility::Hidden).with_children(|s| {
+                    b.shape(s, &a.blanket, &wool, Transform::from_xyz(0.0, 0.02, -0.15));
+                    b.ball(s, &leather, tf(0.0, 0.0, 0.1, 0.82, 0.3, 1.1));
+                    // cantle behind the rider, horn in front
+                    b.ball(s, &leather, tf(0.0, 0.2, -0.36, 0.86, 0.62, 0.2).with_rotation(Quat::from_rotation_x(-0.35)));
+                    b.ball(s, &worn, tf(0.0, 0.2, -0.3, 0.7, 0.48, 0.16).with_rotation(Quat::from_rotation_x(-0.35)));
+                    b.shape(s, &a.cyl, &leather, tf(0.0, 0.32, 0.78, 0.13, 0.5, 0.13).with_rotation(Quat::from_rotation_x(0.3)));
+                    b.ball(s, &worn, tf(0.0, 0.57, 0.86, 0.3, 0.12, 0.3));
+                    for x in [-1.0f32, 1.0] {
+                        b.cube(s, &leather, tf(0.57 * x, -0.62, 0.2, 0.05, 0.85, 0.42));
+                        b.ball(s, &brass, tf(0.6 * x, -0.3, 0.2, 0.05, 0.14, 0.14));
+                        b.ball(s, &brass, tf(0.42 * x, 0.2, -0.46, 0.09, 0.12, 0.09));
+                    }
+                });
+                b.pivot(m, PartKind::Bags, Transform::from_xyz(0.0, top, -0.72)).insert(Visibility::Hidden).with_children(|s| {
+                    b.shape(s, &a.strap, &strap, Transform::from_xyz(0.0, 0.05, -0.12));
+                    b.shape(s, &a.strap, &strap, Transform::from_xyz(0.0, 0.05, 0.2));
+                    for x in [-1.0f32, 1.0] {
+                        b.ball(s, &worn, tf(0.68 * x, -0.62, 0.04, 0.42, 0.82, 0.82));
+                        b.ball(s, &leather, tf(0.72 * x, -0.42, 0.04, 0.42, 0.52, 0.88));
+                        for z in [-0.14f32, 0.22] {
+                            b.cube(s, &strap, tf(0.92 * x, -0.62, z, 0.04, 0.36, 0.07));
+                            b.cube(s, &brass, tf(0.935 * x, -0.72, z, 0.04, 0.1, 0.12));
                         }
-                        s.spawn((Mesh3d(a.cyl.clone()), MeshMaterial3d(patch_red.clone()), Transform::from_xyz(0.0, 0.08, 0.025).with_rotation(Quat::from_rotation_x(PI / 2.0)).with_scale(Vec3::new(0.23, 0.02, 0.12))));
-                        s.spawn((Mesh3d(a.cyl.clone()), MeshMaterial3d(patch_bg.clone()), Transform::from_xyz(0.0, 0.06, 0.03).with_rotation(Quat::from_rotation_x(PI / 2.0)).with_scale(Vec3::new(0.13, 0.02, 0.07))));
-                        // "text" bars either side of the shoe
-                        for (x, w) in [(-0.24f32, 0.14f32), (0.24, 0.14)] {
-                            for (k, y) in [0.08f32, 0.0, -0.08].iter().enumerate() {
-                                let ww = if k == 1 { w * 0.7 } else { w };
-                                s.spawn((Mesh3d(a.cube.clone()), MeshMaterial3d(patch_ink.clone()), Transform::from_xyz(x, *y, 0.025).with_scale(Vec3::new(ww, 0.035, 0.02))));
-                            }
+                    }
+                });
+            }
+
+            // ---------------- car parts, bolted straight onto the horse
+            {
+                let paint = mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.05, 0.04), perceptual_roughness: 0.25, clearcoat: 1.0, ..default() });
+                let carbon = mats.add(StandardMaterial { base_color: Color::srgb(0.06, 0.06, 0.07), perceptual_roughness: 0.35, ..default() });
+                let chrome = mats.add(StandardMaterial { base_color: Color::srgb(0.9, 0.91, 0.94), metallic: 1.0, perceptual_roughness: 0.12, ..default() });
+                let steel = mats.add(StandardMaterial { base_color: Color::srgb(0.35, 0.36, 0.4), metallic: 0.7, perceptual_roughness: 0.45, ..default() });
+                let across = Quat::from_rotation_z(PI / 2.0);
+
+                // spoiler: two struts off the rump, a wing with end plates; a second wing from level 3
+                b.pivot(m, PartKind::Rig(RIG_SPOILER, 1), Transform::from_xyz(0.0, 2.0, -1.3 - long)).insert(Visibility::Hidden).with_children(|s| {
+                    for x in [-0.34f32, 0.34] {
+                        b.cube(s, &carbon, tf(x, 0.4, 0.0, 0.07, 0.95, 0.26).with_rotation(Quat::from_rotation_x(-0.2)));
+                    }
+                    b.cube(s, &paint, tf(0.0, 0.88, -0.1, 2.0, 0.07, 0.6).with_rotation(Quat::from_rotation_x(0.2)));
+                    b.cube(s, &carbon, tf(0.0, 0.99, -0.38, 2.0, 0.1, 0.05));
+                    for x in [-1.0f32, 1.0] {
+                        b.cube(s, &carbon, tf(x, 0.9, -0.1, 0.05, 0.4, 0.72));
+                    }
+                });
+                b.pivot(m, PartKind::Rig(RIG_SPOILER, 3), Transform::from_xyz(0.0, 2.0, -1.3 - long)).insert(Visibility::Hidden).with_children(|s| {
+                    for x in [-0.34f32, 0.34] {
+                        b.cube(s, &carbon, tf(x, 1.12, -0.12, 0.06, 0.5, 0.2));
+                    }
+                    b.cube(s, &paint, tf(0.0, 1.38, -0.18, 1.6, 0.06, 0.45).with_rotation(Quat::from_rotation_x(0.25)));
+                });
+
+                // exhaust pipes down both flanks, a second pair from level 3
+                for (lvl, y) in [(1u8, 1.2f32), (3, 1.48)] {
+                    b.pivot(m, PartKind::Rig(RIG_PIPES, lvl), Transform::from_xyz(0.0, y, -long)).insert(Visibility::Hidden).with_children(|p| {
+                        for x in [-0.66f32, 0.66] {
+                            let back = Quat::from_rotation_x(-PI / 2.0 - 0.14);
+                            let dir = back * Vec3::Y;
+                            let at = Vec3::new(x, 0.0, -0.75);
+                            b.shape(p, &a.cyl, &chrome, Transform::from_translation(at).with_rotation(back).with_scale(Vec3::new(0.15, 1.9, 0.15)));
+                            b.shape(p, &a.cyl, &chrome, Transform::from_translation(at + dir * 0.95).with_rotation(back).with_scale(Vec3::new(0.23, 0.26, 0.23)));
+                            b.shape(p, &a.cyl, &carbon, Transform::from_translation(at + dir * 1.075).with_rotation(back).with_scale(Vec3::new(0.18, 0.02, 0.18)));
+                            b.pivot(p, PartKind::PipeFire, Transform::from_translation(at + dir * 1.4).with_rotation(back).with_scale(Vec3::new(0.2, 0.7, 0.2))).insert(Visibility::Hidden).with_children(|f| {
+                                f.spawn((Mesh3d(a.cone.clone()), MeshMaterial3d(flame.clone()), Transform::IDENTITY));
+                            });
                         }
                     });
                 }
+
+                // training wheels either side of the back legs
+                b.pivot(m, PartKind::Rig(RIG_WHEELS, 1), Transform::from_xyz(0.0, 0.0, -1.1 - long)).insert(Visibility::Hidden).with_children(|w| {
+                    b.shape(w, &a.cyl, &steel, tf(0.0, 1.3, 0.0, 0.09, 1.5, 0.09).with_rotation(across));
+                    for x in [-1.0f32, 1.0] {
+                        let (top, hub) = (Vec3::new(0.72 * x, 1.3, 0.0), Vec3::new(1.02 * x, 0.36, 0.0));
+                        b.shape(w, &a.cyl, &steel, Transform::from_translation((top + hub) * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, (top - hub).normalize())).with_scale(Vec3::new(0.08, top.distance(hub), 0.08)));
+                        b.pivot(w, PartKind::TrainWheel, Transform::from_xyz(1.08 * x, 0.36, 0.0)).with_children(|r| {
+                            b.shape(r, &a.cyl, &dark, Transform::from_rotation(across).with_scale(Vec3::new(0.72, 0.14, 0.72)));
+                            b.shape(r, &a.cyl, &white, Transform::from_rotation(across).with_scale(Vec3::new(0.5, 0.16, 0.5)));
+                            for k in 0..3 {
+                                b.cube(r, &paint, Transform::from_rotation(Quat::from_rotation_x(k as f32 * PI / 3.0)).with_scale(Vec3::new(0.18, 0.48, 0.06)));
+                            }
+                        });
+                    }
+                });
+
+                // cow catcher: a wedge of steel bars in front of the chest
+                b.pivot(m, PartKind::Rig(RIG_CATCHER, 1), Transform::from_xyz(0.0, 0.0, 1.35)).insert(Visibility::Hidden).with_children(|c| {
+                    let tip = Vec3::new(0.0, 0.3, 0.95);
+                    let bar = |c: &mut ChildSpawnerCommands, m: &Handle<StandardMaterial>, p: Vec3, q: Vec3, r: f32| {
+                        b.shape(c, &a.cyl, m, Transform::from_translation((p + q) * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, (q - p).normalize())).with_scale(Vec3::new(r, p.distance(q), r)));
+                    };
+                    for s in [-1.0f32, 1.0] {
+                        let out = Vec3::new(0.85 * s, 0.3, 0.1);
+                        bar(c, &paint, tip, out, 0.13);
+                        bar(c, &steel, Vec3::new(0.0, 1.3, 0.35), Vec3::new(0.6 * s, 1.3, 0.0), 0.11);
+                        bar(c, &steel, Vec3::new(0.5 * s, 1.3, 0.05), Vec3::new(0.45 * s, 1.55, -0.45), 0.08);
+                        for k in 1..4 {
+                            let u = k as f32 / 3.0;
+                            bar(c, &steel, tip.lerp(out, u), Vec3::new(0.6 * s * u, 1.3, 0.35 * (1.0 - u)), 0.08);
+                        }
+                    }
+                    bar(c, &steel, tip, Vec3::new(0.0, 1.3, 0.35), 0.08);
+                });
             }
 
             // ---------------- butt rocket + nitrous exhaust
@@ -665,8 +812,29 @@ pub fn animate_parts(
             PartKind::HorseGroup => {
                 *vis = if a.buffalo < 0.5 && a.mule < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
             }
-            PartKind::Sponsor(lvl) => {
-                *vis = if a.sponsor >= lvl && a.buffalo < 0.5 && a.mule < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
+            PartKind::Rig(k, lvl) => {
+                *vis = if a.rig[k] >= lvl && a.buffalo < 0.5 && a.mule < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
+                // bigger every level
+                let grow = 1.0 + 0.09 * (a.rig[k].max(1) - 1) as f32;
+                tr.scale = match k {
+                    RIG_SPOILER => Vec3::new(grow * grow, grow, grow),
+                    RIG_CATCHER => Vec3::splat(grow),
+                    _ => Vec3::ONE,
+                };
+            }
+            PartKind::Saddle => {
+                *vis = if a.saddle && a.buffalo < 0.5 && a.mule < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
+            }
+            PartKind::Bags => {
+                *vis = if a.bags > 0 && a.buffalo < 0.5 && a.mule < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
+                // they swell up with something in them, and slap about
+                let full = if a.bags > 1 { 1.0 } else { 0.0 };
+                let slap = (a.phase * 2.0).sin() * 0.07 * run;
+                tr.scale = Vec3::new(1.0 + 0.12 * full, 1.0 + slap, 1.0 + 0.15 * full);
+            }
+            PartKind::PipeFire => {
+                *vis = if a.boosting { Visibility::Inherited } else { Visibility::Hidden };
+                tr.scale = b.scale * Vec3::new(1.0, 0.65 + 0.35 * (t * 43.0 + b.translation.x * 9.0).sin(), 1.0);
             }
             PartKind::MuleGroup => {
                 *vis = if a.mule >= 0.5 && a.buffalo < 0.5 { Visibility::Inherited } else { Visibility::Hidden };

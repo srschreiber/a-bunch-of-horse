@@ -161,7 +161,7 @@ fn player(horses: &Query<&Horse>) -> Option<Horse2> {
         pos: h.pos,
         heading: h.heading,
         speed: h.speed,
-        boosting: h.pad_t > 0.0 || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on,
+        boosting: h.pad_t > 0.0 || h.gold_t > 0.0 || h.flying() || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on,
         drafting: h.draft_t > 0.15,
         drunk: h.drunk_t,
         down: h.fall_t > 0.0,
