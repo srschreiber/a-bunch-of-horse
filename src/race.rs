@@ -826,8 +826,8 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
         let mut st = HorseStats::base(breed);
         // Rivals start on exactly your horse (60% top speed) and improve
         // at about the rate race winnings buy upgrades. What separates them is how well they ride.
-        st.top_speed *= 0.6 + 0.035 * ri;
-        st.accel *= 1.0 + 0.04 * ri;
+        st.top_speed *= 0.6 + 0.042 * ri;
+        st.accel *= 1.0 + 0.06 * ri;
         st.handling *= 1.0 + 0.03 * ri;
         st.max_health += 8.0 * ri;
         st.max_energy += 8.0 * ri;
@@ -1787,7 +1787,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         // the dirt's half-width here (it varies along the lap)
         let hw = track.hw[h.idx];
         // (rivals ride sharper when a human is out front: see press)
-        let sk = (h.stats.ai_skill + 0.15 * press).clamp(0.0, 1.0);
+        let sk = (h.stats.ai_skill + 0.25 * press).clamp(0.0, 1.0);
         let b = &mut h.brain;
         b.timer -= dt;
         if b.timer <= 0.0 {
@@ -2039,7 +2039,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             // Pack pressure: AI riders well behind the leading AI dig in a little, so an all-AI front
             // doesn't string out. Small, so the sharper rider still pulls clear.
             let pack = ((ai_lead - h.progress - 40.0) / 1800.0).clamp(0.0, 0.035);
-            let push = (gap / 350.0).clamp(-0.03 * (1.0 - press), 0.03 + 0.04 * press) + 0.01 * press;
+            let push = (gap / 350.0).clamp(-0.025 * (1.0 - press), 0.055 + 0.055 * press) + 0.025 * press;
             (1.0 + push + pack) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
         };
     }
