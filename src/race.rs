@@ -240,6 +240,16 @@ const ROCKET_BONUS: f32 = 0.2;
 /// How much faster chariot races are than plain ones (deathmatch chariots go at horse speed).
 const CHARIOT_PACE: f32 = 1.87;
 /// Carrot-on-a-stick boost: energy burned per second, energy needed to start (see HorseStats::carrot_power).
+/// Cornering grip: flat out, the tighter bends are too tight. Brake for them, or drift.
+const CORNER_GRIP: f32 = 26.0;
+
+/// How fast a horse can turn (radians a second). `pace` is how much faster than usual this kind of race is.
+fn turn_rate(handling: f32, speed: f32, drifting: bool, pace: f32) -> f32 {
+    let v = speed.abs();
+    let free = handling * (1.0 - 0.35 * (v / (70.0 * PACE)).clamp(0.0, 1.0));
+    if drifting { free } else { free.min(CORNER_GRIP * handling * pace / v.max(1.0)) }
+}
+
 /// How hard a transformed horse throws whoever it hits.
 const PLOW_TOSS: f32 = 34.0;
 /// The boosters before the big jump keep adding up: this much of your gallop by the lip.
@@ -589,6 +599,10 @@ pub struct RaceState {
 pub const ELIM_EVERY: f32 = 12.0;
 
 impl RaceState {
+    /// How much faster than a plain race this one is.
+    pub fn pace(&self) -> f32 {
+        if self.chariot && !self.deathmatch { CHARIOT_PACE } else if self.cloud { 1.45 } else { 1.0 }
+    }
     pub fn alloc_id(&mut self) -> u32 {
         self.next_id += 1;
         self.next_id
@@ -1241,12 +1255,13 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
             }
             // (the run-up to the big jump is one long booster already)
             _ if track.ramp.is_some_and(|(r, l)| s > r - track.run && s < r + l) => {}
-            0 | 4 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
+            // (one booster every so often, over at one side: you have to go and get it)
+            0 => items.push((PickupKind::BoostPad, (track.hw_s(s) - 4.0) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 })),
+            3 | 4 => {}
             2 => items.push((PickupKind::Carrot, rng.gen_range(-6.0..6.0))),
             // a full field: two rows of horseshoes a lap section (fewer items flying about)
             // racing first: one row of horseshoes per section, not a carpet of them
             1 => items.extend([-5.0, 0.0, 5.0].map(|l| (PickupKind::ItemBox, l))),
-            3 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
             _ => items.extend([(PickupKind::Carrot, -4.0), (PickupKind::Carrot, 4.0)]),
         }
         }
@@ -1538,7 +1553,8 @@ impl Horse {
     /// Inside the mercy window after a hit. The first half second doesn't count, so one attack's
     /// pellets or flames all land.
     pub fn safe(&self) -> bool {
-        self.mercy_t > 0.0 && self.mercy_t < MERCY - 0.5 && !crate::items::is_deathmatch()
+        // (nobody touches you once you've crossed the line)
+        self.finished.is_some() || self.mercy_t > 0.0 && self.mercy_t < MERCY - 0.5 && !crate::items::is_deathmatch()
     }
     /// Remember who's hurting us, so the damage that follows scores for them.
     #[track_caller]
@@ -2102,7 +2118,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         }
         // Brake for corners: how fast can this horse turn vs. how much the track bends in the next second?
         let st = h.stats;
-        let turn_rate = st.handling * (1.0 - 0.35 * (h.speed.abs() / (70.0 * PACE)).clamp(0.0, 1.0)) * if h.drifting { 1.7 } else { 1.0 } * if h.rocket_t > 0.0 { 0.65 } else { 1.0 } * if h.buffalo_t > 0.0 { 0.8 } else { 1.0 };
+        let turn_rate = turn_rate(st.handling, h.speed, h.drifting, race.pace()) * if h.drifting { 1.7 } else { 1.0 } * if h.rocket_t > 0.0 { 0.65 } else { 1.0 } * if h.buffalo_t > 0.0 { 0.8 } else { 1.0 };
         // For each bend in the next ~2 s: the fastest we can be going now and still brake down to its corner speed.
         let mut v_allow = f32::MAX;
         for k in 0..10 {
@@ -2379,7 +2395,7 @@ fn horse_physics(
                 ("", WHITE)
             } else {
                 h.rev = 0.0;
-                h.speed = 0.8 * st.top_speed * PACE * if race.chariot && !race.deathmatch { CHARIOT_PACE } else if race.cloud { 1.45 } else { 1.0 };
+                h.speed = 0.8 * st.top_speed * PACE * race.pace();
                 ("PERFECT LAUNCH!", GOLD)
             };
             if h.human && !msg.is_empty() {
@@ -2552,9 +2568,6 @@ fn horse_physics(
                     callout.say_to(h.slot, if race.chariot { "WHIP ARM 100% RESTED  [V]" } else { "SPURS 100% CHARGED  [V]" }, GOLD, 1.1);
                 }
             }
-            if ctl.spur && h.spur_n == 0 && h.human {
-                callout.say_to(h.slot, format!("{} ({:.1}s)", if race.chariot { "whip arm is tired" } else { "out of spurs" }, h.spur_cd), WHITE, 0.6);
-            }
             // A short gap between kicks so a stack doesn't vanish on one key-mash frame.
             if ctl.spur && h.spur_n > 0 && h.spur_t < 1.15 {
                 let chain = h.spur_t > 0.0;
@@ -2568,17 +2581,9 @@ fn horse_physics(
                 spur_fx(&mut commands, &fx, &ma, h.pos, h.heading);
                 if h.human {
                     shake.add(h.slot, if chain { 0.4 } else { 0.25 });
-                    callout.say_to(h.slot,
-                        if race.chariot {
-                            pick(&["WHAP!", "HYAH!", "MUSH! (wrong animal)", "*whip crack*", "FASTER, BEAUTIFUL HORSE"])
-                        } else if chain {
-                            pick(&["DOUBLE SPUR!", "YEEHAW YEEHAW!", "HYAH! HYAH!", "GIDDY UP AGAIN!"])
-                        } else {
-                            pick(&["YEEHAW!", "GIDDY UP!", "SPUR'D!", "HYAH!", "*jingle jingle*"])
-                        },
-                        GOLD,
-                        0.8,
-                    );
+                    if chain {
+                        callout.say_to(h.slot, if race.chariot { pick(&["WHAP!", "MUSH! (wrong animal)", "*whip crack*", "FASTER, BEAUTIFUL HORSE"]) } else { pick(&["DOUBLE SPUR!", "YEEHAW YEEHAW!", "HYAH! HYAH!", "GIDDY UP AGAIN!"]) }, GOLD, 0.8);
+                    }
                 }
             }
 
@@ -2686,9 +2691,6 @@ fn horse_physics(
                     h.carrot_spent = true;
                     h.nitrous_on = false;
                 }
-                if h.human && h.energy <= 0.0 {
-                    callout.say_to(h.slot, pick(&["horse ate the carrot", "*CHOMP* (carrot gone)", "out of carrot"]), WHITE, 0.8);
-                }
             }
         }
 
@@ -2735,11 +2737,7 @@ fn horse_physics(
         // grass off the dirt: a real speed tax
         cap *= 1.0 - OFFROAD_SLOW * h.offroad;
         cap *= PACE;
-        if race.chariot && !race.deathmatch {
-            cap *= CHARIOT_PACE;
-        } else if race.cloud {
-            cap *= 1.45;
-        }
+        cap *= race.pace();
         // Hit by a trap / kick / shot / poop: slowed hard for a moment, never fully stopped.
         let slowed = h.trap_t > 0.0;
         if slowed {
@@ -2766,7 +2764,7 @@ fn horse_physics(
                 } else if h.launch_t <= 0.0 || h.on.is_some() {
                     // momentum: what a boost gave you bleeds away slowly (slower still in a well-handled drift)
                     let keep = if h.drifting { 1.0 - 0.3 - 0.5 * ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0) } else { 1.0 };
-                    let fast = slowed || h.offroad > 0.3 || h.mule_t > 0.0 || h.speed > COAST * st.top_speed * PACE * if race.chariot && !race.deathmatch { CHARIOT_PACE } else { 1.0 };
+                    let fast = slowed || h.offroad > 0.3 || h.mule_t > 0.0 || h.speed > COAST * st.top_speed * PACE * race.pace();
                     let drop = if fast { 18.0 } else { (0.8 + 0.2 * (h.speed - target)) * keep };
                     h.speed = (h.speed - drop * dt).max(target);
                 }
@@ -2779,7 +2777,7 @@ fn horse_physics(
 
 
             // ---- steering
-            let mut turn = st.handling * (1.0 - 0.35 * (h.speed.abs() / (70.0 * PACE)).clamp(0.0, 1.0));
+            let mut turn = turn_rate(st.handling, h.speed, h.drifting, race.pace());
             if h.rocket_t > 0.0 {
                 turn *= 0.65;
             }
@@ -3017,8 +3015,8 @@ fn horse_physics(
                     h.deck = 0.0;
                 }
             }
-            // wiped out anywhere in the jump zone: back to the run-up, so you can get the speed again
-            if h.fall_t > 0.0 && s_here > s0 - 10.0 && s_here < s0 + rlen + track.flight {
+            // wiped out on the ramp: back to the run-up, so you can get the speed again
+            if h.fall_t > 0.0 && s_here > s0 - 10.0 && s_here < s0 + rlen {
                 let back = s0 - track.run.clamp(50.0, 140.0);
                 let (p, t) = track.point_at(back);
                 h.pos = p;
@@ -3065,11 +3063,13 @@ fn horse_physics(
             let hard = lim + track.runoff(track.cum[h.idx]);
             if lat.abs() > hard {
                 h.pos -= nn * (lat - lat.signum() * hard);
-                h.speed *= (1.0 - 3.0 * dt).max(0.0);
-                let t = tan_here;
-                let th = if f.dot(t) >= 0.0 { heading_of(t) } else { heading_of(-t) };
-                h.heading += wrap(th - h.heading) * (2.0 * dt).min(1.0);
-                h.move_h += wrap(th - h.move_h) * (2.0 * dt).min(1.0);
+                // (slower, never stuck: it points you back at the road, and you can always trot)
+                if h.speed > 0.5 * h.stats.top_speed * PACE {
+                    h.speed *= (1.0 - 3.0 * dt).max(0.0);
+                }
+                let th = heading_of(tan_here - nn * lat.signum() * 0.6);
+                h.heading += wrap(th - h.heading) * (3.0 * dt).min(1.0);
+                h.move_h += wrap(th - h.move_h) * (3.0 * dt).min(1.0);
                 if h.human && h.out_warn_t <= 0.0 {
                     h.out_warn_t = 4.0;
                     callout.say_to(h.slot, pick(&["WRONG FIELD, PARTNER", "the race is THAT way", "you're grazing. RACE."]), RED, 1.2);
@@ -3194,9 +3194,6 @@ fn eat(
             // (still holding the button? straight back to it)
             h.carrot_spent = false;
             h.health = (h.health + 20.0).min(h.stats.max_health);
-            if p {
-                callout.say_to(h.slot, "carrot! +energy +health", GOLD, 0.9);
-            }
         }
         _ => {}
     }
@@ -3413,7 +3410,6 @@ fn interactions(
                         h.speed += 6.0 * PACE;
                         if h.human {
                             shake.add(h.slot, 0.4);
-                            callout.say_to(h.slot, pick(&["BOOST!", "ZOOM", "YEEHAW (pad edition)"]), GOLD, 0.7);
                         }
                     }
                     h.pad_t = 1.3;
@@ -4893,9 +4889,9 @@ impl Horse {
     }
 
     /// Online, your own horse turns the moment you steer (same sums as horse_physics).
-    fn steer_locally(&mut self, dt: f32, chariot: bool) {
+    fn steer_locally(&mut self, dt: f32, chariot: bool, pace: f32) {
         let st = self.stats;
-        let mut turn = st.handling * (1.0 - 0.35 * (self.speed.abs() / (70.0 * PACE)).clamp(0.0, 1.0));
+        let mut turn = turn_rate(st.handling, self.speed, self.drifting, pace);
         if self.plowing() {
             turn *= 0.8;
         }
@@ -5128,7 +5124,7 @@ pub fn client_apply_snapshot(
     let dt = time.delta_secs().min(0.05);
     for (_, mut h) in &mut horses {
         if h.is_player && race.started && h.fall_t <= 0.0 && h.lep_t <= 0.0 && h.launch_t <= 0.0 {
-            h.steer_locally(dt, race.chariot);
+            h.steer_locally(dt, race.chariot, race.pace());
         }
         if h.fall_t <= 0.0 && h.trap_t <= 0.0 {
             let f = fwd(h.move_h);

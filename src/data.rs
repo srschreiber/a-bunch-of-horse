@@ -382,7 +382,7 @@ fn three() -> u8 {
 
 /// Share of the breed's top speed you gallop at, after `l` points of Top Speed.
 pub fn gallop(l: f32) -> f32 {
-    0.88 + 0.025 * l
+    0.92 + 0.025 * l
 }
 
 impl HorseStats {

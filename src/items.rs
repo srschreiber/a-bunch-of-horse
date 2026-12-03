@@ -318,7 +318,8 @@ pub fn pre_physics(time: Res<Time>, mut q: Query<&mut Horse>) {
     let mut rng = rand::thread_rng();
     for mut h in &mut q {
         // Firecracker panic: the horse bolts and jinks left and right, whatever the rider wants.
-        if h.panic_t > 0.0 {
+        // (once it's on the grass you get the reins back)
+        if h.panic_t > 0.0 && h.offroad < 0.5 {
             h.panic_swerve.0 -= dt;
             if h.panic_swerve.0 <= 0.0 {
                 h.panic_swerve = (rng.gen_range(0.25..0.7), -h.panic_swerve.1.signum() * rng.gen_range(0.6..1.0));
@@ -1475,6 +1476,10 @@ fn ufo_strikes(
             let moved = th.pos - u.aim;
             u.aim = th.pos;
             up = th.air();
+            // (it waits for you to come down off the big jump)
+            if (th.surge > 0.0 || th.launch_t > 0.0) && u.cow.is_none() {
+                u.t = u.t.min(UFO_ARRIVE - 0.9);
+            }
             if moved.length() < 20.0 && u.landed < 0.0 {
                 let k = (u.t / 1.2).min(1.0);
                 u.pos += v3(moved * k, 0.0);
@@ -1528,6 +1533,10 @@ fn ufo_strikes(
                     }
                     let oh = &mut *oh;
                     knock_down(oh, &mut race, &mut callout, &mut feed);
+                    // (a cow is quick: up again in half the time)
+                    if !race.deathmatch {
+                        oh.fall_t = oh.fall_t.min(1.0);
+                    }
                 }
                 sfx.0.push((Sfx::Boom, u.aim));
                 sfx.0.push((Sfx::Thud, u.aim));
