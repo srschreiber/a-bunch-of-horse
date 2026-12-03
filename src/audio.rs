@@ -27,7 +27,7 @@ impl Plugin for AudioFxPlugin {
             .add_systems(Startup, start_muted)
             .add_systems(Update, (music, toggle_mute))
             .add_systems(OnEnter(GameState::Race), reset_race_audio)
-            .add_systems(Update, (race_sounds, taunts).run_if(in_state(GameState::Race)));
+            .add_systems(Update, (race_sounds, taunts, rival_replies).run_if(in_state(GameState::Race)));
     }
 }
 
@@ -96,6 +96,8 @@ pub struct Sounds {
     records: Vec<Handle<AudioSource>>,
     voice: HashMap<&'static str, Handle<AudioSource>>,
     taunts: Vec<Handle<AudioSource>>,
+    /// Rivals' catchphrases, by RIVAL_PHRASES index.
+    rivals: Vec<Handle<AudioSource>>,
 }
 
 macro_rules! voice {
@@ -111,6 +113,7 @@ impl FromWorld for Sounds {
             let server = world.resource::<AssetServer>();
             ["music/cripple_creek.mp3", "music/sour_wood_mountains.mp3", "music/dixie_division.mp3"].iter().map(|p| server.load(*p)).collect()
         };
+        let rivals: Vec<Handle<AudioSource>> = (0..crate::data::RIVAL_PHRASES.len()).map(|i| world.resource::<AssetServer>().load(format!("voice/rivals/{i}.wav"))).collect();
         let mut a = world.resource_mut::<Assets<AudioSource>>();
         let mut add = |s: Vec<f32>| a.add(AudioSource { bytes: Arc::from(wav(&s).into_boxed_slice()) });
         let farts = (0..4).map(|i| add(fart(0.55 + 0.2 * i as f32, 70.0 + 18.0 * i as f32, i))).collect();
@@ -197,11 +200,12 @@ impl FromWorld for Sounds {
             records,
             voice,
             taunts,
+            rivals,
         }
     }
 }
 
-fn play(commands: &mut Commands, h: &Handle<AudioSource>, vol: f32, speed: f32) {
+pub(crate) fn play(commands: &mut Commands, h: &Handle<AudioSource>, vol: f32, speed: f32) {
     if vol < 0.03 {
         return;
     }
@@ -367,18 +371,9 @@ fn race_sounds(
     }
 
     let player = horses.iter().find(|(_, h, _)| h.is_player).map(|(e, h, a)| (e, h.pos, h.place, a.phase, h.speed));
-    let Some((pe, ppos, pplace, pphase, pspeed)) = player else { return };
+    let Some((pe, ppos, pplace, _, _)) = player else { return };
     let mut rng = rand::thread_rng();
 
-    // hooves: two clops per gallop half-cycle, player only
-    let step = (pphase / PI).floor() as i64;
-    if step != st.clop_step {
-        st.clop_step = step;
-        if pspeed > 2.0 {
-            let v = (0.15 + pspeed / 120.0).min(0.5);
-            play(&mut commands, &rnd(&sounds.clops), v, rng.gen_range(0.9..1.15));
-        }
-    }
 
     for (e, h, _) in &horses {
         let is_p = e == pe;
@@ -436,8 +431,13 @@ fn race_sounds(
             }
         }
         if cur.buffalo_t > prev.buffalo_t + 0.5 {
-            play(&mut commands, &sounds.moo, 1.0 * att.max(0.3), 1.0);
-            announce(&mut commands, "buffalo", is_p, &mut ann);
+            // (the T-Rex and the train make their own noise: foley.rs)
+            if !matches!(h.stats.form, crate::data::FORM_TREX | crate::data::FORM_TRAIN) {
+                play(&mut commands, &sounds.moo, 1.0 * att.max(0.3), if h.stats.form == crate::data::FORM_MOOSE { 1.35 } else { 1.0 });
+            }
+            if h.stats.form == crate::data::FORM_BUFFALO {
+                announce(&mut commands, "buffalo", is_p, &mut ann);
+            }
         }
         if cur.kick_anim > prev.kick_anim + 0.5 && (is_p || d < 40.0) {
             announce(&mut commands, "kick", true, &mut ann);
@@ -484,10 +484,6 @@ fn race_sounds(
             play(&mut commands, &rnd(&sounds.fart_small), 0.55, rng.gen_range(0.8..1.3));
         }
         st.screech_t -= dt;
-        if h.drifting && st.screech_t <= 0.0 {
-            st.screech_t = 0.45;
-            play(&mut commands, &sounds.screech, 0.3, 1.0 + 0.15 * crate::race::drift_tier(h.drift_t) as f32);
-        }
         st.buzz_t -= dt;
         if h.flies_t > 0.0 && st.buzz_t <= 0.0 {
             st.buzz_t = 1.4;
@@ -545,6 +541,8 @@ fn taunts(
     // Online, the shout goes to everyone; they hear it in your voice clip, voiced on their machine.
     if (keys.just_pressed(KeyCode::KeyT) || auto_shout) && *cd <= 0.0 && cp.clip.is_some() {
         *cd = 2.5;
+        let me = net.local_slot();
+        net.shouted.push(me);
         callout.say(format!("\"{}\"", cp.text), Color::srgb(1.0, 0.75, 0.4), 2.5);
         cp.play(&mut commands);
         if net.active() {
@@ -554,6 +552,8 @@ fn taunts(
         }
     } else if keys.any_just_pressed([KeyCode::KeyT, KeyCode::KeyY]) && *cd <= 0.0 {
         *cd = 2.5;
+        let me = net.local_slot();
+        net.shouted.push(me);
         let i = rng.gen_range(0..TAUNTS.len());
         callout.say(format!("\"{}\"", TAUNTS[i]), Color::srgb(1.0, 0.75, 0.4), 2.2);
         play(&mut commands, &sounds.taunts[i], 1.0, rng.gen_range(0.9..1.0));
@@ -564,6 +564,7 @@ fn taunts(
     }
     // other riders shouting
     for sh in std::mem::take(&mut net.in_shouts) {
+        net.shouted.push(sh.slot);
         let Some(p) = net.players.iter().find(|p| p.slot == sh.slot) else { continue };
         match sh.taunt {
             Some(i) if (i as usize) < TAUNTS.len() => {
@@ -597,9 +598,9 @@ fn taunts(
 
 // ============================================================ synthesis
 
-struct Noise(u32);
+pub(crate) struct Noise(pub u32);
 impl Noise {
-    fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -607,16 +608,16 @@ impl Noise {
     }
 }
 
-fn buf(secs: f32) -> Vec<f32> {
+pub(crate) fn buf(secs: f32) -> Vec<f32> {
     vec![0.0; (secs * SR as f32) as usize]
 }
 
-fn t_of(i: usize) -> f32 {
+pub(crate) fn t_of(i: usize) -> f32 {
     i as f32 / SR as f32
 }
 
 /// One-pole low-pass in place.
-fn lowpass(s: &mut [f32], k: f32) {
+pub(crate) fn lowpass(s: &mut [f32], k: f32) {
     let mut y = 0.0;
     for x in s.iter_mut() {
         y += k * (*x - y);
@@ -624,14 +625,14 @@ fn lowpass(s: &mut [f32], k: f32) {
     }
 }
 
-fn normalize(s: &mut [f32], peak: f32) {
+pub(crate) fn normalize(s: &mut [f32], peak: f32) {
     let m = s.iter().fold(0.0f32, |m, x| m.max(x.abs())).max(1e-6);
     for x in s.iter_mut() {
         *x *= peak / m;
     }
 }
 
-fn wav(s: &[f32]) -> Vec<u8> {
+pub(crate) fn wav(s: &[f32]) -> Vec<u8> {
     let n = s.len() as u32;
     let mut out = Vec::with_capacity(44 + s.len() * 2);
     let w32 = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
@@ -1270,4 +1271,46 @@ fn hoedown(bpm: f32, fiddle: bool, seed: u32) -> Vec<f32> {
     lowpass(&mut out, 0.6);
     normalize(&mut out, 0.85);
     out
+}
+
+/// Someone shouted: the few nearest AI riders answer, one after another, each in their own voice.
+fn rival_replies(
+    mut commands: Commands,
+    time: Res<Time>,
+    sounds: Res<Sounds>,
+    mut net: ResMut<crate::net::Net>,
+    mut feed: ResMut<Feed>,
+    horses: Query<(Entity, &Horse)>,
+    mut queue: Local<Vec<(f32, Entity, usize)>>,
+) {
+    if !net.shouted.is_empty() {
+        for slot in std::mem::take(&mut net.shouted) {
+            let Some((_, me)) = horses.iter().find(|(_, h)| h.human && h.slot == slot) else { continue };
+            let mut near: Vec<(f32, Entity, usize)> = horses
+                .iter()
+                .filter(|(_, h)| !h.human && h.eliminated.is_none() && h.pos.distance(me.pos) < 45.0)
+                .filter_map(|(e, h)| crate::data::RIVAL_PHRASES.iter().position(|p| p.0 == h.name).map(|i| (h.pos.distance(me.pos), e, i)))
+                .collect();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (k, (_, e, i)) in near.into_iter().take(4).enumerate() {
+                if !queue.iter().any(|q| q.1 == e) {
+                    queue.push((1.3 + 1.1 * k as f32, e, i));
+                }
+            }
+        }
+    }
+    let dt = time.delta_secs();
+    let ear = horses.iter().find(|(_, h)| h.is_player).map(|(_, h)| h.pos).unwrap_or_default();
+    queue.retain_mut(|(t, e, i)| {
+        *t -= dt;
+        if *t > 0.0 {
+            return true;
+        }
+        if let Ok((_, h)) = horses.get(*e) {
+            let (name, phrase, ..) = crate::data::RIVAL_PHRASES[*i];
+            feed.lines.push((format!("{name}: \"{phrase}\""), 5.0));
+            play(&mut commands, &sounds.rivals[*i], (1.0 - h.pos.distance(ear) / 90.0).clamp(0.2, 1.0), 1.0);
+        }
+        false
+    });
 }

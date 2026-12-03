@@ -39,13 +39,15 @@ pub enum Species {
     Triceratops,
     Alpaca,
     Shiba,
+    /// Rhino form: the bull, grey and squat, with nose horns instead.
+    Rhino,
 }
 
-const N_SPECIES: usize = 12;
+const N_SPECIES: usize = 13;
 
 const FILES: [&str; N_SPECIES] = [
     "models/horse.glb", "models/donkey.glb", "models/stag.glb", "models/bull.glb", "models/cow.glb", "models/seahorse.glb", "models/stag.glb",
-    "models/trex.glb", "models/raptor.glb", "models/triceratops.glb", "models/alpaca.glb", "models/shiba.glb",
+    "models/trex.glb", "models/raptor.glb", "models/triceratops.glb", "models/alpaca.glb", "models/shiba.glb", "models/bull.glb",
 ];
 /// Clip order in each animation graph.
 const CLIPS: [&str; 7] = ["Idle", "Walk", "Gallop", "Gallop_Jump", "Attack_Kick", "Death", "Eating"];
@@ -144,6 +146,7 @@ impl Plugin for RealModelsPlugin {
             // PostUpdate: after menus/race despawn horses this frame, so we never attach to a dead entity.
             .add_systems(PostUpdate, (build_graphs, attach_real, attach_rider, hook_players, recolor, tag_bones, dress_rider, drive_anims).chain().before(bevy::app::AnimationSystems))
             .add_systems(PostUpdate, (reveal_static, hop_seahorses).chain().after(attach_real).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(Update, (lace_up, show_sneakers, saw_off))
             .add_systems(PostUpdate, pose_rider.after(bevy::app::AnimationSystems).before(bevy::transform::TransformSystems::Propagate));
     }
 }
@@ -204,7 +207,8 @@ fn attach_real(
         let Ok(mut ec) = commands.get_entity(e) else { continue };
         ec.remove::<WantsReal>().with_children(|c| {
             let tf = match sp {
-                Species::Bull => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::splat(0.95)),
+                Species::Bull => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::splat(0.68)),
+                Species::Rhino => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::new(0.8, 0.62, 0.7)),
                 Species::Cow => Transform::from_scale(Vec3::splat(0.8)),
                 // a moose is a stag that ate the other stags
                 // the new animals, fitted so they stand about horse-sized under the rider
@@ -464,6 +468,20 @@ fn recolor(
                 _ => {}
             }
         }
+        if body.species == Species::Rhino {
+            match name.0.as_str() {
+                "Main" => new.base_color = Color::srgb(0.36, 0.35, 0.34),
+                "Main_Light" => new.base_color = Color::srgb(0.45, 0.43, 0.41),
+                "Muzzle" => new.base_color = Color::srgb(0.3, 0.28, 0.27),
+                "Hooves" => new.base_color = Color::srgb(0.22, 0.21, 0.2),
+                // the bull's horns come off
+                "Horns" => {
+                    new.base_color = Color::NONE;
+                    new.alpha_mode = AlphaMode::Mask(0.5);
+                }
+                _ => {}
+            }
+        }
         if body.species == Species::Raptor {
             // a warmer, lighter brown than the model ships with (reads as an animal, not a silhouette)
             match name.0.as_str() {
@@ -475,11 +493,9 @@ fn recolor(
         if body.species == Species::Moose {
             // dark brown hide, near-black legs and muzzle, bleached antlers
             match name.0.as_str() {
-                "Main" => new.base_color = Color::srgb(0.2, 0.12, 0.07),
-                "Main_Light" => new.base_color = Color::srgb(0.32, 0.22, 0.13),
-                "Main_Dark" => new.base_color = Color::srgb(0.08, 0.06, 0.05),
-                "Muzzle" => new.base_color = Color::srgb(0.12, 0.09, 0.07),
-                "Horns" | "Antlers" | "Antler" => new.base_color = Color::srgb(0.85, 0.78, 0.62),
+                "Material" => new.base_color = Color::srgb(0.26, 0.16, 0.09),
+                "Material.003" => new.base_color = Color::srgb(0.36, 0.26, 0.17),
+                "Material.010" | "Material.001" => new.base_color = Color::srgb(0.07, 0.05, 0.04),
                 _ => {}
             }
         }
@@ -522,7 +538,7 @@ fn drive_anims(
             (DEATH, 1.4, false)
         } else if a.kick > 0.3 {
             (KICK, 1.6, false)
-        } else if a.fold > 0.5 || a.air > 0.15 || a.rear > 0.3 {
+        } else if a.fold > 0.5 || (a.air - a.deck > 0.15 && a.wings < 0.5) || a.rear > 0.3 {
             (JUMP, 1.6, true)
         } else if a.speed > 12.0 {
             (GALLOP, (a.speed / 32.0).clamp(0.7, 2.4), true)
@@ -566,7 +582,6 @@ fn flip() -> Quat {
 #[derive(Component)]
 pub struct WantsRider {
     pub look: RiderLook,
-    pub weight: f32,
     /// Spur size: 1.0 = stock (huge, jagged); upgrades shrink them toward dainty.
     pub spur: f32,
 }
@@ -631,13 +646,11 @@ fn attach_rider(mut commands: Commands, rm: Res<RealModels>, wants: Query<(Entit
     }
     for (e, w, part, kids) in &wants {
         let _ = kids; // the procedural body stays visible until the real scene is in (hook_players)
-        // Big-boned riders are wider, not taller.
-        let girth = 1.0 + 0.3 * (w.weight - 1.0);
         let Ok(mut ec) = commands.get_entity(e) else { continue };
         ec.remove::<WantsRider>().with_children(|c| {
             c.spawn((
                 WorldAssetRoot(if w.look.body == 1 { rm.rider_f_scene.clone() } else { rm.rider_scene.clone() }),
-                Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::new(RIDER_SCALE * girth, RIDER_SCALE, RIDER_SCALE * (1.0 + 0.5 * (girth - 1.0)))),
+                Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::splat(RIDER_SCALE)),
                 RiderBody { root: part.root, look: w.look, spur: w.spur },
             ));
         });
@@ -937,6 +950,181 @@ fn pose_rider(
         if let Ok(mut st) = tfs.get_mut(b.scene) {
             let target = SEAT - st.rotation * (st.scale * Vec3::from(hips));
             st.translation = target;
+        }
+    }
+}
+// ============================================================ sneakers
+
+/// Four actual sneakers, one per hoof, shown when the Sneakers upgrade is owned.
+#[derive(Component)]
+struct Sneaker {
+    root: Entity,
+}
+
+#[derive(Component)]
+struct Laced;
+
+/// Where the feet are in each model's own (Z up, -Y forward) space: front x, front y, back x, back y, shoe size.
+fn feet(sp: Species) -> Option<(f32, f32, f32, f32, f32)> {
+    Some(match sp {
+        Species::Horse => (0.004, -0.015, 0.004, 0.0165, 1.0),
+        Species::Donkey => (0.0035, -0.0115, 0.0035, 0.014, 0.8),
+        Species::Stag => (0.004, -0.0125, 0.004, 0.0145, 0.85),
+        Species::Alpaca => (0.0035, -0.0115, 0.004, 0.0135, 0.8),
+        Species::Shiba => (0.003, -0.0125, 0.004, 0.0085, 1.0),
+        Species::Raptor => (0.0, 0.0, 0.003, -0.001, 0.95),
+        _ => return None,
+    })
+}
+
+/// One sneaker as a single vertex-coloured mesh.
+fn sneaker_mesh() -> Mesh {
+    let white = [0.95, 0.95, 0.93, 1.0];
+    let red = [0.75, 0.04, 0.04, 1.0];
+    let dark = [0.03, 0.03, 0.04, 1.0];
+    // (centre, size, colour), in thousandths of a model unit
+    let boxes: [([f32; 3], [f32; 3], [f32; 4]); 9] = [
+        ([0.0, -0.5, 0.45], [3.3, 6.4, 0.9], white),
+        ([0.0, -0.1, 1.7], [2.9, 5.2, 1.8], red),
+        ([0.0, 1.2, 3.1], [2.8, 2.7, 1.3], red),
+        ([0.0, 1.2, 3.8], [2.9, 2.8, 0.3], dark),
+        ([0.0, -2.9, 1.2], [2.9, 1.2, 1.0], white),
+        ([0.0, -1.5, 2.7], [2.2, 0.35, 0.3], white),
+        ([0.0, -0.8, 2.75], [2.2, 0.35, 0.3], white),
+        ([0.0, 0.1, 1.5], [3.05, 2.4, 0.4], white),
+        ([0.0, -0.5, 0.05], [3.2, 6.2, 0.15], dark),
+    ];
+    let mut out: Option<Mesh> = None;
+    for (c, s, col) in boxes {
+        let mut m = Mesh::from(Cuboid::new(s[0], s[1], s[2])).translated_by(Vec3::from(c)).scaled_by(Vec3::splat(0.001));
+        let n = m.count_vertices();
+        m.insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![col; n]);
+        match &mut out {
+            Some(o) => {
+                let _ = o.merge(&m);
+            }
+            None => out = Some(m),
+        }
+    }
+    out.unwrap()
+}
+
+/// Hang a (hidden) sneaker on each foot bone as horses load. The bone's inverse bind matrix takes the
+/// shoe from the model's rest pose into the bone's space, so it moves exactly like the hoof.
+#[allow(clippy::too_many_arguments)]
+fn lace_up(
+    mut commands: Commands,
+    skins: Query<(Entity, &bevy::mesh::skinning::SkinnedMesh), Without<Laced>>,
+    binds: Res<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
+    names: Query<&Name>,
+    shod: Query<(), With<Laced>>,
+    parents: Query<&ChildOf>,
+    bodies: Query<&RealBody>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut mats: ResMut<Assets<StandardMaterial>>,
+    mut kit: Local<Option<(Handle<Mesh>, Handle<StandardMaterial>)>>,
+) {
+    let mut done: Vec<Entity> = vec![];
+    for (e, sk) in &skins {
+        let Some(ib) = binds.get(&sk.inverse_bindposes) else { continue };
+        commands.entity(e).try_insert(Laced);
+        let Some(body) = find_body(e, &parents, &bodies) else { continue };
+        // head parts for the transformations
+        if matches!(body.species, Species::Moose | Species::Rhino) {
+            for (j, m) in sk.joints.iter().zip(ib.iter()) {
+                if names.get(*j).is_ok_and(|n| n.as_str() == "Head") && !shod.contains(*j) && !done.contains(j) {
+                    done.push(*j);
+                    let (mesh, c) = if body.species == Species::Moose { (palmate_antlers(), Color::srgb(0.72, 0.62, 0.45)) } else { (rhino_horns(), Color::srgb(0.62, 0.57, 0.5)) };
+                    commands.entity(*j).try_insert(Laced).with_child((
+                        Mesh3d(meshes.add(mesh)),
+                        MeshMaterial3d(mats.add(StandardMaterial { base_color: c, perceptual_roughness: 0.7, ..default() })),
+                        Transform::from_matrix(*m),
+                    ));
+                }
+            }
+            continue;
+        }
+        let Some((fx, fy, bx, by, size)) = feet(body.species) else { continue };
+        let (mesh, mat) = kit
+            .get_or_insert_with(|| (meshes.add(sneaker_mesh()), mats.add(StandardMaterial { perceptual_roughness: 0.6, ..default() })))
+            .clone();
+        for (j, m) in sk.joints.iter().zip(ib.iter()) {
+            let Ok(n) = names.get(*j) else { continue };
+            let (x, y) = match n.as_str() {
+                "FF.L" => (fx, fy),
+                "FF.R" => (-fx, fy),
+                "FFB.L" | "BackFoot.L" => (bx, by),
+                "FFB.R" | "BackFoot.R" => (-bx, by),
+                _ => continue,
+            };
+            // several mesh pieces share one skeleton: one shoe per foot
+            if shod.contains(*j) || done.contains(j) {
+                continue;
+            }
+            done.push(*j);
+            let at = *m * Mat4::from_scale_rotation_translation(Vec3::splat(size), Quat::IDENTITY, Vec3::new(x, y, 0.0));
+            commands.entity(*j).try_insert(Laced).with_child((
+                Mesh3d(mesh.clone()),
+                MeshMaterial3d(mat.clone()),
+                Transform::from_matrix(at),
+                Visibility::Hidden,
+                Sneaker { root: body.root },
+            ));
+        }
+    }
+}
+
+fn show_sneakers(roots: Query<&HorseAnim>, mut q: Query<(&Sneaker, &mut Visibility)>) {
+    for (s, mut v) in &mut q {
+        let on = roots.get(s.root).is_ok_and(|a| a.sneakers);
+        let want = if on { Visibility::Inherited } else { Visibility::Hidden };
+        if *v != want {
+            *v = want;
+        }
+    }
+}
+
+fn join(parts: Vec<Mesh>) -> Mesh {
+    let mut it = parts.into_iter();
+    let mut out = it.next().unwrap();
+    for m in it {
+        let _ = out.merge(&m);
+    }
+    out
+}
+
+/// A cone from `base` along `dir` (model space: Z up, -Y forward; thousandths of a unit).
+fn spike(base: Vec3, dir: Vec3, h: f32, r: f32) -> Mesh {
+    let d = dir.normalize();
+    Mesh::from(Cone { radius: r, height: h }).rotated_by(Quat::from_rotation_arc(Vec3::Y, d)).translated_by(base + d * h * 0.5)
+}
+
+fn rhino_horns() -> Mesh {
+    join(vec![spike(Vec3::new(0.0, -49.3, 31.0), Vec3::new(0.0, -0.45, 1.0), 12.0, 2.0), spike(Vec3::new(0.0, -46.8, 34.0), Vec3::new(0.0, -0.2, 1.0), 6.0, 1.6)]).scaled_by(Vec3::splat(0.001))
+}
+
+/// Moose antlers: a short beam each side, a broad cupped palm, a row of points along its edge.
+fn palmate_antlers() -> Mesh {
+    let mut v = vec![];
+    for s in [-1.0f32, 1.0] {
+        v.push(spike(Vec3::new(1.5 * s, -22.5, 40.0), Vec3::new(s, 0.0, 0.5), 6.0, 0.9));
+        let tilt = Quat::from_rotation_y(-0.6 * s);
+        v.push(Mesh::from(Sphere::new(1.0)).scaled_by(Vec3::new(4.0, 5.4, 0.6)).rotated_by(tilt).translated_by(Vec3::new(8.0 * s, -21.5, 44.0)));
+        for k in 0..6 {
+            let a = -1.25 + k as f32 * 0.5;
+            let edge = Vec3::new(3.5 * a.cos() * s, 4.9 * a.sin(), 0.0);
+            let out = tilt * Vec3::new(a.cos() * s, 0.7 * a.sin(), 0.0) + Vec3::Z * 0.7;
+            v.push(spike(Vec3::new(8.0 * s, -21.5, 44.0) + tilt * edge, out, 3.0, 0.7));
+        }
+    }
+    join(v).scaled_by(Vec3::splat(0.001))
+}
+
+/// The moose is built on the stag: take the stag's own antlers off.
+fn saw_off(mut commands: Commands, q: Query<(Entity, &Name), Added<Name>>, parents: Query<&ChildOf>, bodies: Query<&RealBody>) {
+    for (e, n) in &q {
+        if n.as_str() == "Stag_Horns" && find_body(e, &parents, &bodies).is_some_and(|b| b.species == Species::Moose) {
+            commands.entity(e).try_insert(Visibility::Hidden);
         }
     }
 }

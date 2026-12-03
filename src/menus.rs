@@ -36,6 +36,8 @@ impl Plugin for MenusPlugin {
             .add_systems(Update, (breed_input, breed_refresh).chain().run_if(in_state(GameState::BreedSelect)))
             .add_systems(Update, results_input.run_if(in_state(GameState::Results)))
             .add_systems(Update, (shop_input, shop_refresh).chain().run_if(in_state(GameState::Shop)))
+            .init_resource::<FormPreview>()
+            .add_systems(Update, pick_form.run_if(|s: Res<State<GameState>>| matches!(s.get(), GameState::BreedSelect | GameState::Shop)))
             .add_systems(Update, (spin_showroom, auto_advance))
             .add_systems(PreStartup, |mut sel: ResMut<MenuSel>| {
                 // HORSE_BREED=<index>: start the breed screen on that breed (debug / screenshots).
@@ -275,9 +277,7 @@ fn menu_scene(
         sel.idx = n;
     }
     let breed = if *state.get() == GameState::BreedSelect { BREEDS[sel.idx % BREEDS.len()] } else { run.breed };
-    let weight = if *state.get() == GameState::BreedSelect { 1.6 } else { run.player_stats().rider_weight };
-    let fat = if *state.get() == GameState::BreedSelect { 1.8 } else { run.player_stats().horse_weight };
-    spawn_show_horse(&mut commands, &ma, &mut mats, breed, &run.look, weight, fat, scope, spur_size(&run.player_stats()));
+    spawn_show_horse(&mut commands, &ma, &mut mats, breed, &run.look, scope, spur_size(&run.player_stats()));
     sel.dirty = true;
     sel.msg.clear();
 }
@@ -288,8 +288,6 @@ fn spawn_show_horse(
     mats: &mut Assets<StandardMaterial>,
     breed: Breed,
     look: &RiderLook,
-    weight: f32,
-    fat: f32,
     scope: DespawnOnExit<GameState>,
     spur: f32,
 ) {
@@ -299,19 +297,61 @@ fn spawn_show_horse(
         .spawn((
             Transform::from_xyz(3.6, 0.0, 0.0).with_scale(Vec3::splat(s)),
             Visibility::default(),
-            HorseAnim { speed: 8.0, pop: -1.0, fat, ..default() },
+            HorseAnim { speed: 8.0, pop: -1.0, ..default() },
             ShowHorse,
             scope,
         ))
         .id();
-    spawn_horse_model(commands, root, ma, mats, breed, look, weight, spur);
+    spawn_horse_model(commands, root, ma, mats, breed, look, spur);
 }
 
 /// Sponsor level to show on the showroom horse (shop only).
 #[derive(Resource, Default)]
 struct ShowSponsor(u8);
 
-fn spin_showroom(sponsor: Res<ShowSponsor>, time: Res<Time>, mut q: Query<(&mut Transform, &mut HorseAnim), With<ShowHorse>>, mut cam: Query<&mut Transform, (With<MainCamera>, Without<ShowHorse>)>) {
+/// Seconds left of showing the picked transformation on the turntable.
+#[derive(Resource, Default)]
+struct FormPreview(f32);
+
+#[derive(Component)]
+struct FormButton;
+
+#[derive(Component)]
+struct FormLabel;
+
+/// "Q turns you into": free to pick, on the title screen and in the shop (V or click).
+fn form_button(p: &mut ChildSpawnerCommands, f: &MenuFonts) {
+    p.spawn((
+        button(),
+        Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(12.0), padding: UiRect::axes(Val::Px(14.0), Val::Px(7.0)), border: UiRect::all(Val::Px(1.5)), border_radius: BorderRadius::all(Val::Px(6.0)), margin: UiRect::top(Val::Px(8.0)), ..default() },
+        BackgroundColor(CARD),
+        BorderColor::all(ACCENT.with_alpha(0.5)),
+        FormButton,
+    ))
+    .with_children(|b| {
+        b.spawn(ft(&f.display, "V", 18.0, MUTED));
+        b.spawn(ft(&f.display, "TRANSFORMS INTO", 19.0, MUTED));
+        b.spawn((ft(&f.display, "", 24.0, ACCENT), FormLabel));
+    });
+}
+
+fn pick_form(time: Res<Time>, keys: Res<ButtonInput<KeyCode>>, btn: Query<&Interaction, (Changed<Interaction>, With<FormButton>)>, mut run: ResMut<Run>, mut show: ResMut<FormPreview>, mut label: Query<&mut Text, With<FormLabel>>) {
+    show.0 = (show.0 - time.delta_secs()).max(0.0);
+    if keys.just_pressed(KeyCode::KeyV) || btn.iter().any(|i| *i == Interaction::Pressed) {
+        let next = run.form % FORM_TRAIN + 1;
+        run.form = next;
+        CHOSEN_FORM.store(next, std::sync::atomic::Ordering::Relaxed);
+        show.0 = 3.5;
+    }
+    for mut t in &mut label {
+        let name = FORM_NAMES[run.form as usize % FORM_NAMES.len()].to_uppercase();
+        if t.0 != name {
+            t.0 = name;
+        }
+    }
+}
+
+fn spin_showroom(preview: Res<FormPreview>, run: Res<Run>, sponsor: Res<ShowSponsor>, time: Res<Time>, mut q: Query<(&mut Transform, &mut HorseAnim), With<ShowHorse>>, mut cam: Query<&mut Transform, (With<MainCamera>, Without<ShowHorse>)>) {
     let close = std::env::var("HORSE_CLOSEUP").ok().and_then(|v| v.parse::<f32>().ok());
     // Debug close-up camera: only while a showroom horse is on screen (never in a race).
     if let Some(ang) = close.filter(|_| !q.is_empty()) {
@@ -327,6 +367,15 @@ fn spin_showroom(sponsor: Res<ShowSponsor>, time: Res<Time>, mut q: Query<(&mut 
         tr.rotation = Quat::from_rotation_y(close.unwrap_or(time.elapsed_secs() * 0.6));
         a.phase += time.delta_secs() * 5.0;
         a.sponsor = sponsor.0;
+        a.lance = run.levels[UP_JOUST];
+        a.sneakers = run.levels[UP_SNEAKERS] > 0;
+        a.form = run.form;
+        a.buffalo = if preview.0 > 0.0 { 1.0 } else { 0.0 };
+        // HORSE_FORM=<n>: show that transformation (screenshots)
+        if let Some(f) = std::env::var("HORSE_FORM").ok().and_then(|v| v.parse::<u8>().ok()) {
+            a.form = f;
+            a.buffalo = 1.0;
+        }
         if std::env::var("HORSE_CARROT").is_ok() {
             a.carrot = 1.0;
             a.carrot_len = 1.0;
@@ -518,8 +567,8 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
     let f = &*fonts;
     commands.spawn((menu_panel(860.0), DespawnOnExit(GameState::BreedSelect))).with_children(|p| {
         // logo
-        shadow_title(p, &f.western, "HORSE", 112.0, ACCENT);
-        p.spawn((ft(&f.display, "A RACING GAME ABOUT HORSES, FARTS, AND POOR DECISIONS", 22.0, MUTED), Node { margin: UiRect::top(Val::Px(-6.0)), ..default() }));
+        shadow_title(p, &f.western, "HORSE", 92.0, ACCENT);
+        p.spawn((ft(&f.display, "A RACING GAME ABOUT HORSE", 22.0, MUTED), Node { margin: UiRect::top(Val::Px(-6.0)), ..default() }));
 
         section(p, f, "CHOOSE YOUR STEED");
         p.spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(10.0), row_gap: Val::Px(10.0), width: Val::Px(700.0), ..default() }).with_children(|grid| {
@@ -573,17 +622,18 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
             }
         });
 
+        p.spawn(Node { width: Val::Px(700.0), ..default() }).with_children(|r| form_button(r, f));
         // actions, pinned to the bottom
         p.spawn(Node { flex_grow: 1.0, ..default() });
         p.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(10.0), width: Val::Px(700.0), margin: UiRect::top(Val::Px(16.0)), ..default() }).with_children(|a| {
             action_button(a, f, "RIDE", "ENTER", true, StartButton);
             a.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(10.0), ..default() }).with_children(|row| {
-                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "HOST ONLINE", "H", false, OnlineButton(Intent::Host)));
-                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "JOIN ONLINE", "J", false, OnlineButton(Intent::Join)));
-                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "YOUR COWBOY", "C", false, RiderButton));
+                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "HOST", "H", false, OnlineButton(Intent::Host)));
+                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "JOIN", "J", false, OnlineButton(Intent::Join)));
+                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "COWBOY", "C", false, RiderButton));
                 row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "DEATHMATCH", "X", false, DeathmatchButton));
             });
-            a.spawn((ft(&f.display, "W / S  OR  CLICK TO PICK A BREED   \u{2022}   YOUR RIDER IS LARGE. SO IS YOUR HORSE. THIS IS CANON.", 16.0, Color::srgba(1.0, 1.0, 1.0, 0.4)), Node { margin: UiRect::top(Val::Px(6.0)), ..default() }));
+            a.spawn((ft(&f.display, "W / S  OR  CLICK TO PICK A BREED", 16.0, Color::srgba(1.0, 1.0, 1.0, 0.4)), Node { margin: UiRect::top(Val::Px(6.0)), ..default() }));
         });
     });
 }
@@ -605,6 +655,18 @@ fn breed_input(
     rider_btn: Query<&Interaction, (Changed<Interaction>, With<RiderButton>)>,
 ) {
     let n = BREEDS.len();
+    // HORSE_SHOP=1: open the shop with money in the bank (screenshots).
+    if std::env::var("HORSE_SHOP").is_ok() {
+        *run = Run::fresh(BREEDS[sel.idx % n]);
+        run.money = 2000;
+        run.skill_points = 5;
+        run.levels[UP_SNEAKERS] = 2;
+        run.levels[UP_JOUST] = 2;
+        sel.idx = ROW_BET0;
+        sel.dirty = true;
+        next.set(GameState::Shop);
+        return;
+    }
     if keys.just_pressed(KeyCode::KeyC) || std::env::var("HORSE_RIDER_DEMO").is_ok() || rider_btn.iter().any(|i| *i == Interaction::Pressed) {
         next.set(GameState::Rider);
         return;
@@ -707,7 +769,7 @@ fn breed_refresh(
     for e in &show {
         commands.entity(e).despawn();
     }
-    spawn_show_horse(&mut commands, &ma, &mut mats, breed, &run.look, 1.6, 1.8, DespawnOnExit(GameState::BreedSelect), 1.0);
+    spawn_show_horse(&mut commands, &ma, &mut mats, breed, &run.look, DespawnOnExit(GameState::BreedSelect), 1.0);
     sponsor_show.0 = 0;
 }
 
@@ -717,7 +779,7 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
     let Some(r) = run.last.clone() else { return };
     let mut table = format!("   {:<5}{:<19}{:<13}{:<16}{:>6}\n", "", "RIDER", "BREED", "TIME", "POINTS");
     for (i, s) in r.standings.iter().enumerate() {
-        let t = s.time.map(|t| format!("{:.1}s", t)).unwrap_or("still galloping".into());
+        let t = s.time.map(|t| format!("{:.1}s", t)).unwrap_or(if crate::items::is_deathmatch() { "" } else { "still galloping" }.into());
         let mark = if s.is_player { ">>" } else { "  " };
         table += &format!("{mark} {:<5}{:<19}{:<13}{:<16}{:>6}\n", ordinal(i + 1), s.name, s.breed.info().name, t, s.score);
     }
@@ -744,6 +806,9 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
     ];
     if pts_rank == 1 && r.player_place != 1 {
         lines.insert(0, format!("MOST POINTS! Finished {} but out-scored everybody.", ordinal(r.player_place)));
+    }
+    if r.bet_staked > 0 {
+        lines.push(if r.bet_paid > 0 { format!("BOOKIE:  paid ${} on ${}. He looks unwell.", r.bet_paid, r.bet_staked) } else { format!("BOOKIE:  kept your ${}.", r.bet_staked) });
     }
     if r.strike {
         lines.push(format!("STRIKE {} / {} — three strikes and the run is glue.", run.strikes, MAX_STRIKES));
@@ -812,7 +877,10 @@ fn results_input(
 
 const ROW_SP: usize = NUM_UPGRADES;
 const ROW_GEAR0: usize = NUM_UPGRADES + 1;
-const ROW_NEXT: usize = ROW_GEAR0 + NUM_GEAR;
+const ROW_BET0: usize = ROW_GEAR0 + NUM_GEAR;
+const ROW_NEXT: usize = ROW_BET0 + 2;
+const BET_STEP: u32 = 50;
+const BET_NAMES: [&str; 2] = ["You to win", "You in the top 5"];
 const SHOP_ROWS: usize = ROW_NEXT + 1;
 
 #[derive(Component)]
@@ -859,6 +927,8 @@ fn shop_row(p: &mut ChildSpawnerCommands, f: &MenuFonts, i: usize) {
         (UPGRADES[i].name.to_string(), UPGRADES[i].max)
     } else if i == ROW_SP {
         ("Buy a Skill Point".to_string(), 0)
+    } else if i >= ROW_BET0 {
+        (BET_NAMES[i - ROW_BET0].to_string(), 0)
     } else {
         (GEAR[i - ROW_GEAR0].name.to_string(), 0)
     };
@@ -931,9 +1001,9 @@ fn currency_chip(p: &mut ChildSpawnerCommands, f: &MenuFonts, label: &str, color
 
 fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>) {
     let f = &*fonts;
-    commands.spawn((menu_panel(1280.0), DespawnOnExit(GameState::Shop))).with_children(|p| {
+    commands.spawn((menu_panel(1560.0), DespawnOnExit(GameState::Shop))).with_children(|p| {
         // header: title left, wallet right
-        p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, width: Val::Px(1060.0), column_gap: Val::Px(14.0), ..default() }).with_children(|h| {
+        p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, width: Val::Px(1440.0), column_gap: Val::Px(14.0), ..default() }).with_children(|h| {
             h.spawn(Node { flex_direction: FlexDirection::Column, flex_grow: 1.0, ..default() }).with_children(|t| {
                 shadow_title(t, &f.western, "TACK SHOP", 56.0, ACCENT);
                 t.spawn(ft(&f.display, "& OUTFITTER  \u{2022}  SPEND YOUR WINNINGS BEFORE THE HORSE DOES", 20.0, MUTED));
@@ -942,8 +1012,8 @@ fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>) {
             currency_chip(h, f, "SKILL POINTS", SP_BLUE, ShopSp);
         });
 
-        p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(26.0), width: Val::Px(1060.0), margin: UiRect::top(Val::Px(6.0)), ..default() }).with_children(|cols| {
-            cols.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Percent(50.0), ..default() }).with_children(|c| {
+        p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(26.0), width: Val::Px(1440.0), margin: UiRect::top(Val::Px(6.0)), ..default() }).with_children(|cols| {
+            cols.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Percent(33.3), ..default() }).with_children(|c| {
                 section(c, f, "STATS  \u{2022}  1 SP PER LEVEL, LAST 5 LEVELS 2 SP");
                 for i in 0..NUM_UPGRADES {
                     if UPGRADES[i].currency == Currency::Skill {
@@ -951,7 +1021,7 @@ fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>) {
                     }
                 }
             });
-            cols.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Percent(50.0), ..default() }).with_children(|c| {
+            cols.spawn(Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Percent(33.3), ..default() }).with_children(|c| {
                 section(c, f, "CASH");
                 shop_row(c, f, ROW_SP);
                 for i in 0..NUM_UPGRADES {
@@ -959,10 +1029,17 @@ fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>) {
                         shop_row(c, f, i);
                     }
                 }
+                section(c, f, "BOOKIE  \u{2022}  NEXT RACE");
+                for b in 0..2 {
+                    shop_row(c, f, ROW_BET0 + b);
+                }
+            });
+            cols.spawn((Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Percent(33.3), padding: UiRect::horizontal(Val::Px(8.0)), border_radius: BorderRadius::all(Val::Px(8.0)), ..default() }, BackgroundColor(Color::srgba(0.04, 0.035, 0.05, 0.72)))).with_children(|c| {
                 section(c, f, "OUTFITTER  \u{2022}  WEAPONS REPLACE THE PISTOL");
                 for g in 0..NUM_GEAR {
                     shop_row(c, f, ROW_GEAR0 + g);
                 }
+                form_button(c, f);
                 // item info card
                 c.spawn((
                     Node { flex_direction: FlexDirection::Column, row_gap: Val::Px(2.0), margin: UiRect::top(Val::Px(12.0)), padding: UiRect::all(Val::Px(12.0)), border: UiRect::left(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(6.0)), min_height: Val::Px(96.0), ..default() },
@@ -992,7 +1069,7 @@ fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>) {
 
         p.spawn(Node { flex_grow: 1.0, ..default() });
         // footer: status left, next race right
-        p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, width: Val::Px(1060.0), column_gap: Val::Px(20.0), ..default() }).with_children(|r| {
+        p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, width: Val::Px(1440.0), column_gap: Val::Px(20.0), ..default() }).with_children(|r| {
             r.spawn((ft(&f.display, "", 19.0, MUTED), ShopHeader, Node { flex_grow: 1.0, ..default() }));
             r.spawn(Node { width: Val::Px(520.0), flex_direction: FlexDirection::Column, ..default() }).with_children(|b| {
                 b.spawn((
@@ -1086,6 +1163,17 @@ fn shop_input(
         sel.msg = "+1 skill point. (It's mostly confidence.)".into();
         return;
     }
+    if i >= ROW_BET0 {
+        let b = i - ROW_BET0;
+        if run.money < BET_STEP {
+            sel.msg = "The bookie does not take IOUs.".into();
+            return;
+        }
+        run.money -= BET_STEP;
+        run.bets[b] += BET_STEP;
+        sel.msg = format!("${} on it. Pays ${}.", run.bets[b], (run.bets[b] as f32 * (1.0 + run.bet_odds()[b])) as u32);
+        return;
+    }
     if i >= ROW_GEAR0 {
         let g = i - ROW_GEAR0;
         let def = &GEAR[g];
@@ -1093,9 +1181,6 @@ fn shop_input(
             if let Some(w) = def.weapon {
                 run.weapon = if run.weapon == w { 0 } else { w };
                 sel.msg = format!("Now carrying: {}", WEAPON_NAMES[run.weapon as usize]);
-            } else if let Some(fm) = def.form {
-                run.form = if run.form == fm { FORM_NONE } else { fm };
-                sel.msg = format!("[Q] now turns you into: {}", FORM_NAMES[run.form as usize]);
             } else {
                 sel.msg = "Already yours. It looks great on you.".into();
             }
@@ -1109,9 +1194,6 @@ fn shop_input(
         run.owned[g] = true;
         if let Some(w) = def.weapon {
             run.weapon = w;
-        }
-        if let Some(fm) = def.form {
-            run.form = fm;
         }
         sel.msg = format!("Bought the {}!", def.name);
         return;
@@ -1139,10 +1221,7 @@ fn shop_input(
         Currency::Skill => run.skill_points -= cost,
     }
     run.levels[i] += 1;
-    sel.msg = match i {
-        UP_DIET => format!("Rider lost some weight! Energy refill now x{:.2}", 1.6 / run.player_stats().rider_weight),
-        _ => format!("{} upgraded to level {}!", def.name, run.levels[i]),
-    };
+    sel.msg = format!("{} upgraded to level {}!", def.name, run.levels[i]);
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -1197,14 +1276,20 @@ fn shop_refresh(
             let p = sp_price(run.sp_bought);
             return (format!("${p}"), if run.money >= p { ACCENT } else { Color::srgba(1.0, 0.4, 0.35, 1.0) }, Color::srgba(1.0, 0.79, 0.24, 0.15));
         }
-        if i >= ROW_GEAR0 && i < ROW_NEXT {
+        if (ROW_BET0..ROW_NEXT).contains(&i) {
+            let b = i - ROW_BET0;
+            let odds = run.bet_odds()[b];
+            let s = if run.bets[b] > 0 { format!("${} AT {odds}/1", run.bets[b]) } else { format!("{odds}/1") };
+            return (s, ACCENT, Color::srgba(1.0, 0.79, 0.24, 0.15));
+        }
+        if i >= ROW_GEAR0 && i < ROW_BET0 {
             let g = i - ROW_GEAR0;
             let d = &GEAR[g];
             return if !run.owned[g] {
                 (format!("${}", d.price), if run.money >= d.price { ACCENT } else { Color::srgba(1.0, 0.4, 0.35, 1.0) }, Color::srgba(1.0, 0.79, 0.24, 0.15))
-            } else if d.weapon.is_some_and(|w| w == run.weapon) || d.form.is_some_and(|f| f == run.form) {
+            } else if d.weapon.is_some_and(|w| w == run.weapon) {
                 ("EQUIPPED".into(), green, Color::srgba(0.35, 0.85, 0.45, 0.18))
-            } else if d.weapon.is_some() || d.form.is_some() {
+            } else if d.weapon.is_some() {
                 ("EQUIP".into(), Color::WHITE, Color::srgba(1.0, 1.0, 1.0, 0.12))
             } else {
                 ("OWNED".into(), green, Color::srgba(0.35, 0.85, 0.45, 0.18))
@@ -1240,16 +1325,19 @@ fn shop_refresh(
     let (title, desc) = match cur {
         i if i < NUM_UPGRADES => (UPGRADES[i].name.to_string(), UPGRADES[i].desc.to_string()),
         ROW_SP => ("Buy a Skill Point".to_string(), "Trade cash for a skill point. Gets pricier every time you do it.".to_string()),
-        i if (ROW_GEAR0..ROW_NEXT).contains(&i) => (GEAR[i - ROW_GEAR0].name.to_string(), GEAR[i - ROW_GEAR0].desc.to_string()),
+        i if (ROW_BET0..ROW_NEXT).contains(&i) => (
+            BET_NAMES[i - ROW_BET0].to_string(),
+            "$50 a click, on the next race. Other prices: Political Pete 2/1, Abraham Lincoln 3/1, the rest 12/1.".to_string(),
+        ),
+        i if (ROW_GEAR0..ROW_BET0).contains(&i) => (GEAR[i - ROW_GEAR0].name.to_string(), GEAR[i - ROW_GEAR0].desc.to_string()),
         _ => ("Next Race".to_string(), "Onward. The horse is ready. Mostly.".to_string()),
     };
     let st = run.player_stats();
     let footer = format!(
-        "IN HAND: {}   \u{2022}   STRIKES {}/{}   \u{2022}   HORSE WEIGHT {:.2}",
+        "IN HAND: {}   \u{2022}   STRIKES {}/{}",
         WEAPON_NAMES[run.weapon as usize % WEAPON_NAMES.len()].to_uppercase(),
         run.strikes,
-        MAX_STRIKES,
-        st.horse_weight
+        MAX_STRIKES
     );
     let next_label = format!("{}  \u{2022}  RACE {} OF {}", map_for(run.race_index).name.to_uppercase(), run.race_index + 1, RACES_PER_RUN);
     // BUY button: say what it'll do for the selected row; hidden when there's nothing to do.
@@ -1257,13 +1345,14 @@ fn shop_refresh(
         (String::new(), false)
     } else if cur < NUM_UPGRADES && run.levels[cur] >= UPGRADES[cur].max {
         (String::new(), false)
-    } else if (ROW_GEAR0..ROW_NEXT).contains(&cur) && run.owned[cur - ROW_GEAR0] {
+    } else if (ROW_BET0..ROW_NEXT).contains(&cur) {
+        ("BET  $50".to_string(), true)
+    } else if (ROW_GEAR0..ROW_BET0).contains(&cur) && run.owned[cur - ROW_GEAR0] {
         let d = &GEAR[cur - ROW_GEAR0];
-        match (d.weapon, d.form) {
-            (Some(w), _) if w == run.weapon => ("UNEQUIP".to_string(), true),
-            (_, Some(f)) if f == run.form => ("UNEQUIP".to_string(), true),
-            (Some(_), _) | (_, Some(_)) => ("EQUIP".to_string(), true),
-            _ => (String::new(), false),
+        match d.weapon {
+            Some(w) if w == run.weapon => ("UNEQUIP".to_string(), true),
+            Some(_) => ("EQUIP".to_string(), true),
+            None => (String::new(), false),
         }
     } else {
         (format!("BUY  {}", badge(cur).0), true)
@@ -1296,7 +1385,7 @@ fn shop_refresh(
     for e in &show {
         commands.entity(e).despawn();
     }
-    spawn_show_horse(&mut commands, &ma, &mut mats, run.breed, &run.look, st.rider_weight, st.horse_weight, DespawnOnExit(GameState::Shop), spur_size(&st));
+    spawn_show_horse(&mut commands, &ma, &mut mats, run.breed, &run.look, DespawnOnExit(GameState::Shop), spur_size(&st));
     sponsor_lvl.0 = st.sponsor;
 }
 
@@ -1522,5 +1611,5 @@ fn rider_refresh(
     for e in &show {
         commands.entity(e).despawn();
     }
-    spawn_show_horse(&mut commands, &ma, &mut mats, run.breed, &run.look, 1.6, 1.8, DespawnOnExit(GameState::Rider), spur_size(&run.player_stats()));
+    spawn_show_horse(&mut commands, &ma, &mut mats, run.breed, &run.look, DespawnOnExit(GameState::Rider), spur_size(&run.player_stats()));
 }

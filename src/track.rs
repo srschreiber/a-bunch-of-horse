@@ -15,6 +15,8 @@ use crate::GameState;
 pub const SAMPLES: usize = 1200;
 /// Nominal half-width; the real one varies along the lap (`Track::hw`).
 pub const HALF_WIDTH: f32 = 12.0;
+/// Deathmatch: radius of the round arena (centred on the origin).
+pub const ARENA_R: f32 = 130.0;
 /// How far past the dirt edge you can run on the grass before an invisible limit turns you back.
 pub const RUNOFF: f32 = 34.0;
 
@@ -38,7 +40,7 @@ pub struct Track {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Shortcut {
-    /// Much shorter but narrow and extremely twisty; a rickety bridge only holds skinny horses.
+    /// Much shorter but twisty, with a rickety bridge in the middle.
     GoatTrail,
     /// Longer, wide and gently curving: a top-speed build's dream.
     Highway,
@@ -57,7 +59,7 @@ impl Shortcut {
     }
     pub fn blurb(self) -> &'static str {
         match self {
-            Shortcut::GoatTrail => "short + twisty. bridge limit: skinny horses only (weight 1.5)",
+            Shortcut::GoatTrail => "short + twisty. the bridge is probably fine",
             Shortcut::Highway => "long + fast. bring top speed",
             Shortcut::SkyRoad => "held up by balloons. do NOT look down. stay off the edges",
         }
@@ -70,8 +72,6 @@ pub const SKY_H: f32 = 11.0;
 pub const RAMP_LEN: f32 = 90.0;
 pub const RAMP_H: f32 = 9.0;
 
-/// Bridge weight limit on the Goat Trail (horse weight incl. snacks).
-pub const BRIDGE_LIMIT: f32 = 1.5;
 
 /// A shortcut: its own (open) centreline that leaves the main track at s_a and rejoins at s_b, on side.
 pub struct Branch {
@@ -437,8 +437,9 @@ impl Track {
                 hw[i] = (prev[(i + n - 1) % n] + 2.0 * prev[i] + prev[(i + 1) % n]) * 0.25;
             }
         }
-        // the arena is one fat ring of dirt
-        let hw = if m.arena { vec![34.0; n] } else { hw };
+        // the arena is open ground: the "track" is as wide as the whole field
+        let hw = if m.arena { vec![66.0; n] } else { hw };
+        let elev = if m.arena { vec![0.0; n] } else { elev };
         let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None };
         if !m.arena {
             track.build_branches();
@@ -510,7 +511,7 @@ impl Track {
             let k = (chord / 4.0) as usize;
             for q in 1..k {
                 let u = q as f32 / k as f32;
-                // gentle enough to ride at speed: the saving is real, the risk is the bridge and the narrow edges
+                // gentle enough to ride at speed: the saving is real, the risk is the edges
                 poly.push(a1.lerp(b1, u) + perp * (u * waves * std::f32::consts::PI).sin() * 7.0);
             }
             poly.push(b1);
@@ -520,7 +521,7 @@ impl Track {
                 continue;
             }
             taken.push((self.cum[i], self.cum[j]));
-            self.push_branch(Shortcut::GoatTrail, pts, i, j, side, 5.5);
+            self.push_branch(Shortcut::GoatTrail, pts, i, j, side, 8.5);
             break;
         }
 
@@ -608,7 +609,7 @@ impl Track {
                 continue;
             }
             taken.push((self.cum[i], self.cum[j]));
-            self.push_branch(Shortcut::SkyRoad, pts, i, j, side, 5.0);
+            self.push_branch(Shortcut::SkyRoad, pts, i, j, side, 7.0);
             break;
         }
         for b in &self.branches {
@@ -1008,7 +1009,8 @@ pub fn spawn_track(
         let divot = if hash((u * 24.0) as i32, (v * 24.0) as i32, 41) > 0.6 { -(0.15 - cell.length()).max(0.0) * 1.5 } else { 0.0 };
         fbm(u, v, 23) * 0.8 - 0.25 * lane + peb + divot + 0.25 * vnoise(u, v, 128, 77)
     });
-    let mut dirt_mesh = track.ribbon_w(|w| (-w, w), 0.0);
+    let edges: &[f32] = if map.arena { &[] } else { &[-1.0, 1.0] };
+    let mut dirt_mesh = if map.arena { arena_disc() } else { track.ribbon_w(|w| (-w, w), 0.0) };
     let _ = dirt_mesh.generate_tangents();
     // Large-scale light/dark patches (world-space, non-repeating) so the 8 m texture tile doesn't
     // read as a pattern at speed: damp and dry dirt, worn patches.
@@ -1050,15 +1052,15 @@ pub fn spawn_track(
         DespawnOnExit(GameState::Race),
     ));
     let skirt_m = flat(mats, map.dirt.mix(&Color::BLACK, 0.45));
-    for side in [-1.0f32, 1.0] {
+    for &side in edges {
         commands.spawn((Mesh3d(meshes.add(track.skirt(side, 0.6, 2.5))), MeshMaterial3d(skirt_m.clone()), DespawnOnExit(GameState::Race)));
     }
     // a strip of trampled verge just outside the dirt (no fence: you can run wide, the grass slows you)
-    for side in [-1.0f32, 1.0] {
+    for &side in edges {
         commands.spawn((Mesh3d(meshes.add(track.ribbon_w(move |w| if side > 0.0 { (w, w + 1.4) } else { (-w - 1.4, -w) }, -0.02))), MeshMaterial3d(flat(mats, map.ground.mix(&Color::BLACK, 0.15))), DespawnOnExit(GameState::Race)));
     }
     let white = flat(mats, Color::srgb(0.95, 0.95, 0.92));
-    for side in [-1.0f32, 1.0] {
+    for &side in edges {
         commands.spawn((
             Mesh3d(meshes.add(track.ribbon_w(move |w| if side > 0.0 { (w - 0.5, w) } else { (-w, -w + 0.5) }, 0.02))),
             MeshMaterial3d(white.clone()),
@@ -1073,7 +1075,7 @@ pub fn spawn_track(
     let n0 = normal(t0);
     let rot = Quat::from_rotation_y(heading_of(t0));
     let e0 = track.elev[0];
-    let cells = (hw * 2.0) as i32;
+    let cells = if map.arena { 0 } else { (hw * 2.0) as i32 };
     for c in 0..cells {
         for r in 0..2 {
             let lat = -hw + 0.5 + c as f32;
@@ -1088,7 +1090,7 @@ pub fn spawn_track(
     }
     let red = flat(mats, Color::srgb(0.85, 0.15, 0.12));
     let pole = meshes.add(Cuboid::new(0.6, 9.0, 0.6));
-    for side in [-1.0, 1.0] {
+    for &side in edges {
         let p = track.pts[0] + n0 * (hw + 1.5) * side;
         commands.spawn((
             Mesh3d(pole.clone()),
@@ -1097,18 +1099,22 @@ pub fn spawn_track(
             DespawnOnExit(GameState::Race),
         ));
     }
+    if !map.arena {
     commands.spawn((
         Mesh3d(meshes.add(Cuboid::new(hw * 2.0 + 4.0, 1.8, 0.4))),
         MeshMaterial3d(red.clone()),
         Transform::from_translation(v3(track.pts[0], e0 + 9.0)).with_rotation(rot),
         DespawnOnExit(GameState::Race),
     ));
+    }
 
     // No fences: the course is open, the grass just slows you. Chevron boards on the outside of the
     // sharper bends show which way it goes (and where the runoff ends).
     let post = meshes.add(Cuboid::new(0.25, 1.4, 0.25));
     let fence = flat(mats, Color::srgb(0.98, 0.98, 0.98));
-    {
+    if map.arena {
+        arena_fence(commands, meshes, mats);
+    } else {
         let board = meshes.add(Cuboid::new(2.6, 1.3, 0.12));
         let bar = meshes.add(Cuboid::new(0.32, 1.0, 0.14));
         let black_m = flat(mats, Color::srgb(0.06, 0.06, 0.06));
@@ -1363,7 +1369,7 @@ pub fn spawn_track(
     // Grandstand + crowd near the finish line
     let stand_m = flat(mats, Color::srgb(0.55, 0.55, 0.6));
     let person = meshes.add(Cuboid::new(0.6, 1.0, 0.5));
-    let side = 1.0;
+    let side = if map.arena && (track.pts[0] + n0).length() < track.pts[0].length() { -1.0 } else { 1.0 };
     let base = track.pts[0] + n0 * (hw + RUNOFF + 3.0) * side;
     for row in 0..4 {
         let h = row as f32 * 1.0;
@@ -1818,4 +1824,56 @@ fn make_normal_map(images: &mut Assets<Image>, size: u32, strength: f32, f: impl
         ..ImageSamplerDescriptor::linear()
     });
     images.add(img)
+}
+/// The deathmatch field: a flat disc of dirt.
+fn arena_disc() -> Mesh {
+    let (rings, segs) = (12usize, 96usize);
+    let mut pos: Vec<[f32; 3]> = vec![];
+    let mut uv: Vec<[f32; 2]> = vec![];
+    let mut idx: Vec<u32> = vec![];
+    for r in 0..=rings {
+        for s in 0..=segs {
+            let a = s as f32 / segs as f32 * std::f32::consts::TAU;
+            let d = (ARENA_R + 3.0) * r as f32 / rings as f32;
+            pos.push([a.cos() * d, 0.0, a.sin() * d]);
+            uv.push([a.cos() * d / 26.0, a.sin() * d / 26.0]);
+        }
+    }
+    let w = segs as u32 + 1;
+    for r in 0..rings as u32 {
+        for s in 0..segs as u32 {
+            let a = r * w + s;
+            idx.extend([a, a + 1, a + w, a + 1, a + w + 1, a + w]);
+        }
+    }
+    let nor = vec![[0.0f32, 1.0, 0.0]; pos.len()];
+    Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+        .with_inserted_indices(bevy::mesh::Indices::U32(idx))
+}
+
+/// Rodeo fence around the deathmatch field.
+fn arena_fence(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>) {
+    let wood = flat(mats, Color::srgb(0.5, 0.33, 0.18));
+    let red = flat(mats, Color::srgb(0.75, 0.15, 0.1));
+    let n = 120;
+    let r = ARENA_R + 1.0;
+    let len = std::f32::consts::TAU * r / n as f32;
+    let post = meshes.add(Cuboid::new(0.4, 3.2, 0.4));
+    let rail = meshes.add(Cuboid::new(len + 0.1, 0.28, 0.14));
+    for k in 0..n {
+        let a = k as f32 / n as f32 * std::f32::consts::TAU;
+        let p = Vec2::new(a.cos(), a.sin()) * r;
+        let turn = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - a);
+        commands
+            .spawn((Transform::from_translation(v3(p, 0.0)).with_rotation(turn), Visibility::default(), DespawnOnExit(GameState::Race)))
+            .with_children(|c| {
+                c.spawn((Mesh3d(post.clone()), MeshMaterial3d(wood.clone()), Transform::from_xyz(-len * 0.5, 1.5, 0.0)));
+                for (y, m) in [(0.8f32, &wood), (1.7, &wood), (2.6, &red)] {
+                    c.spawn((Mesh3d(rail.clone()), MeshMaterial3d(m.clone()), Transform::from_xyz(0.0, y, 0.0)));
+                }
+            });
+    }
 }

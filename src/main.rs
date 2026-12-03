@@ -3,6 +3,7 @@
 mod audio;
 mod catchphrase;
 mod data;
+mod foley;
 mod gfx;
 mod hud;
 mod items;
@@ -85,6 +86,7 @@ fn main() {
         return;
     }
     let testing = std::env::var("HORSE_AUTOPLAY").is_ok();
+    let test_window = testing || std::env::var("HORSE_SHOTS").is_ok();
     // Steam first: the overlay has to hook in before the renderer creates its device.
     #[cfg(feature = "steam")]
     let steam = steam::init();
@@ -92,6 +94,12 @@ fn main() {
     #[cfg(feature = "steam")]
     if let Some(s) = steam {
         app.insert_resource(s).add_plugins(net::SteamNetPlugin);
+    }
+    if test_window {
+        // hidden and unfocused: keep running at full speed anyway
+        // (balance runs, which take no screenshots, are capped at 50 fps to stay out of the way)
+        let mode = if std::env::var("HORSE_SHOTS").is_ok() { bevy::winit::UpdateMode::Continuous } else { bevy::winit::UpdateMode::reactive_low_power(std::time::Duration::from_millis(20)) };
+        app.insert_resource(bevy::winit::WinitSettings { focused_mode: mode, unfocused_mode: mode });
     }
     if testing {
         app.add_plugins((
@@ -102,10 +110,14 @@ fn main() {
     app
         .add_plugins(DefaultPlugins.set(AssetPlugin { file_path: asset_dir(), ..default() }).set(WindowPlugin {
             primary_window: Some(Window {
-                title: "HORSE".into(),
-                resolution: WindowResolution::new(1600, 900),
+                title: if test_window { "HORSE (automated test)".into() } else { "HORSE".into() },
+                resolution: if testing && std::env::var("HORSE_SHOTS").is_err() { WindowResolution::new(480, 270) } else { WindowResolution::new(1600, 900) },
+                // automated runs have no window on screen (HORSE_SHOW=1 to watch one)
+                focused: !test_window,
+                visible: !test_window || std::env::var("HORSE_SHOW").is_ok(),
+                skip_taskbar: test_window,
                 // Native-res borderless fullscreen by default (F11 toggles); windowed for autoplay tests.
-                mode: if testing { WindowMode::Windowed } else { WindowMode::BorderlessFullscreen(MonitorSelection::Current) },
+                mode: if test_window { WindowMode::Windowed } else { WindowMode::BorderlessFullscreen(MonitorSelection::Current) },
                 ..default()
             }),
             ..default()
@@ -120,7 +132,7 @@ fn main() {
         .init_resource::<model::ModelAssets>()
         .init_resource::<SkyMat>()
         .add_systems(Startup, (setup_global, time_scale))
-        .add_plugins((menus::MenusPlugin, race::RacePlugin, hud::HudPlugin, audio::AudioFxPlugin, net::NetPlugin, real::RealModelsPlugin, items::ItemsPlugin, speedfx::SpeedFxPlugin, pad::PadPlugin, props::PropsPlugin))
+        .add_plugins((menus::MenusPlugin, race::RacePlugin, hud::HudPlugin, audio::AudioFxPlugin, net::NetPlugin, real::RealModelsPlugin, items::ItemsPlugin, speedfx::SpeedFxPlugin, pad::PadPlugin, props::PropsPlugin, foley::FoleyPlugin))
         .init_resource::<catchphrase::Catchphrase>()
         .init_resource::<catchphrase::PhraseBank>()
         .add_systems(Update, (model::animate_parts, debug_shots, toggle_fullscreen, follow_sky, catchphrase::poll_catchphrase, catchphrase::sync_phrase_bank))

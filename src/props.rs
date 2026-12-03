@@ -17,7 +17,7 @@ pub struct PropsPlugin;
 
 impl Plugin for PropsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (spin, drive_tractors, stuck_trucks, drift_balloons, crows, flap, blobs, bob, sign_hits, bigfoot_hunts, strides, client_bigfoots, tumbleweeds).run_if(in_state(GameState::Race)));
+        app.add_systems(Update, (spin, drive_tractors, stuck_trucks, drift_balloons, crows, flap, blobs, bob, sign_hits, bigfoot_hunts, strides, client_bigfoots, tumbleweeds, train_smoke).run_if(in_state(GameState::Race)));
         if std::env::var("HORSE_PROPCAM").is_ok() {
             app.add_systems(PostUpdate, prop_cam.before(bevy::transform::TransformSystems::Propagate).run_if(in_state(GameState::Race)));
         }
@@ -1225,6 +1225,11 @@ pub fn spook_spots(track: &Track, time: f32) -> Vec<(Vec2, f32)> {
     v
 }
 
+/// Where the rattlesnakes are (they never move).
+pub fn snake_spots(track: &Track) -> Vec<Vec2> {
+    spook_layout(track).snakes
+}
+
 #[derive(Component)]
 struct Tumbleweed(usize);
 
@@ -1285,6 +1290,25 @@ fn tumbleweeds(race: Res<crate::race::RaceState>, track: Option<Res<Track>>, mut
                 tr.rotation = Quat::from_axis_angle(v3(tan, 0.0).normalize_or(Vec3::Z), -weed.3 * t * WEED_SPEED / 1.0);
             }
             None => *vis = Visibility::Hidden,
+        }
+    }
+}
+
+/// Steam trains (the transformation) smoke like one.
+fn train_smoke(time: Res<Time>, mut commands: Commands, fx: Option<Res<PropFx>>, horses: Query<&crate::race::Horse>, mut t: Local<f32>) {
+    let Some(fx) = fx else { return };
+    *t += time.delta_secs();
+    if *t < 0.06 {
+        return;
+    }
+    *t = 0.0;
+    let mut rng = rand::thread_rng();
+    for h in &horses {
+        if h.plowing() && h.stats.form == crate::data::FORM_TRAIN {
+            let f = Vec2::new(h.heading.sin(), h.heading.cos());
+            let at = v3(h.pos + f * 2.9, ground(h.pos) + h.air() + 3.9);
+            let drift = v3(f * h.speed * 0.8, 5.0) + Vec3::new(rng.gen_range(-0.8..0.8), 0.0, rng.gen_range(-0.8..0.8));
+            spawn_blob(&mut commands, &fx, &fx.smoke, at, drift, 0.5, 0.8, 1.6, 0.0);
         }
     }
 }

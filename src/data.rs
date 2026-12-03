@@ -248,14 +248,10 @@ pub struct HorseStats {
     pub rocket_time: f32,
     pub fart_scale: f32,
     pub scale: f32,
-    /// Rider girth. 1.0 = "big boned". Divides energy regen.
-    pub rider_weight: f32,
     pub buffalo_time: f32,
     pub buffalo_recharge: f32,
     /// 0 = locked.
     pub kick_recharge: f32,
-    /// Horse girth. Starts chonky (1.8); 1.0 = athletic. Hurts accel + turning.
-    pub horse_weight: f32,
     /// Seconds between spurs.
     pub spur_cooldown: f32,
     /// Multiplier on wall-crash damage.
@@ -279,7 +275,7 @@ pub struct HorseStats {
     /// AI riders only: driving skill 0..1 (racing line, corner speed, jump timing, item and boost smarts).
     #[serde(default)]
     pub ai_skill: f32,
-    /// What [Q] turns you into: FORM_NONE until you buy one at the outfitter.
+    /// What [Q] turns you into: a FORM_* picked for free in the menus.
     #[serde(default)]
     pub form: u8,
     /// Drift grip from the Saddle: tighter slides (added to handling's drift quality).
@@ -304,7 +300,10 @@ pub const FORM_BUFFALO: u8 = 1;
 pub const FORM_RHINO: u8 = 2;
 pub const FORM_TREX: u8 = 3;
 pub const FORM_MOOSE: u8 = 4;
-pub const FORM_NAMES: [&str; 5] = ["Nothing", "Cape Buffalo", "Rhino", "T-Rex", "Moose"];
+pub const FORM_TRAIN: u8 = 5;
+pub const FORM_NAMES: [&str; 6] = ["Nothing", "Cape Buffalo", "Rhino", "T-Rex", "Moose", "Steam Train"];
+/// The transformation picked in the menus (free, all the same); new runs start with it.
+pub static CHOSEN_FORM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(FORM_BUFFALO);
 
 fn one() -> f32 {
     1.0
@@ -323,11 +322,11 @@ impl HorseStats {
         let lean = |_v: f32, mean: f32| mean;
         HorseStats {
             top_speed: lean(i.top_speed, 28.2),
-            accel: lean(i.accel, 11.1),
-            handling: lean(i.handling, 2.55),
+            accel: lean(i.accel, 6.9),
+            handling: lean(i.handling, 1.9),
             max_health: lean(i.health, 94.0),
             max_energy: 100.0,
-            energy_regen: 9.0,
+            energy_regen: 5.6,
             spur_damage: 20.0,
             spur_power: 1.0,
             gut: i.gut,
@@ -335,11 +334,9 @@ impl HorseStats {
             fart_scale: 1.0,
             // every breed the same size, same hitbox
             scale: 1.0,
-            rider_weight: 1.6,
             buffalo_time: 4.0,
             buffalo_recharge: 30.0,
             kick_recharge: 20.0,
-            horse_weight: 1.8,
             spur_cooldown: 5.5,
             wall_damage: 1.0,
             health_regen: 1.0,
@@ -528,20 +525,19 @@ pub struct UpgradeDef {
     pub max: u8,
 }
 
-pub const NUM_UPGRADES: usize = 19;
-pub const UP_JOUST: usize = 18;
+pub const NUM_UPGRADES: usize = 18;
+pub const UP_JOUST: usize = 17;
 /// Where every skill stat starts (out of 15).
 pub const BASE_LEVEL: u8 = 3;
-pub const UP_BLINDERS: usize = 17;
-pub const UP_SADDLE: usize = 15;
-pub const UP_SNEAKERS: usize = 16;
-pub const UP_SPONSOR: usize = 13;
-pub const UP_BOUNTY: usize = 14;
-pub const UP_HELMET: usize = 12;
-pub const UP_CARDIO: usize = 11;
-pub const UP_DIET: usize = 8;
-pub const UP_MULE_KICK: usize = 9;
-pub const UP_BUFFALO: usize = 10;
+pub const UP_BLINDERS: usize = 16;
+pub const UP_SADDLE: usize = 14;
+pub const UP_SNEAKERS: usize = 15;
+pub const UP_SPONSOR: usize = 12;
+pub const UP_BOUNTY: usize = 13;
+pub const UP_HELMET: usize = 11;
+pub const UP_ACCEL: usize = 10;
+pub const UP_MULE_KICK: usize = 8;
+pub const UP_BUFFALO: usize = 9;
 
 pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     UpgradeDef { name: "Carrot", desc: "Bigger carrot (energy) bar and faster refill: longer Shift boosts.", currency: Currency::Skill, base_cost: 1, max: 15 },
@@ -552,10 +548,9 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     UpgradeDef { name: "Spur Power", desc: "Each spur kicks harder.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Beans", desc: "Can of Beans blasts harder and leaves a bigger cloud.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Handling", desc: "Sharper steering and drifting.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Rider Weight", desc: "Lighter rider: carrot bar refills faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Mule Kick", desc: "Mule Kick [C] recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Transformation", desc: "Your [Q] transformation (Cape Buffalo, Rhino, T-Rex or Moose, bought at the outfitter) lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster (and a slimmer horse turns better).", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Transformation", desc: "Your [Q] transformation lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Mud Hooves", desc: "Less slowdown when you run wide onto the grass.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef {
         name: "Sponsor Deal",
@@ -617,29 +612,23 @@ pub struct GearDef {
     pub price: u32,
     /// Some(weapon index) if this replaces the pistol.
     pub weapon: Option<u8>,
-    /// Some(FORM_*) if this is a [Q] transformation (one equipped at a time).
-    pub form: Option<u8>,
 }
 
-pub const NUM_GEAR: usize = 12;
-pub const GEAR_BAGS: usize = 11;
+pub const NUM_GEAR: usize = 8;
+pub const GEAR_BAGS: usize = 7;
 pub const GEAR_VEST: usize = 0;
 pub const GEAR_SILVER_SPURS: usize = 5;
 pub const GEAR_GOLD_SPURS: usize = 6;
 
 pub const GEAR: [GearDef; NUM_GEAR] = [
-    GearDef { name: "Bulletproof Vest", desc: "Cast iron, under the shirt. Bullets do 60% less, everything else 20% less.", price: 450, weapon: None, form: None },
-    GearDef { name: "Scattergun", desc: "Replaces the pistol. Wide spray of buckshot: brutal up close, useless far away.", price: 400, weapon: Some(1), form: None },
-    GearDef { name: "Cavalry Sabre", desc: "Replaces the pistol. Swing at whoever's right beside you. MASSIVE damage, arm's reach only.", price: 350, weapon: Some(2), form: None },
-    GearDef { name: "Dynamite Sticks", desc: "Replaces the pistol. Lob a lit stick ahead: big blast, hurts everyone near it.", price: 450, weapon: Some(3), form: None },
-    GearDef { name: "Stun Grenades", desc: "Replaces the pistol. Lob a flashbang: little damage, but everyone nearby is dazed and slowed.", price: 350, weapon: Some(4), form: None },
-    GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total).", price: 300, weapon: None, form: None },
-    GearDef { name: "Golden Rowels", desc: "Solid gold spurs. Two extra charges (5 total) and they come back 25% faster.", price: 700, weapon: None, form: None },
-    GearDef { name: "Cape Buffalo", desc: "[Q] turns your horse into a African Cape Buffalo for a few seconds: a bit faster, and it PLOWS anyone it touches.", price: 400, weapon: None, form: Some(FORM_BUFFALO) },
-    GearDef { name: "Rhino", desc: "[Q] turns your horse into a rhino. Same as the buffalo (faster, plows everyone), different horn.", price: 400, weapon: None, form: Some(FORM_RHINO) },
-    GearDef { name: "T-Rex", desc: "[Q] turns your horse into a T-Rex. Same as the buffalo (faster, plows everyone), much louder.", price: 400, weapon: None, form: Some(FORM_TREX) },
-    GearDef { name: "Moose", desc: "[Q] turns your horse into a bull moose. Same as the buffalo (faster, plows everyone), bigger antlers.", price: 400, weapon: None, form: Some(FORM_MOOSE) },
-    GearDef { name: "Saddle Bags", desc: "Leather bags either side: carry a second item. Pick up a horseshoe with your hands full and it goes in the bag.", price: 350, weapon: None, form: None },
+    GearDef { name: "Bulletproof Vest", desc: "Cast iron, under the shirt. Bullets do 60% less, everything else 20% less.", price: 450, weapon: None },
+    GearDef { name: "Scattergun", desc: "Replaces the pistol. Wide spray of buckshot: brutal up close, useless far away.", price: 400, weapon: Some(1) },
+    GearDef { name: "Cavalry Sabre", desc: "Replaces the pistol. Swing at whoever's right beside you. MASSIVE damage, arm's reach only.", price: 350, weapon: Some(2) },
+    GearDef { name: "Dynamite Sticks", desc: "Replaces the pistol. Lob a lit stick ahead: big blast, hurts everyone near it.", price: 450, weapon: Some(3) },
+    GearDef { name: "Stun Grenades", desc: "Replaces the pistol. Lob a flashbang: little damage, but everyone nearby is dazed and slowed.", price: 350, weapon: Some(4) },
+    GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total).", price: 300, weapon: None },
+    GearDef { name: "Golden Rowels", desc: "Solid gold spurs. Two extra charges (5 total) and they come back 25% faster.", price: 700, weapon: None },
+    GearDef { name: "Saddle Bags", desc: "Leather bags either side: carry a second item. Pick up a horseshoe with your hands full and it goes in the bag.", price: 350, weapon: None },
 ];
 
 pub fn upgrade_cost(i: usize, lvl: u8) -> u32 {
@@ -667,7 +656,7 @@ pub struct MapDef {
     pub dirt: Color,
     pub sky: Color,
     pub light: f32,
-    /// Deathmatch arena: one wide ring of dirt, flat, no shortcuts, no ramp.
+    /// Deathmatch arena: one big round field, flat, no shortcuts, no ramp.
     pub arena: bool,
     /// Cloud Nine: a rainbow road in the sky. Everyone has wings the whole race, and it's fast.
     pub cloud: bool,
@@ -683,11 +672,11 @@ pub enum GameMode {
     Deathmatch,
 }
 
-/// The deathmatch arena: the Dust Bowl, a fat ring of dirt around a little infield island.
+/// The deathmatch arena: the Dust Bowl, a big round field of dirt (see track::ARENA_R). The loop here is only used to lay things out.
 pub fn arena_map() -> MapDef {
     MapDef {
         name: "The Dust Bowl (DEATHMATCH)",
-        poly: &[[0.0, -120.0, 70.0], [120.0, 0.0, 70.0], [0.0, 120.0, 70.0], [-120.0, 0.0, 70.0]],
+        poly: &[[0.0, -90.0, 55.0], [90.0, 0.0, 55.0], [0.0, 90.0, 55.0], [-90.0, 0.0, 55.0]],
         hills: 0.0, hill_phase: 0.0, max_grade: 0.03,
         ground: Color::srgb(0.7, 0.58, 0.38),
         dirt: Color::srgb(0.72, 0.5, 0.32),
@@ -825,6 +814,8 @@ pub struct RaceResult {
     pub points: u32,
     pub combat_points: u32,
     pub strike: bool,
+    pub bet_staked: u32,
+    pub bet_paid: u32,
 }
 
 #[derive(Resource)]
@@ -846,6 +837,8 @@ pub struct Run {
     pub form: u8,
     /// Quick Deathmatch from the menu: one match in the arena, then the run is over.
     pub deathmatch: bool,
+    /// Staked with the bookie on the next race: [you win, you finish in the top 5].
+    pub bets: [u32; 2],
     /// Per-run seed for picking each race's mode.
     pub seed: u32,
     /// Skill points bought with cash so far (each one costs more).
@@ -867,8 +860,9 @@ impl Default for Run {
             look: RiderLook::load(),
             owned: [false; NUM_GEAR],
             weapon: 0,
-            form: FORM_NONE,
+            form: CHOSEN_FORM.load(std::sync::atomic::Ordering::Relaxed),
             deathmatch: false,
+            bets: [0; 2],
             seed: rand::random(),
             sp_bought: 0,
         }
@@ -905,6 +899,13 @@ impl Run {
         }
     }
 
+    /// The bookie's price on you (to 1): [win, top 5]. Finish well and it shortens.
+    pub fn bet_odds(&self) -> [f32; 2] {
+        let avg = if self.placings.is_empty() { 9.0 } else { self.placings.iter().sum::<usize>() as f32 / self.placings.len() as f32 };
+        let half = |x: f32| (x * 2.0).round() / 2.0;
+        [half((0.5 + avg * 0.95).clamp(1.5, 12.0)), half((avg * 0.25).clamp(0.5, 3.0))]
+    }
+
     pub fn is_over(&self) -> bool {
         self.race_index >= RACES_PER_RUN || self.strikes >= MAX_STRIKES
     }
@@ -917,7 +918,7 @@ impl Run {
             if UPGRADES[i].currency == Currency::Skill { (lv - BASE_LEVEL as f32).max(0.0) } else { lv }
         };
         s.max_energy += 10.0 * l(0);
-        s.energy_regen += 0.9 * l(0);
+        s.energy_regen += 0.75 * l(0);
         s.spur_cooldown -= 0.22 * l(1);
         // Everyone starts slow: 60% of the breed's top speed, up to 112% at 15 points.
         s.top_speed *= 0.6 + 0.035 * l(2);
@@ -926,14 +927,13 @@ impl Run {
         s.spur_power += 0.06 * l(5);
         s.rocket_time += 0.25 * l(6);
         s.fart_scale += 0.07 * l(6);
-        s.handling *= 1.0 + 0.04 * l(7);
-        s.rider_weight -= 0.04 * l(UP_DIET);
+        s.handling *= 1.0 + 0.055 * l(7);
         s.kick_recharge -= 0.9 * l(UP_MULE_KICK);
         s.buffalo_time += 0.3 * l(UP_BUFFALO);
         s.buffalo_recharge -= 1.2 * l(UP_BUFFALO);
-        s.accel *= 1.0 + 0.045 * l(UP_CARDIO);
-        s.horse_weight -= 0.04 * l(UP_CARDIO);
-        s.wall_damage *= 0.95f32.powf(l(UP_HELMET));        s.bounty = 1.0 + 0.2 * l(UP_BOUNTY);
+        s.accel *= 1.0 + 0.08 * l(UP_ACCEL);
+        s.wall_damage *= 0.95f32.powf(l(UP_HELMET));
+        s.bounty = 1.0 + 0.2 * l(UP_BOUNTY);
         s.sponsor = self.levels[UP_SPONSOR];
         s.weapon = self.weapon;
         s.form = self.form;
@@ -945,7 +945,7 @@ impl Run {
         s.joust = self.levels[UP_JOUST];
         // Debug / test runs: HORSE_FORM=1 (buffalo) or 2 (pegasus) without buying it.
         if let Some(f) = std::env::var("HORSE_FORM").ok().and_then(|v| v.parse::<u8>().ok()) {
-            s.form = f.min(FORM_MOOSE);
+            s.form = f.min(FORM_TRAIN);
         }
         if self.owned[GEAR_VEST] {
             s.armor = [0.4, 0.8];
@@ -994,4 +994,31 @@ pub const RIVAL_NAMES: [&str; 20] = [
     "Hoof Hearted",
     "Spaghetti Legs",
     "Mr. Clip-Clop",
+];
+
+/// What each rival says back when you shout: (name, phrase, pitch %, rate %, woman's voice).
+/// Recorded by tools/make_rivals.ps1 into assets/voice/rivals/<index>.wav.
+pub const RIVAL_PHRASES: [(&str, &str, i32, i32, bool); 22] = [
+    ("Political Pete", "I will be looking into that.", -10, -10, false),
+    ("Abraham Lincoln", "Four score and seven horses ago.", -35, -25, false),
+    ("Dale Earnhoof", "Left.", -20, 10, false),
+    ("Bucky McBuckface", "That is my legal name.", 25, 10, false),
+    ("Trailer Park Tina", "I know your mother.", -20, 20, true),
+    ("Cousin Earl", "We are related.", -45, -20, false),
+    ("Whinnie the Pooh", "There was honey. There is not now.", 15, -30, false),
+    ("Tractor Tom", "This is not a tractor.", -30, 0, false),
+    ("Saddle Sore Sue", "I would like to stand.", 10, -10, true),
+    ("Biscuit", "Biscuit.", 60, 0, true),
+    ("Sir Gallops-a-Lot", "A lot.", -15, -25, false),
+    ("Hay Girl", "Hay.", 25, -15, true),
+    ("Neigh Sayer", "No.", -5, -10, false),
+    ("Glue Stick", "I try not to think about the name.", 35, 25, false),
+    ("Mane Event", "Please hold your applause.", 20, -5, true),
+    ("Horse Lorde", "I am twelve percent royal.", -10, 5, true),
+    ("Little Debbie", "I brought snacks.", 45, 15, true),
+    ("Unstable Gary", "I am doing much better.", 10, 55, false),
+    ("Colt 45 (Juice)", "It is juice.", -40, -35, false),
+    ("Hoof Hearted", "Say it slowly.", 0, -20, false),
+    ("Spaghetti Legs", "The legs are fine.", 50, 35, false),
+    ("Mr. Clip-Clop", "Clip. Clop.", -25, 0, false),
 ];

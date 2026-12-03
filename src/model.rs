@@ -45,12 +45,14 @@ pub struct HorseAnim {
     pub nitro: bool,
     pub buffalo: f32,
     pub kick: f32,
-    /// Horse girth (1.0 = fit). Fattens the barrel and belly.
-    pub fat: f32,
     /// 1 right after firing the pistol, decays to 0 (recoil).
     pub shoot: f32,
     /// Height mid hurdle-jump.
     pub air: f32,
+    /// Wearing the Sneakers upgrade.
+    pub sneakers: bool,
+    /// How much of that height is a deck under the hooves (sky road, ramp): galloping, not jumping.
+    pub deck: f32,
     /// Road cows: grazing / knocked over.
     pub graze: bool,
     pub dead: bool,
@@ -101,10 +103,11 @@ pub enum PartKind {
     /// The dancing leprechaun (hidden unless summoned).
     Leprechaun,
     Pupil(f32),
-    /// Body (false) or saggy belly (true); scaled by HorseAnim::fat.
-    Fat(bool),
     /// Pegasus wing on this side (+1 left, -1 right): grows out and flaps while flying.
     Wing(f32),
+    /// Steam train: a driving wheel, and the rod cranking round between them.
+    TrainWheel,
+    TrainRod,
     /// The jousting lance, couched under the rider's right arm.
     Lance,
 }
@@ -180,7 +183,7 @@ fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
     (Color::from(jitter(h, &mut rng)), Color::from(jitter(mh, &mut rng)))
 }
 
-/// Spawns the model as children of `root`. `weight` is the rider's girth (1.0 = normal, 1.6 = large).
+/// Spawns the model as children of `root`.
 pub fn spawn_horse_model(
     commands: &mut Commands,
     root: Entity,
@@ -188,7 +191,6 @@ pub fn spawn_horse_model(
     mats: &mut Assets<StandardMaterial>,
     breed: Breed,
     look: &RiderLook,
-    weight: f32,
     spur_size: f32,
 ) {
     let info = breed.info();
@@ -217,12 +219,8 @@ pub fn spawn_horse_model(
             b.pivot(m, PartKind::HorseGroup, Transform::IDENTITY)
                 .insert(crate::real::WantsReal { breed, coat: coat_c, mane: mane_c, species: None })
                 .with_children(|h| {
-                b.pivot(h, PartKind::Fat(false), tf(0.0, 1.65, 0.0, 1.0, 0.95, 2.3)).with_children(|f| {
-                    f.spawn((Mesh3d(a.sphere.clone()), MeshMaterial3d(coat.clone()), Transform::from_scale(Vec3::new(1.12, 1.15, 1.1))));
-                });
-                b.pivot(h, PartKind::Fat(true), tf(0.0, 1.35, 0.0, 0.9, 0.6, 1.9)).with_children(|f| {
-                    f.spawn((Mesh3d(a.sphere.clone()), MeshMaterial3d(coat.clone()), Transform::IDENTITY));
-                });
+                b.ball(h, &coat, tf(0.0, 1.65, 0.0, 1.12, 1.09, 2.5));
+                b.ball(h, &coat, tf(0.0, 1.35, 0.0, 1.0, 0.66, 1.9));
                 b.cap(h, &coat, 0.0, 2.35, 1.05, 0.26, 1.4).insert(Transform::from_xyz(0.0, 2.35, 1.05).with_rotation(Quat::from_rotation_x(0.55)).with_scale(Vec3::new(0.52, 0.7, 0.6)));
                 b.ball(h, &coat, tf(0.0, 2.97, 1.55, 0.58, 0.6, 1.15).with_rotation(Quat::from_rotation_x(0.3)));
                 b.ball(h, &muzzle, tf(0.0, 2.74, 2.0, 0.56, 0.48, 0.5));
@@ -305,7 +303,7 @@ pub fn spawn_horse_model(
             {
                 let hide = mat(mats, Color::srgb(0.5, 0.5, 0.52));
                 let horn_m = mat(mats, Color::srgb(0.85, 0.8, 0.7));
-                b.pivot(m, PartKind::FormGroup(2), Transform::IDENTITY).insert(Visibility::Hidden).with_children(|h| {
+                b.pivot(m, PartKind::FormGroup(2), Transform::IDENTITY).insert((Visibility::Hidden, crate::real::WantsReal { breed, coat: info.coat, mane: info.mane, species: Some(crate::real::Species::Rhino) })).with_children(|h| {
                     b.ball(h, &hide, tf(0.0, 1.9, 0.0, 2.0, 1.9, 3.3));
                     b.ball(h, &hide, tf(0.0, 1.8, 1.95, 1.1, 1.0, 1.5).with_rotation(Quat::from_rotation_x(0.25)));
                     b.shape(h, &a.cone, &horn_m, tf(0.0, 2.25, 2.55, 0.4, 1.1, 0.4).with_rotation(Quat::from_rotation_x(0.45)));
@@ -373,6 +371,65 @@ pub fn spawn_horse_model(
                         b.pivot(h, PartKind::Leg { off, front }, Transform::from_xyz(x, 1.7, z)).with_children(|l| {
                             b.cap(l, &fur, 0.0, -0.8, 0.0, 0.2, 1.75);
                         });
+                    }
+                });
+            }
+
+            // ---------------- Steam train form
+            {
+                let boiler = mats.add(StandardMaterial { base_color: Color::srgb(0.05, 0.13, 0.1), metallic: 0.5, perceptual_roughness: 0.35, ..default() });
+                let black = mats.add(StandardMaterial { base_color: Color::srgb(0.03, 0.03, 0.035), metallic: 0.4, perceptual_roughness: 0.5, ..default() });
+                let red = mat(mats, Color::srgb(0.6, 0.06, 0.04));
+                let brass = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.7, 0.25), metallic: 1.0, perceptual_roughness: 0.25, ..default() });
+                let steel = mats.add(StandardMaterial { base_color: Color::srgb(0.75, 0.77, 0.8), metallic: 0.9, perceptual_roughness: 0.3, ..default() });
+                let lamp = glow(mats, Color::srgb(1.0, 0.9, 0.6), LinearRgba::rgb(9.0, 7.0, 3.5));
+                let along = Quat::from_rotation_x(PI / 2.0);
+                b.pivot(m, PartKind::FormGroup(5), Transform::IDENTITY).insert(Visibility::Hidden).with_children(|h| {
+                    // boiler, smokebox, brass bands, door
+                    b.shape(h, &a.cyl, &boiler, tf(0.0, 1.75, 0.3, 1.5, 3.0, 1.5).with_rotation(along));
+                    b.shape(h, &a.cyl, &black, tf(0.0, 1.75, 2.05, 1.6, 0.6, 1.6).with_rotation(along));
+                    b.shape(h, &a.cyl, &brass, tf(0.0, 1.75, 2.37, 0.95, 0.06, 0.95).with_rotation(along));
+                    b.shape(h, &a.cyl, &black, tf(0.0, 1.75, 2.4, 0.8, 0.06, 0.8).with_rotation(along));
+                    for z in [-0.7f32, 0.1, 0.9, 1.7] {
+                        b.shape(h, &a.cyl, &brass, tf(0.0, 1.75, z, 1.54, 0.07, 1.54).with_rotation(along));
+                    }
+                    // chimney, steam dome, headlamp
+                    b.shape(h, &a.cyl, &black, tf(0.0, 2.95, 2.0, 0.36, 1.1, 0.36));
+                    b.shape(h, &a.cyl, &brass, tf(0.0, 3.5, 2.0, 0.6, 0.16, 0.6));
+                    b.ball(h, &brass, tf(0.0, 2.5, 1.0, 0.6, 0.75, 0.6));
+                    b.shape(h, &a.cyl, &brass, tf(0.0, 2.65, 2.45, 0.46, 0.3, 0.46).with_rotation(along));
+                    b.ball(h, &lamp, tf(0.0, 2.65, 2.6, 0.36, 0.36, 0.14));
+                    // frame, buffer beam, cowcatcher
+                    b.cube(h, &red, tf(0.0, 0.92, 0.2, 1.25, 0.28, 4.6));
+                    b.cube(h, &red, tf(0.0, 0.92, 2.5, 1.7, 0.4, 0.16));
+                    for k in -4..=4 {
+                        let x = k as f32 * 0.19;
+                        b.cube(h, &red, tf(x, 0.45, 2.95 - x.abs() * 0.55, 0.08, 0.95, 0.08).with_rotation(Quat::from_rotation_x(-0.6)));
+                    }
+                    // cab behind the rider
+                    for s in [-1.0f32, 1.0] {
+                        b.cube(h, &boiler, tf(0.78 * s, 1.75, -1.75, 0.08, 1.5, 1.2));
+                        b.cube(h, &steel, tf(0.7 * s, 3.0, -2.25, 0.07, 1.2, 0.07));
+                        b.cube(h, &steel, tf(0.7 * s, 3.0, -1.3, 0.07, 1.2, 0.07));
+                    }
+                    b.cube(h, &boiler, tf(0.0, 1.75, -2.3, 1.6, 1.5, 0.08));
+                    b.cube(h, &black, tf(0.0, 3.62, -1.8, 1.95, 0.12, 1.5));
+                    // driving wheels, rods
+                    for s in [-1.0f32, 1.0] {
+                        for z in [-1.2f32, 0.0, 1.2] {
+                            b.pivot(h, PartKind::TrainWheel, Transform::from_xyz(0.74 * s, 0.56, z)).with_children(|w| {
+                                let across = Quat::from_rotation_z(PI / 2.0);
+                                b.shape(w, &a.cyl, &black, Transform::from_rotation(across).with_scale(Vec3::new(1.12, 0.14, 1.12)));
+                                b.shape(w, &a.cyl, &red, Transform::from_rotation(across).with_scale(Vec3::new(0.94, 0.17, 0.94)));
+                                for k in 0..4 {
+                                    b.cube(w, &steel, Transform::from_rotation(Quat::from_rotation_x(k as f32 * PI / 4.0)).with_scale(Vec3::new(0.2, 0.9, 0.06)));
+                                }
+                            });
+                        }
+                        b.pivot(h, PartKind::TrainRod, Transform::from_xyz(0.89 * s, 0.56, 0.0)).with_children(|r| {
+                            b.cube(r, &steel, Transform::from_scale(Vec3::new(0.07, 0.13, 2.65)));
+                        });
+                        b.shape(h, &a.cyl, &black, tf(0.82 * s, 0.75, 2.05, 0.5, 0.75, 0.5).with_rotation(along));
                     }
                 });
             }
@@ -513,8 +570,8 @@ pub fn spawn_horse_model(
             });
 
             // ---------------- the rider (large, proud)
-            let w = weight;
-            b.pivot(m, PartKind::Rider, Transform::from_xyz(0.0, 2.15, -0.15)).insert(crate::real::WantsRider { look: *look, weight, spur: spur_size }).with_children(|r| {
+            let w = 1.0f32;
+            b.pivot(m, PartKind::Rider, Transform::from_xyz(0.0, 2.15, -0.15)).insert(crate::real::WantsRider { look: *look, spur: spur_size }).with_children(|r| {
                 b.shape(r, &a.sphere, &shirt_m, tf(0.0, 0.55, 0.12, 0.8 * w, 0.75 * (0.6 + 0.4 * w), 0.75 * w));
                 b.ball(r, &shirt_m, tf(0.0, 1.0, -0.02, 0.7, 0.6, 0.5));
                 b.shape(r, &a.sphere, &skin, tf(0.0, 1.45, 0.0, 0.48, 0.48, 0.48));
@@ -554,7 +611,7 @@ pub fn animate_parts(
                 let buzz = a.fold * (t * 45.0).sin() * 0.05;
                 let y = bob - 0.75 * a.fold * (1.0 - a.buffalo) + buzz + 2.2 * a.fall + a.air;
                 tr.translation = b.translation + Vec3::Y * y;
-                let jump_pitch = if a.air > 0.0 && a.wings < 0.5 { -0.25 * (a.air / 1.9).min(1.0) } else { 0.0 };
+                let jump_pitch = if a.air > a.deck && a.wings < 0.5 { -0.25 * ((a.air - a.deck) / 1.9).min(1.0) } else { 0.0 };
                 tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch);
                 if a.rear > 0.0 {
                     // rear up around the hind hooves
@@ -579,6 +636,11 @@ pub fn animate_parts(
             }
             PartKind::FormGroup(f) => {
                 *vis = if a.buffalo >= 0.5 && a.form == f { Visibility::Inherited } else { Visibility::Hidden };
+            }
+            PartKind::TrainWheel => tr.rotation = Quat::from_rotation_x(a.phase * 1.3),
+            PartKind::TrainRod => {
+                let (s, c) = (a.phase * 1.3).sin_cos();
+                tr.translation = b.translation + Vec3::new(0.0, c, s) * 0.28;
             }
             PartKind::Lance => {
                 *vis = if a.lance > 0 && a.fall < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
@@ -654,16 +716,6 @@ pub fn animate_parts(
                 let sw = (t * 5.3).sin() * 0.22 + (a.phase).sin() * 0.12 * run;
                 let lag = 0.15 + 0.25 * run;
                 tr.rotation = Quat::from_rotation_z(sw) * Quat::from_rotation_x(lag);
-            }
-            PartKind::Fat(belly) => {
-                let w = if a.fat <= 0.0 { 1.0 } else { a.fat };
-                let jiggle = 1.0 + (a.phase * 2.0).sin() * 0.04 * run * (w - 1.0);
-                if belly {
-                    tr.scale = b.scale * Vec3::new(w * 1.1, (0.6 + 0.5 * w) * jiggle, 1.0 + 0.1 * (w - 1.0));
-                    tr.translation = b.translation - Vec3::Y * 0.22 * (w - 1.0);
-                } else {
-                    tr.scale = b.scale * Vec3::new(w, (0.8 + 0.2 * w) * jiggle, 1.0 + 0.05 * (w - 1.0));
-                }
             }
             PartKind::Pupil(k) => {
                 tr.translation = b.translation + Vec3::new(0.0, (t * 17.0 + k).sin() * 0.045, (t * 13.0 + k).cos() * 0.045);

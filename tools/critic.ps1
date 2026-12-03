@@ -21,7 +21,8 @@ if (-not $Log) {
     Remove-Item Env:HORSE_CLOSEUP, Env:HORSE_BREED -ErrorAction SilentlyContinue
     if ($Shots) { $env:HORSE_SHOTS = $Out } else { Remove-Item Env:HORSE_SHOTS -ErrorAction SilentlyContinue }
     $Log = Join-Path $Out "log.txt"
-    $p = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $PSScriptRoot) -PassThru -RedirectStandardOutput $Log -RedirectStandardError (Join-Path $Out "err.txt")
+    $p = Start-Process -FilePath $Exe -WorkingDirectory (Split-Path $PSScriptRoot) -WindowStyle Hidden -PassThru -RedirectStandardOutput $Log -RedirectStandardError (Join-Path $Out "err.txt")
+    try { $p.PriorityClass = "BelowNormal" } catch {}
     Start-Sleep -Seconds ([int]($Minutes * 60))
     Stop-Process $p -Force -ErrorAction SilentlyContinue
     Start-Sleep 1

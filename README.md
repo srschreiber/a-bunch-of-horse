@@ -1,6 +1,6 @@
 # HORSE
 
-A silly roguelike kart racer with horses (and other ungulates), farts, and a large rider.
+A racing game about horse.
 Rust + Bevy 0.20.1, native Windows build.
 
 ## Run
@@ -29,18 +29,18 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | Mouse | look around: the cursor is captured in a race, the camera swings round your horse and your gun aims where you look. Let go and it drifts back behind you. ESC frees the cursor, a click grabs it again |
 | F or left mouse | fire your weapon: the flintlock pistol by default (35 damage, ~6.5 s reload), or whatever you equipped at the outfitter. **Lock-on:** hold your sights on a rival and the circle closes (about 0.85 s for the pistol, quicker for the scattergun); fire when it's red and the shot goes to them. Fire early and it goes straight down the sights |
 | E | use item (see the item list below) |
-| T | shout your own catchphrase (set on the cowboy screen); a random taunt if you haven't set one |
+| T | shout your own catchphrase (set on the cowboy screen); a random taunt if you haven't set one. AI riders nearby shout theirs back |
 | Y | random redneck taunt (voiced) |
 | M | mute / unmute all sound |
 | F11 | toggle fullscreen / windowed (starts borderless fullscreen at native res) |
-| Q | transform (once you've bought one at the outfitter): Cape Buffalo, Rhino, T-Rex or Moose. They all do the same thing, a bit faster and you plow anyone you touch; the difference is the look |
+| Q | transform into whatever you picked (free, on the title screen or in the shop): Cape Buffalo, Rhino, T-Rex, Moose or Steam Train. They all do the same thing, a bit faster and you plow anyone you touch; the difference is the look and the noise |
 | C | Mule Kick: buck rivals right behind you (20 s recharge; the Mule Kick skill shortens it). The announcer reminds everyone never to stand behind a horse |
 | R | reset onto the track |
 | ESC | back to the title screen (leaves an online game); on the title screen, quit |
 
 **Controller** (Xbox layout, any XInput / SDL pad): RT gallop, LT brake, left stick steer, RB drift (hold), LB carrot boost (hold), A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad right catchphrase, View reset. In menus: D-pad or stick to move, A to confirm, B back, X your cowboy, Y host online.
 
-Menus: W/S or mouse to pick, ENTER or click to confirm. Title screen: **H** host online, **J** join online, **C** customise your cowboy.
+Menus: W/S or mouse to pick, ENTER or click to confirm. Title screen: **H** host online, **J** join online, **C** customise your cowboy, **V** change your transformation.
 
 ## Multiplayer (online)
 
@@ -78,10 +78,12 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 
 - **Breeds:** Thoroughbred, Mustang, Clydesdale, Mini Horse, Donkey, Zebra, Deer, Seahorse, **Horse** (a velociraptor), **Tricera-Hoss**, **Alpaca** and **Good Boy** (a Shiba Inu). They all ride the same, are the same size and have the same hitbox: every stat starts at level 3 of 15 and the rest comes from upgrades. The breed is the look, and every horse gets its own shade of coat (plain horses sometimes a different coat altogether).
 - **Riders:** pick **Cowboy** or **Cowgirl** on the cowboy screen; AI riders are a mix.
-- **Bumping:** horses are solid along their whole body. Hit someone while you're going faster and they get shoved sideways in proportion to the speed difference (heavier horses shove harder). A bump on its own does no damage and scores nothing, but if you shove someone into a sign within a couple of seconds, that crash is yours. A **Jousting Pole** (shop, 5 levels, a striped lance that gets longer) makes your shoves much harder. Gunshots shove too, harder when they hit square from the side. **Slipstream:** tuck in behind someone for a steady +7% top speed and a burst after about a second.
+- **Bumping:** horses are solid along their whole body. Hit someone while you're going faster and they get shoved sideways in proportion to the speed difference. A bump on its own does no damage and scores nothing, but if you shove someone into a sign within a couple of seconds, that crash is yours. A **Jousting Pole** (shop, 5 levels, a striped lance that gets longer) makes your shoves much harder. Gunshots shove too, harder when they hit square from the side. **Slipstream:** tuck in behind someone for a steady +7% top speed and a burst after about a second.
 - **Spooks:** tumbleweeds roll across the track and rattlesnakes sit coiled on the dirt. Near them your horse's nerves (the NERVES bar) wind up, faster if you're yanking the reins; full nerves and it goes haywire for 2 s. **Blinders** calm it. A firecracker maxes the meter.
-- **Field:** 15 riders. AI skill runs from hopeless to sharp, and the two sharpest are always **Political Pete** and **Abraham Lincoln** (they still lose sometimes). The better the best human is doing (top 3, and how big the lead), the harder the AI rides: sharper lines and a little more pace. Still winnable.
-- **Modes:** each race of a run picks one. Most are plain races. Some are **Eliminator** (every 15 s whoever's last is out: Bigfoot comes out of the trees, runs them down and flattens them) and some are **Deathmatch** in the Dust Bowl arena (no laps, weapon crates and only nasty items, last one standing wins). The first race is always a plain race. **X** on the title screen jumps straight into a one-off deathmatch.
+- **Field:** 15 riders. AI skill runs from hopeless to sharp, and the two sharpest are always **Political Pete** and **Abraham Lincoln** (they still lose sometimes). The better the best human is doing (top 3, and how big the lead), the harder the AI rides: sharper lines and a little more pace. Still winnable. Every rival starts the run on exactly your horse and improves about as fast as winnings buy upgrades. Humans start mid-grid.
+- **Mercy:** outside deathmatch, once a rival hits you the others' attacks miss for 8 seconds.
+- **Bookie:** in the shop, bet on yourself to win or to finish in the top 5.
+- **Modes:** each race of a run picks one. Most are plain races. Some are **Eliminator** (every 15 s whoever's last is out: Bigfoot comes out of the trees, runs them down and flattens them) and some are **Deathmatch** in the Dust Bowl, a big round open field (ride where you like, no laps, no places and no health regen; weapon crates and nasty items; the AI picks people and hunts them; the HUD counts how many are left; last one riding wins). The first race is always a plain race. **X** on the title screen jumps straight into a one-off deathmatch.
 - **Skill first:** races are fast (everything runs at 1.35x the breed stats). Running wide onto the grass costs a lot of speed, so clean lines and drift boosts win races. AI rubber-banding is mild, and items are a smaller random spice.
 - **Boosts:** spur, carrot, drift boosts, pads and items add up with diminishing returns. One boost is a big kick, but stacking three doesn't triple your speed. The tachometer is scaled to your horse: white fills to your own top speed, and gold and red show how far a boost takes you past it. A crunch and a ding play when the carrot is fully charged.
 - **Health:** damage from rivals, hurdles and cows. At 0 the horse flips onto its back, the rider is launched, and you're reset onto the track.
@@ -91,13 +93,13 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - **Cows:** two cows graze on the racing line. Go around, or time a good jump. Hit one and it keels over for good, and you take a big hit and a big slowdown.
 - **Tracks:** each of the 5 tracks is a hand-shaped layout with very long straights (1.1-1.4 km main straights, built for flat-out speed) and only a few corners. The ground is properly hilly: big swells along the lap plus short, punchy crests and dips every 100-200 m. The dirt swells and pinches between about 16 and 35 m wide, and opens up through sharp bends. Climbs slow you down and descents speed you up, and the horse pitches with the slope.
 - **Shortcuts:** each track can have optional shortcuts, with a sign and a callout as you approach:
-  - **Goat Trail:** much shorter, but narrow and extremely twisty. Halfway along, a rickety bridge only holds skinny horses (weight 1.5 or less: Horse Cardio, or a light breed). Anything heavier, or a buffalo, breaks it and goes down.
+  - **Goat Trail:** much shorter, but twisty, with a rickety bridge halfway along. It holds any horse.
   - **Old Highway:** a longer, wide, gently curving bypass around a twisty section, which suits top-speed builds.
   - **Sky Road:** a plank road held up by party balloons, straight across the infield. Jump (SPACE) on the trampoline beside the track and it fires you up onto it. Ride off its edge and you fall.
   Shortcuts peel off at a shallow angle, so you can take them without slowing down much.
 - **Big air:** most tracks have a ski-jump ramp on a long straight, with boosters up the face. Hit the lip fast and you fly 100-200 m. Wipe out anywhere near it and you're put back on the run-up to try again.
   AI riders take the shortcut their build suits.
-- **Energy (CARROT bar):** refills over time and fuels the carrot-on-a-stick boost. The rider is fat, which slows the refill. The **Rider Diet** upgrade slims him down (you can see it in the shop).
+- **Energy (CARROT bar):** refills over time and fuels the carrot-on-a-stick boost. The **Carrot** skill makes it bigger and faster.
 - **Beans:** the can of beans item is an instant fart blast (the **Bean Power** upgrade makes it stronger). The green cloud it leaves blinds anyone who runs into it.
 - **Pistols:** every rider carries an old-school flintlock. Shots only home in once the lock-on circle has closed (see Controls); AI riders have to lock on too, the sloppy ones slower. A hit does big damage, enough to knock a hurt horse over. Reloading takes forever, and a buffalo only takes 40% damage. Hits score points.
 - **Drifting:** steer into the drift to pivot tightly round hairpins, or counter-steer to widen it. Handling sets how tight: a low-handling horse slides wide, swings loose and scrubs speed. The **Saddle** tightens drifts, **Sneakers** charge the boost faster. The outside hooves throw a rooster tail of dirt, and sparks fly from the hooves. Release after 0.7 s for a boost, or after 1.8 s for a mega boost with blue sparks. AI rivals drift too.
@@ -124,7 +126,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
   - **dancing leprechaun** (rare, only if you're outside the top 3, and likelier the further back you are): a leprechaun jigs on your horse's rump while you fart a rainbow, go faster than anything else in the game, steer yourself along the track, and plow through rivals for 6 s (a bit slower than before). Your rider is invulnerable while it lasts. Once you climb into the top 3 it winds down within 2 s.
 - **Fart clouds:** a clump of billowing lobes that waft downwind and rise, shedding stink motes. Collision is still a simple circle.
 - **Music:** three 1925 old-time fiddle records from the Internet Archive's Great 78 Project, public domain in the US: *Cripple Creek* and *Sour Wood Mountains* (Fiddlin' Powers & Family, Edison) and *Dixie Division* (Fiddlin' John Carson and His Virginia Reelers, Okeh). Races pick one at random; the menus play Sour Wood Mountains. They're in `assets/music/`. If they're missing, the synthesized hoedown plays instead.
-- **Audio:** the sound effects are synthesized in code at startup, so there are no sound files to license. That covers the fallback music (an arranged hoedown: banjo intro, the A tune, a minor-ish B part, a stomp-and-clap breakdown, then the A tune a step up with a fiddle harmony; banjo rolls, walking bass, kick/snare/washboard and guitar strums), farts, gunshots, explosions, whip cracks, whinnies, hoofbeats, flies, bear-trap snaps, munching, drift screeches, the buffalo moo, the lap bell and the crowd cheer.
+- **Audio:** the sound effects are synthesized in code at startup, so there are no sound files to license. That covers the fallback music (an arranged hoedown: banjo intro, the A tune, a minor-ish B part, a stomp-and-clap breakdown, then the A tune a step up with a fiddle harmony; banjo rolls, walking bass, kick/snare/washboard and guitar strums), farts, gunshots, explosions, whip cracks, whinnies, hoofbeats timed to the gallop (different on dirt, grass and planks), snorts, body bumps, the T-Rex roar, the train's whistle and chuffing, flies, bear-trap snaps, munching, drift screeches, the buffalo moo, the lap bell and the crowd cheer.
 - **Announcer and taunts:** these are **placeholder** clips made with Windows' built-in TTS (Microsoft David, pitched down), stored in `assets/voice/` and embedded in the exe. Replace them with a voice actor or a licensed AI voice before shipping on Steam. The TTS voice is robotic and its redistribution terms are unclear.
 - **Seahorse breed:** "Seahorse" by **Poly by Google** (CC-BY 3.0, via poly.pizza), in `assets/models/seahorse.glb`. It isn't rigged, so it pogo-hops on its tail, squashing and stretching and leaning into the run.
 - **Sense of speed:** at speed the camera drops low, hangs back and leans into turns, and the FOV kicks out on boosts. Wind lines whip past the camera, the edge vignette tightens (orange on boosts, blue in a slipstream), motion blur opens up, a rushing-wind loop rises in pitch, and flags line both edges of the dirt for parallax. Passing ~160 mph sets off a **sonic boom**: a vapour ring, a bang and a white flash. **Slipstream:** tuck in behind a rival for about a second to get a draft boost.
@@ -138,9 +140,8 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - **Graphics:** TAA, SSAO contact shadows, motion blur, dirt clods kicked up by every hoof, and soft lit dust trails. Also HDR with bloom and filmic tonemapping, 4K shadow maps, gradient sky dome, clouds, procedural grass and dirt textures, grass tufts, flowers, bushes, rocks, two tree types, cows. The animals and rider are built from smooth rounded shapes.
 - **Points:** hurting rivals scores points (3 per point of damage, +150 per knockdown), shown as a white +N pop. Finishing adds a placing bonus (3000 / 2200 / 1600 / 1100 / 700 / 400). Points are what pay: they convert to cash at 5 points per dollar, so a brawler who finishes 2nd can out-earn the winner.
 - **Run:** 6 races: Meadow Downs, Bean Valley, Dead Man's Pass, Haunted Hayfield, the Championship and the finale, **Cloud Nine**, a rainbow road in the sky where everyone has wings the whole race and it's about 45% faster. Every race gives everyone one skill point. Finishing in the bottom 3 is a strike, and 3 strikes ends the run.
-- **Horse weight:** your horse also starts very fat (weight 1.8), with a visible barrel body and a belly that jiggles. Weight hurts acceleration and turning (and the Goat Trail bridge). **Horse Cardio** brings it down toward 1.0, and carrots slim you a little.
-- **Shop:** every skill costs 1 skill point per level (energy bar, gentle spurs, horseshoes, horse vitamins, vet insurance, spur technique, bean power, sticky hooves, rider diet, mule kick, bigger buffalo, horse cardio, horse helmet). With cash you can buy extra skill points (each one costs more), **Sponsor Deal** (+20% cash per level), **Bounty Hunter** (+20% points from hurting rivals per level), and horse gear with stats you can't get any other way: **Saddle** (tighter drifts), **Sneakers** (drift boost charges faster) and **Blinders** (+12 max health per level).
-- **Outfitter:** bulletproof vest (bullets do 60% less, everything else 20% less), silver spurs (+1 charge), golden rowels (+2 charges, faster refill), and weapons that replace the pistol: **scattergun** (7-pellet spread, short range), **cavalry sabre** (60 damage to anyone right beside you), **dynamite sticks** (lobbed, big blast) and **stun grenades** (lobbed, dazes and slows everyone nearby). Buy one to equip it; click an owned weapon to switch. Also **transformations** for [Q] (Cape Buffalo, Rhino, T-Rex, Moose: same effect, different look; you start with none) and **Saddle Bags** (a second item slot).
+- **Shop:** every skill costs 1 skill point per level. With cash you can buy extra skill points (each one costs more), **Sponsor Deal** (+20% cash per level), **Bounty Hunter** (+20% points from hurting rivals per level), and horse gear with stats you can't get any other way: **Saddle** (tighter drifts), **Sneakers** (drift boost charges faster; your horse visibly wears them) and **Blinders** (+12 max health per level).
+- **Outfitter:** bulletproof vest (bullets do 60% less, everything else 20% less), silver spurs (+1 charge), golden rowels (+2 charges, faster refill), and weapons that replace the pistol: **scattergun** (7-pellet spread, short range), **cavalry sabre** (60 damage to anyone right beside you), **dynamite sticks** (lobbed, big blast) and **stun grenades** (lobbed, dazes and slows everyone nearby). Buy one to equip it; click an owned weapon to switch. Also **Saddle Bags** (a second item slot).
 
 ## Debug env vars
 
@@ -149,12 +150,12 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - `HORSE_HOST=<n>` / `HORSE_JOIN=<addr>`: with autoplay, host a lobby and start once n riders are in, or join one automatically. `HORSE_NAME` sets your online name.
 - `HORSE_ITEM_CYCLE=1`: item boxes hand out the new items in turn, for testing.
 - `HORSE_BREED=<index>`: start on that breed (7 = Seahorse). With autoplay, it races that breed.
-- `HORSE_SHOTS=<folder>`: saves a screenshot every 3 seconds.
+- `HORSE_SHOTS=<folder>`: saves a screenshot every 3 seconds. This and autoplay run in a hidden window; `HORSE_SHOW=1` shows it.
 - `HORSE_CLOSEUP=<yaw>` / `HORSE_CAM=x,y,z,tx,ty,tz`: freeze the showroom horse and move the menu camera (for rider close-ups). `HORSE_RIDER_DEMO=1` cycles random cowboy looks.
 - `HORSE_TIMESCALE=<x>`: run the game clock x times faster (balance testing).
 - `HORSE_LOWPOLY=1`: skip the load-time mesh smoothing (original low-poly look).
 - `HORSE_MAP=<n>`: start on map n (5 = Cloud Nine). `HORSE_MODE=race|elim|dm`: force the race mode.
-- `HORSE_FORM=<n>`: give your horse transformation n without buying it (1 buffalo, 2 rhino, 3 T-rex, 4 moose).
+- `HORSE_FORM=<n>`: give your horse transformation n (1 buffalo, 2 rhino, 3 T-rex, 4 moose, 5 steam train).
 - `HORSE_PROPCAM=1`: the camera tours the countryside props instead of following you.
 
 ## Tools

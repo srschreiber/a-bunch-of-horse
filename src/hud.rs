@@ -22,6 +22,7 @@ impl Plugin for HudPlugin {
 enum HudText {
     PlaceNum,
     PlaceSuffix,
+    StandHead,
     Lap,
     Time,
     Speed,
@@ -214,7 +215,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
             root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(30.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 14.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Px(320.0), ..default() })
                 .with_children(|c| {
                     c.spawn(Node { margin: UiRect::bottom(Val::Px(2.0)), ..default() }).with_children(|t| {
-                        t.spawn(tx(w, "STANDINGS", 20.0, Color::srgba(1.0, 0.9, 0.6, 0.9)));
+                        t.spawn((tx(w, "STANDINGS", 20.0, Color::srgba(1.0, 0.9, 0.6, 0.9)), HudText::StandHead));
                     });
                     for i in 0..4 {
                         if i == 3 {
@@ -588,7 +589,7 @@ fn update_hud(
 
     let mph = h.speed.max(0.0) * 2.4;
     let (order, my_place) = standings(&race, &horses);
-    let slot_place = |i: usize| slot_place(i, order.len(), my_place);
+    let slot_place = |i: usize| if race.deathmatch { None } else { slot_place(i, order.len(), my_place) };
     let boost_tag = if h.lep_t > 0.0 {
         "LEPRECHAUN!!"
     } else if h.drunk_t > 0.0 {
@@ -617,11 +618,15 @@ fn update_hud(
 
     for (kind, mut text, mut color, shadow) in &mut texts {
         let s = match kind {
+            // deathmatch: no places, just how many are left
+            HudText::PlaceNum if race.deathmatch => race.alive.to_string(),
+            HudText::PlaceSuffix if race.deathmatch => "LEFT".to_string(),
+            HudText::StandHead => if race.deathmatch { String::new() } else { "STANDINGS".to_string() },
             HudText::PlaceNum => my_place.to_string(),
             HudText::PlaceSuffix => suffix(my_place).to_string(),
             HudText::Lap => {
                 if race.deathmatch {
-                    format!("ALIVE {}/{}", race.alive, NUM_RACERS)
+                    "LAST ONE RIDING WINS".to_string()
                 } else if race.eliminator {
                     format!("LAP {}/{}  OUT IN {:.0}", (h.lap + 1).clamp(1, LAPS), LAPS, race.elim_t.ceil().max(0.0))
                 } else {
@@ -676,7 +681,7 @@ fn update_hud(
                 HudText::Speed => {
                     color.0 = if !boost_tag.is_empty() { Color::srgb(1.0, 0.7, 0.25) } else { Color::WHITE };
                 }
-                HudText::PlaceNum | HudText::PlaceSuffix => color.0 = place_color(my_place),
+                HudText::PlaceNum | HudText::PlaceSuffix => color.0 = if race.deathmatch { GOLD } else { place_color(my_place) },
                 HudText::BoostTag => {
                     color.0 = if h.lep_t > 0.0 { Color::hsl((t * 300.0) % 360.0, 0.9, 0.62) } else { GOLD.with_alpha(0.7 + 0.3 * (t * 8.0).sin().abs()) };
                 }
@@ -741,9 +746,9 @@ fn hud_widgets(
 
     // standings: top 3, then you if you're not in them
     let (order, my_place) = standings(&race, &horses);
-    let slot_place = |i: usize| slot_place(i, order.len(), my_place);
+    let slot_place = |i: usize| if race.deathmatch { None } else { slot_place(i, order.len(), my_place) };
     for mut v in &mut gap {
-        *v = if my_place > 4 { Visibility::Inherited } else { Visibility::Hidden };
+        *v = if my_place > 4 && !race.deathmatch { Visibility::Inherited } else { Visibility::Hidden };
     }
     for (r, mut bg, mut border, mut vis) in &mut rows {
         match slot_place(r.0) {
@@ -784,6 +789,10 @@ fn minimap(
             lo = lo.min(*p);
             hi = hi.max(*p);
         }
+        let arena = crate::items::is_deathmatch();
+        if arena {
+            (lo, hi) = (Vec2::splat(-crate::track::ARENA_R), Vec2::splat(crate::track::ARENA_R));
+        }
         let size = (hi - lo).max(Vec2::splat(1.0));
         mm.scale = MM / size.x.max(size.y);
         // centre the shorter axis
@@ -804,12 +813,15 @@ fn minimap(
                 }
             }
             for i in (0..n).step_by(step) {
-                let q = to_px(track.pts[i], &mm);
+                let p = if arena { Vec2::from_angle(i as f32 / n as f32 * std::f32::consts::TAU) * crate::track::ARENA_R } else { track.pts[i] };
+                let q = to_px(p, &mm);
                 c.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(q.x - 2.5), top: Val::Px(q.y - 2.5), width: Val::Px(5.0), height: Val::Px(5.0), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() }, BackgroundColor(Color::srgba(1.0, 0.93, 0.8, 0.8))));
             }
-            // start / finish: a chequered tick across the line
             let q = to_px(track.pts[0], &mm);
+            if !arena {
+                // start / finish: a chequered tick across the line
             c.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(q.x - 5.0), top: Val::Px(q.y - 5.0), width: Val::Px(10.0), height: Val::Px(10.0), border: UiRect::all(Val::Px(2.0)), ..default() }, BackgroundColor(Color::BLACK), BorderColor::all(Color::WHITE)));
+            }
             for (e, _) in &horses {
                 c.spawn((
                     Node { position_type: PositionType::Absolute, width: Val::Px(10.0), height: Val::Px(10.0), border: UiRect::all(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() },
@@ -835,7 +847,7 @@ fn minimap(
         node.height = Val::Px(r * 2.0);
         bg.0 = if h.is_player {
             GOLD
-        } else if h.place == 1 {
+        } else if h.place == 1 && !crate::items::is_deathmatch() {
             Color::srgb(0.95, 0.25, 0.2)
         } else if h.human {
             Color::srgb(0.35, 0.7, 1.0)
@@ -852,7 +864,7 @@ fn chip_state(h: &Horse, c: Chip) -> (f32, bool, String) {
     let st = h.stats;
     match c {
         Chip::Buffalo => {
-            let name = ["", "BUFFALO", "RHINO", "T-REX", "MOOSE"][st.form as usize % 5];
+            let name = ["", "BUFFALO", "RHINO", "T-REX", "MOOSE", "TRAIN"][st.form as usize % 6];
             if st.form == FORM_NONE {
                 (0.0, false, "LOCKED".into())
             } else if h.buffalo_t > 0.0 {

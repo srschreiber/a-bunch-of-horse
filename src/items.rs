@@ -187,6 +187,17 @@ fn init_item_mats(mut commands: Commands, mut mats: ResMut<Assets<StandardMateri
 static DEATHMATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Deathmatch item boxes only hold things that hurt people.
+pub fn is_deathmatch() -> bool {
+    DEATHMATCH.load(std::sync::atomic::Ordering::Relaxed)
+}
+/// Deathmatch stand-in for the gap in race progress: how far `other` is in front of you (negative =
+/// behind). Anyone well off to the side counts as far behind.
+pub fn lead_in_arena(pos: Vec2, heading: f32, other: Vec2) -> f32 {
+    let d = other - pos;
+    let f = Vec2::new(heading.sin(), heading.cos());
+    let along = d.dot(f);
+    if d.perp_dot(f).abs() > along.abs() + 5.0 { -500.0 } else { along }
+}
 pub fn set_deathmatch(on: bool) {
     DEATHMATCH.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -361,6 +372,14 @@ pub fn apply_item_uses(
             .iter()
             .map(|(oe, h)| Who { e: oe, pos: h.pos, prog: h.progress, speed: h.speed, place: h.place, down: h.fall_t > 0.0, roster: h.roster_idx, idx: h.idx, name: h.name.clone() })
             .collect();
+        // no laps in the arena: "ahead" means in front of your horse
+        let who: Vec<Who> = match horses.get(e) {
+            Ok((_, mh)) if is_deathmatch() => {
+                let (mp, mhd, mprog) = (mh.pos, mh.heading, mh.progress);
+                who.into_iter().map(|mut w| { w.prog = if w.e == e { mprog } else { mprog + lead_in_arena(mp, mhd, w.pos) }; w }).collect()
+            }
+            _ => who,
+        };
         let Some(me) = who.iter().find(|w| w.e == e) else { continue };
         let me_s = track.cum[me.idx.min(track.cum.len() - 1)];
         let Ok((_, mh)) = horses.get(e) else { continue };
@@ -430,7 +449,7 @@ pub fn apply_item_uses(
                 let gap = who.iter().map(|w| w.prog).fold(me.prog, f32::max) - me.prog;
                 for k in 0..n {
                     let _ = k;
-                    let lat = rng.gen_range(-0.85..0.85) * track.half_w;
+                    let lat = rng.gen_range(-0.85..0.85) * if is_deathmatch() { track.hw[0] } else { track.half_w };
                     let s = me_s - 30.0 - rng.gen_range(0.0..18.0);
                     let (p, t) = track.point_at(s.rem_euclid(track.len));
                     let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Bull, gv3(p + normal(t) * lat, 0.0), heading_of(t));
@@ -733,7 +752,7 @@ pub fn item_sim(
                 it.yaw = heading_of(t);
                 let (r, min_air) = if it.kind == FxKind::Tornado { (4.0, 1.2) } else { (2.6, 1.3) };
                 for (he, mut h) in &mut horses {
-                    if it.hit.contains(&he) || h.fall_t > 0.0 || h.invuln_t > 0.0 || h.lep_t > 0.0 || h.air() > min_air {
+                    if it.hit.contains(&he) || h.safe() || h.fall_t > 0.0 || h.invuln_t > 0.0 || h.lep_t > 0.0 || h.air() > min_air {
                         continue;
                     }
                     if Some(he) == it.owner && (it.kind == FxKind::Bull || it.age < 1.5) {
@@ -767,7 +786,7 @@ pub fn item_sim(
             FxKind::Fire => {
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
                 for (he, mut h) in &mut horses {
-                    if (Some(he) == it.owner && it.age < 1.5) || h.fall_t > 0.0 || h.air() > 0.8 || h.lep_t > 0.0 || h.pos.distance(p2) > 3.4 {
+                    if (Some(he) == it.owner && it.age < 1.5) || h.safe() || h.fall_t > 0.0 || h.air() > 0.8 || h.lep_t > 0.0 || h.pos.distance(p2) > 3.4 {
                         continue;
                     }
                     let h = &mut *h;
@@ -785,7 +804,7 @@ pub fn item_sim(
             FxKind::Bale => {
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
                 for (he, mut h) in &mut horses {
-                    if (Some(he) == it.owner && it.age < 1.0) || h.fall_t > 0.0 || h.air() > 0.9 || h.pos.distance(p2) > 1.4 + 0.6 * h.stats.scale {
+                    if (Some(he) == it.owner && it.age < 1.0) || h.safe() || h.fall_t > 0.0 || h.air() > 0.9 || h.pos.distance(p2) > 1.4 + 0.6 * h.stats.scale {
                         continue;
                     }
                     let h = &mut *h;
@@ -809,7 +828,7 @@ pub fn item_sim(
                 let here = Vec2::new(it.pos.x, it.pos.z);
                 match tgt {
                     // close: go straight for them
-                    Some((_, tp, tprog, _)) if tprog - (it.s + it.aux) < 24.0 => {
+                    Some((_, tp, tprog, _)) if is_deathmatch() || tprog - (it.s + it.aux) < 24.0 => {
                         let to = tp - here;
                         let d = to.length().max(0.01);
                         let step = (sp * dt).min(d);
@@ -834,7 +853,7 @@ pub fn item_sim(
                     }
                     gone = true;
                     let h = &mut *h;
-                    if h.air() > 1.0 || h.invuln_t > 0.0 || h.lep_t > 0.0 {
+                    if h.air() > 1.0 || h.safe() || h.invuln_t > 0.0 || h.lep_t > 0.0 {
                         if h.human {
                             callout.say_to(h.slot, "HURDLED THE RAM!", GOLD, 1.2);
                         }
@@ -883,7 +902,7 @@ pub fn item_sim(
                     let p2 = th.pos;
                     sfx.0.push((Sfx::Boom, p2));
                     let th = &mut *th;
-                    if th.air() > 0.6 || th.invuln_t > 0.0 || th.lep_t > 0.0 {
+                    if th.air() > 0.6 || th.safe() || th.invuln_t > 0.0 || th.lep_t > 0.0 {
                         if th.human {
                             callout.say_to(th.slot, "DODGED THE PIGEON! (it exploded anyway)", GOLD, 1.4);
                         }
