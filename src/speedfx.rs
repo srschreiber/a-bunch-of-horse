@@ -286,11 +286,11 @@ fn overlays(time: Res<Time>, horses: Query<&Horse>, mut vig: Query<&mut Backgrou
     let (a, col) = if p.drunk > 0.0 {
         (0.4, Vec3::new(0.85, 0.55, 0.15))
     } else if p.boosting {
-        (0.14 + 0.2 * k, Vec3::new(1.0, 0.45, 0.08))
+        (0.06 + 0.1 * k, Vec3::new(1.0, 0.45, 0.08))
     } else if p.drafting {
-        (0.3, Vec3::new(0.3, 0.6, 1.0))
+        (0.12, Vec3::new(0.3, 0.6, 1.0))
     } else {
-        (0.4 * k, Vec3::new(0.02, 0.03, 0.06))
+        (0.3 * k, Vec3::new(0.02, 0.03, 0.06))
     };
     let r = 1.0 - (-6.0 * dt).exp();
     cur.0 += (a - cur.0) * r;

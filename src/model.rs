@@ -76,6 +76,19 @@ pub struct HorseAnim {
     pub form: u8,
     /// Jousting Pole level (0 = none): the lance gets longer each level.
     pub lance: u8,
+    /// Where the horse's head is turned (radians, + = its left) and how far it's nodding down.
+    pub look: f32,
+    pub nod: f32,
+    /// Little hop going into a drift.
+    pub hop: f32,
+    /// Nose up under power, down on the brakes.
+    pub surge: f32,
+    /// Squash and stretch: + = squashed. A spring, kicked by landings, boosts and bumps.
+    pub squash: f32,
+    pub squash_v: f32,
+    pub speed_avg: f32,
+    pub boosting: bool,
+    pub bumped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -609,10 +622,10 @@ pub fn animate_parts(
                 let bob = a.phase.sin().abs() * 0.22 * run * (1.0 - a.fold);
                 let pitch = a.phase.cos() * 0.07 * run * (1.0 - a.fold) - 0.12 * a.fold;
                 let buzz = a.fold * (t * 45.0).sin() * 0.05;
-                let y = bob - 0.75 * a.fold * (1.0 - a.buffalo) + buzz + 2.2 * a.fall + a.air;
+                let y = bob - 0.75 * a.fold * (1.0 - a.buffalo) + buzz + 2.2 * a.fall + a.air + a.hop;
                 tr.translation = b.translation + Vec3::Y * y;
                 let jump_pitch = if a.air > a.deck && a.wings < 0.5 { -0.25 * ((a.air - a.deck) / 1.9).min(1.0) } else { 0.0 };
-                tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch);
+                tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch - a.surge * (1.0 - a.fall));
                 if a.rear > 0.0 {
                     // rear up around the hind hooves
                     let pivot = Vec3::new(0.0, 0.0, -1.5);
@@ -620,7 +633,7 @@ pub fn animate_parts(
                     tr.translation += pivot - r * pivot;
                     tr.rotation = r * tr.rotation;
                 }
-                tr.scale = Vec3::splat(1.0 + 0.45 * a.buffalo);
+                tr.scale = Vec3::new(1.0 + 0.5 * a.squash, 1.0 - a.squash, 1.0 + 0.5 * a.squash) * (1.0 + 0.45 * a.buffalo);
             }
             PartKind::HorseGroup => {
                 *vis = if a.buffalo < 0.5 && a.mule < 0.5 { Visibility::Inherited } else { Visibility::Hidden };

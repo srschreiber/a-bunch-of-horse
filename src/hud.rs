@@ -3,6 +3,7 @@
 use bevy::prelude::*;
 
 use crate::data::*;
+use crate::icons::{icon, IconSpot};
 use crate::race::*;
 use crate::{GameState, MainCamera};
 use bevy::post_process::dof::{DepthOfField, DepthOfFieldMode};
@@ -151,7 +152,7 @@ fn shadowed(p: &mut ChildSpawnerCommands, font: &Handle<Font>, kind: HudText, s:
     });
 }
 
-fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
+fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::icons::Icons>) {
     let d = &fonts.display;
     let w = &fonts.western;
     // Fart blindness overlay (behind everything else)
@@ -244,7 +245,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
                 });
 
             // ---------------- left-middle: event feed
-            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(36.0), top: Val::Percent(36.0), max_width: Val::Px(520.0), ..default() })
+            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(36.0), top: Val::Percent(38.5), max_width: Val::Px(520.0), ..default() })
                 .with_children(|c| {
                     c.spawn((tx(d, "", 22.0, Color::srgba(1.0, 0.95, 0.85, 0.85)), HudText::Feed));
                 });
@@ -256,19 +257,32 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
                     shadowed(c, d, HudText::Callout, "", 60.0, Color::WHITE, Justify::Center);
                 });
 
+            // what you just picked up, above the callout
+            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Percent(21.0), width: Val::Percent(56.0), top: Val::Percent(5.5), justify_content: JustifyContent::Center, ..default() })
+                .with_children(|c| {
+                    c.spawn(icon(&icons, IconSpot::Got, 130.0));
+                    if std::env::var("HORSE_ICONS").is_ok() {
+                        c.spawn(icon(&icons, IconSpot::Sheet, 600.0));
+                    }
+                });
+
             // ---------------- bottom-left: status bars, ability chips, item
             root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(34.0), bottom: Val::Px(30.0), flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, column_gap: Val::Px(18.0), ..default() })
                 .with_children(|c| {
                     // item slot
                     c.spawn(Node { flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(4.0), ..default() }).with_children(|it| {
                         it.spawn((
-                            Node { width: Val::Px(118.0), height: Val::Px(118.0), border: UiRect::all(Val::Px(3.0)), justify_content: JustifyContent::Center, align_items: AlignItems::Center, padding: UiRect::all(Val::Px(6.0)), border_radius: BorderRadius::all(Val::Px(10.0)), ..default() },
+                            Node { width: Val::Px(118.0), height: Val::Px(118.0), border: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::Column, justify_content: JustifyContent::Center, align_items: AlignItems::Center, padding: UiRect::all(Val::Px(6.0)), border_radius: BorderRadius::all(Val::Px(10.0)), ..default() },
                             BackgroundColor(PANEL),
                             BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.25)),
                             ItemFrame,
                         ))
                         .with_children(|b| {
-                            b.spawn((tx(d, "", 26.0, Color::WHITE), TextLayout::justify(Justify::Center), HudText::ItemName));
+                            b.spawn(icon(&icons, IconSpot::Slot, 86.0));
+                            b.spawn((tx(d, "", 17.0, Color::WHITE), TextLayout::new(Justify::Center, LineBreak::NoWrap), HudText::ItemName));
+                            b.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(-14.0), top: Val::Px(-14.0), ..default() }).with_children(|s| {
+                                s.spawn(icon(&icons, IconSpot::Spare, 50.0));
+                            });
                         });
                         it.spawn(tx(d, "ITEM  [E]", 18.0, Color::srgba(1.0, 1.0, 1.0, 0.6)));
                     });
@@ -542,8 +556,7 @@ fn update_hud(
     }
     roulette.0 = has;
     roulette.1 = (roulette.1 - time.delta_secs()).max(0.0);
-    const SPIN: [&str; 12] = ["LASSO", "TORNADO IN A JAR", "STAMPEDE", "GHOST PEPPER", "HAYBALE WALL", "DYNAMITE PIGEON", "MOONSHINE", "BATTERING RAM", "BEAR TRAP", "MULE CURSE", "EXPLOSIVE POOP", "GOLDEN CARROT"];
-    let spin_label = (roulette.1 > 0.0).then(|| SPIN[((time.elapsed_secs() * 16.0) as usize) % SPIN.len()]);
+    let spin_label = (roulette.1 > 0.0).then(|| crate::icons::reel(time.elapsed_secs()).label());
     let st = h.stats;
     let t = time.elapsed_secs();
 
@@ -642,15 +655,8 @@ fn update_hud(
             HudText::Speed => format!("{}", mph as i32),
             HudText::BoostTag => boost_tag.to_string(),
             HudText::ItemName => match spin_label {
-                Some(l) => l.replace(' ', "\n"),
-                None => {
-                    let main = h.item.map(|i| i.label().replace(' ', "\n")).unwrap_or_default();
-                    // saddle bag: what's next
-                    match h.item2 {
-                        Some(n) => format!("{main}\n+ {}", n.label()),
-                        None => main,
-                    }
-                }
+                Some(l) => l.to_string(),
+                None => h.item.map(|i| i.label().to_string()).unwrap_or_default(),
             },
             HudText::ChipTime(c) => chip_state(h, *c).2,
             HudText::StandNum(i) => slot_place(*i).map(|p| p.to_string()).unwrap_or_default(),
@@ -661,7 +667,7 @@ fn update_hud(
                     format!("{}{}", if o.is_player { "YOU" } else { o.name.as_str() }, fin).to_uppercase()
                 })
                 .unwrap_or_default(),
-            HudText::Feed => feed.lines.iter().map(|l| l.0.to_uppercase()).collect::<Vec<_>>().join("\n"),
+            HudText::Feed => feed.lines.iter().skip(feed.lines.len().saturating_sub(8)).map(|l| l.0.to_uppercase()).collect::<Vec<_>>().join("\n"),
             HudText::Callout => {
                 if callout.t > 0.0 {
                     let a = (callout.t / 0.3).min(1.0);
@@ -704,7 +710,8 @@ fn hud_widgets(
     mut rows: Query<(&StandRow, &mut BackgroundColor, &mut BorderColor, &mut Visibility), (Without<TachSeg>, Without<StandBadge>, Without<BlindOverlay>, Without<StandGap>)>,
     mut badges: Query<(&StandBadge, &mut BackgroundColor), (Without<TachSeg>, Without<StandRow>, Without<BlindOverlay>)>,
     mut gap: Query<&mut Visibility, (With<StandGap>, Without<StandRow>)>,
-    mut item_frame: Query<&mut BorderColor, (With<ItemFrame>, Without<ChipFrame>, Without<StandRow>)>,
+    mut item_frame: Query<(&mut BorderColor, &mut UiTransform), (With<ItemFrame>, Without<ChipFrame>, Without<StandRow>)>,
+    mut slot: Local<(Option<Item>, f32)>,
 ) {
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
     let t = time.elapsed_secs();
@@ -717,7 +724,14 @@ fn hud_widgets(
         let (_, ready, _) = chip_state(h, cf.0);
         b.set_all(if ready { GOLD.with_alpha(0.65 + 0.35 * (t * 4.0).sin().abs()) } else { Color::srgba(1.0, 1.0, 1.0, 0.18) });
     }
-    for mut b in &mut item_frame {
+    // the item slot swells when you get something and recoils when you use it
+    if h.item != slot.0 {
+        slot.1 = if h.item.is_some() { 0.28 } else { -0.22 };
+        slot.0 = h.item;
+    }
+    slot.1 *= (-9.0 * time.delta_secs()).exp();
+    for (mut b, mut ut) in &mut item_frame {
+        ut.scale = Vec2::splat(1.0 + slot.1);
         b.set_all(match h.item {
             Some(Item::Leprechaun) => Color::hsl((t * 240.0) % 360.0, 0.9, 0.6),
             Some(_) => GOLD,
@@ -977,7 +991,7 @@ fn crosshair(
     for (mut t, mut c) in &mut label {
         let name = target.and_then(|(te, _)| horses.get(te).ok()).map(|(_, o)| o.name.clone());
         t.0 = match (name, loaded) {
-            (Some(n), true) if locked => format!("{n}  LOCKED  [F/LMB] FIRE"),
+            (Some(n), true) if locked => format!("{n}  LOCKED"),
             (Some(n), true) => format!("{n}  hold it... {:.0}%", h.lock_k * 100.0),
             (Some(n), false) => format!("{n}  reloading {:.1}s", h.gun_cd),
             (None, true) => String::new(),

@@ -29,6 +29,7 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | Mouse | look around: the cursor is captured in a race, the camera swings round your horse and your gun aims where you look. Let go and it drifts back behind you. ESC frees the cursor, a click grabs it again |
 | F or left mouse | fire your weapon: the flintlock pistol by default (35 damage, ~6.5 s reload), or whatever you equipped at the outfitter. **Lock-on:** hold your sights on a rival and the circle closes (about 0.85 s for the pistol, quicker for the scattergun); fire when it's red and the shot goes to them. Fire early and it goes straight down the sights |
 | E | use item (see the item list below) |
+| (looking) | your horse turns its head to wherever you're looking, online too |
 | T | shout your own catchphrase (set on the cowboy screen); a random taunt if you haven't set one. AI riders nearby shout theirs back (and whenever they use an item) |
 | Y | random redneck taunt (voiced) |
 | M | mute / unmute all sound |
@@ -38,7 +39,7 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | R | reset onto the track |
 | ESC | back to the title screen (leaves an online game); on the title screen, quit |
 
-**Controller** (Xbox layout, any XInput / SDL pad): RT gallop, LT brake, left stick steer, RB drift (hold), LB carrot boost (hold), A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad right catchphrase, View reset. In menus: D-pad or stick to move, A to confirm, B back, X your cowboy, Y host online.
+**Controller** (Xbox layout, any XInput / SDL pad): RT gallop, LT brake, left stick steer, right stick look, RB drift (hold), LB carrot boost (hold), A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad right catchphrase, View reset. In menus: D-pad or stick to move, A to confirm, B back, X your cowboy, Y host online.
 
 Menus: W/S or mouse to pick, ENTER or click to confirm. Title screen: **H** host online, **J** join online, **C** customise your cowboy, **V** change your transformation.
 
@@ -117,6 +118,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
   - **moonshine**: a huge speed burst with drunken steering, a swaying camera and an amber haze.
   - **battering ram**: a heat-seeking ram charges down the track at the rider just ahead of you. Jump it to dodge.
   - **mule curse** (back of the pack): everyone else turns into a slow, stubborn donkey for 6 s.
+  - Every item has an **icon** in the item slot and over the "got" message. The item itself hangs off your horse's rump on a rope until you use it, where everyone can see it (`src/carry.rs`, `src/icons.rs`).
   - Item boxes spin a roulette in the item slot. The odds depend on your position, so the further back you are, the bigger the toys.
   - **pegasus wings**: fly 10 ft up for 6 s, over hurdles, cows, traps and grass, a bit faster. You can't bump anyone while you're up there.
   - **M-80 firecracker**: BANG. Every horse within 45 m panics for 3 s and swerves about on its own.
@@ -136,6 +138,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - **HUD:** big position readout, a **minimap** in the top right with every horse on it (you in gold, the leader in red), standings showing only the podium plus you, a tachometer speedo with a boost tag, sleek status bars, ability chips with cooldown fills and an item slot. Fonts are **Bebas Neue** and **Rye** (SIL Open Font License, in `assets/fonts/` with their license files).
 - **Countryside (src/props.rs):** farmsteads (barn, silo, hay), farm windmills and wind turbines turning in the breeze, tractors working ploughed fields and puffing smoke, a pickup stuck in the mud spinning its back wheels while one guy waves for a tow and another pushes, hot-air balloons, and circling crows.
 - **World:** heightfield terrain with rolling hills and a ring of snow-capped mountains, about 75k grass blades with wildflowers, forests, normal-mapped dirt and grass, a low warm sun with a sky halo, atmospheric haze, soft temporal shadows and colour grading.
+- **Smoke, dust and fire (src/shaders/smoke.wesl):** soft, sunlit puffs that billow, fade into the ground and darken at night.
 - **Shaders (src/gfx.rs, src/shaders/):** a procedural sky shader with Rayleigh/Mie-style scattering, a limb-darkened HDR sun that blooms, and a drifting, self-shadowed fbm cloud layer with silver linings. The grass fields use a custom vertex shader: gust fronts roll across the meadow, blades flutter, and bent grass shows a lighter sheen. There are **volumetric light shafts** (raymarched fog volume lit by the shadow-casting sun), bokeh **depth of field** in the menus, and **chromatic aberration** that grows with speed.
 - **Graphics:** TAA, SSAO contact shadows, motion blur, dirt clods kicked up by every hoof, and soft lit dust trails. Also HDR with bloom and filmic tonemapping, 4K shadow maps, gradient sky dome, clouds, procedural grass and dirt textures, grass tufts, flowers, bushes, rocks, two tree types, cows. The animals and rider are built from smooth rounded shapes.
 - **Points:** hurting rivals scores points (3 per point of damage, +150 per knockdown), shown as a white +N pop. Finishing adds a placing bonus (3000 / 2200 / 1600 / 1100 / 700 / 400). Points are what pay: they convert to cash at 5 points per dollar, so a brawler who finishes 2nd can out-earn the winner.
@@ -148,6 +151,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - `HORSE_AUTOPLAY=1`: the AI drives your horse and the menus click through by themselves, buying upgrades along the way. Autoplay starts muted (so does `HORSE_MUTE=1`).
 - `HORSE_PHRASE=<text>`: use this catchphrase for this run without saving it. With autoplay, it shouts every ~8 s (for testing online shouts).
 - `HORSE_HOST=<n>` / `HORSE_JOIN=<addr>`: with autoplay, host a lobby and start once n riders are in, or join one automatically. `HORSE_NAME` sets your online name.
+- `HORSE_ICONS=1`: shows every item icon on the race screen.
 - `HORSE_ITEM_CYCLE=1`: item boxes hand out the new items in turn, for testing.
 - `HORSE_BREED=<index>`: start on that breed (7 = Seahorse). With autoplay, it races that breed.
 - `HORSE_SHOTS=<folder>`: saves a screenshot every 3 seconds. This and autoplay run in a hidden window; `HORSE_SHOW=1` shows it.

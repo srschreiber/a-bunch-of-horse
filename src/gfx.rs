@@ -27,10 +27,14 @@ impl Plugin for GfxPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "shaders/grass.wesl");
         embedded_asset!(app, "shaders/sky.wesl");
-        app.add_plugins(MaterialPlugin::<GrassMaterial>::default())
+        embedded_asset!(app, "shaders/smoke.wesl");
+        app.add_plugins(MaterialPlugin::<SmokeMaterial>::default())
+            .init_resource::<Soft>()
+            .add_systems(PostUpdate, soften)
+            .add_plugins(MaterialPlugin::<GrassMaterial>::default())
             .add_plugins(MaterialPlugin::<SkyMaterial>::default())
             .add_systems(Startup, setup_volumetrics)
-            .add_systems(Update, (sun_for_state, swap_sky, sync_sky, swap_grass, follow_fog, lens_fx).chain())
+            .add_systems(Update, (sun_for_state, swap_sky, sync_sky, light_smoke, swap_grass, follow_fog, lens_fx).chain())
             .add_systems(PostUpdate, sync_fill);
     }
 }
@@ -80,6 +84,73 @@ fn swap_grass(
             }
         };
         commands.entity(e).remove::<MeshMaterial3d<StandardMaterial>>().insert(MeshMaterial3d(h));
+    }
+}
+
+// ------------------------------------------------------------ smoke
+
+#[derive(Asset, AsBindGroup, TypePath, Debug, Clone)]
+pub struct SmokeMaterial {
+    #[uniform(0)]
+    pub params: SmokeParams,
+}
+
+#[derive(Clone, Copy, Debug, Default, bevy::render::render_resource::ShaderType)]
+pub struct SmokeParams {
+    pub color: Vec4,
+    pub sun: Vec4,
+}
+
+impl Material for SmokeMaterial {
+    fn fragment_shader() -> ShaderRef {
+        shader("smoke.wesl")
+    }
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Blend
+    }
+    fn enable_prepass() -> bool {
+        false
+    }
+    fn enable_shadows() -> bool {
+        false
+    }
+}
+
+/// Which plain materials are really smoke (or flame), and what they're drawn with instead.
+#[derive(Resource, Default)]
+pub struct Soft(bevy::platform::collections::HashMap<AssetId<StandardMaterial>, Handle<SmokeMaterial>>);
+
+impl Soft {
+    /// `glow` 0 = sunlit smoke; above that it's fire.
+    pub fn add(&mut self, mats: &mut Assets<SmokeMaterial>, std: &Handle<StandardMaterial>, color: Color, glow: f32) {
+        let c = color.to_linear();
+        let m = mats.add(SmokeMaterial { params: SmokeParams { color: Vec4::new(c.red, c.green, c.blue, c.alpha), sun: crate::SUN_DIR.normalize().extend(glow) } });
+        self.0.insert(std.id(), m);
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn soften(mut commands: Commands, soft: Res<Soft>, ma: Res<crate::model::ModelAssets>, q: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Added<MeshMaterial3d<StandardMaterial>>>) {
+    for (e, m) in &q {
+        if let Some(s) = soft.0.get(&m.0.id()) {
+            commands.entity(e).try_remove::<MeshMaterial3d<StandardMaterial>>().try_insert((MeshMaterial3d(s.clone()), Mesh3d(ma.sphere.clone()), bevy::light::NotShadowCaster));
+        }
+    }
+}
+
+/// Smoke takes the sun's direction and brightness (packed as the vector's length), so dust doesn't glow at night.
+fn light_smoke(sun: Query<(&GlobalTransform, &DirectionalLight)>, mut mats: ResMut<Assets<SmokeMaterial>>, mut was: Local<(Vec3, usize)>) {
+    let Some((t, l)) = sun.iter().find(|(_, l)| l.shadow_maps_enabled) else { return };
+    let v = t.back().as_vec3() * (l.illuminance / 11000.0).clamp(0.12, 1.15);
+    if v.distance(was.0) < 0.004 && mats.len() == was.1 {
+        return;
+    }
+    *was = (v, mats.len());
+    let ids: Vec<_> = mats.ids().collect();
+    for id in ids {
+        if let Some(mut m) = mats.get_mut(id) {
+            m.params.sun = v.extend(m.params.sun.w);
+        }
     }
 }
 
@@ -257,9 +328,9 @@ fn lens_fx(
     };
     let k = if race { ((fov - 78.0) / 28.0).clamp(0.0, 1.0) } else { 0.0 };
     match ca {
-        Some(mut c) => c.intensity = 0.004 + 0.04 * k,
+        Some(mut c) => c.intensity = 0.0015 + 0.009 * k,
         None => {
-            commands.entity(e).insert(ChromaticAberration { intensity: 0.004, max_samples: 12, ..default() });
+            commands.entity(e).insert(ChromaticAberration { intensity: 0.0015, max_samples: 12, ..default() });
         }
     }
 }

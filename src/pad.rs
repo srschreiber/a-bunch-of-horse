@@ -74,7 +74,7 @@ pub struct PadRace {
 }
 
 /// Layout (Xbox names):
-/// RT gallop, LT brake, left stick steer, RB drift (hold), LB carrot boost (hold),
+/// RT gallop, LT brake, left stick steer, right stick look around, RB drift (hold), LB carrot boost (hold),
 /// A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad right taunt (catchphrase), View reset.
 pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
     let g = pads.iter().next()?;

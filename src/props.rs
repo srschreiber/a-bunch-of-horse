@@ -396,8 +396,8 @@ fn sky_road(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Asset
     let bw = br.half_w;
     let plank = mats.add(StandardMaterial { base_color: Color::srgb(0.62, 0.45, 0.28), perceptual_roughness: 0.9, cull_mode: None, ..default() });
     let under = mats.add(StandardMaterial { base_color: Color::srgb(0.35, 0.25, 0.16), perceptual_roughness: 0.9, cull_mode: None, ..default() });
-    commands.spawn((Mesh3d(meshes.add(br.ribbon(-bw, bw, 0.05))), MeshMaterial3d(plank), DespawnOnExit(GameState::Race)));
-    commands.spawn((Mesh3d(meshes.add(br.ribbon(-bw - 0.2, bw + 0.2, -0.45))), MeshMaterial3d(under.clone()), DespawnOnExit(GameState::Race)));
+    commands.spawn((Mesh3d(meshes.add(br.ribbon(None, -bw, bw, 0.05))), MeshMaterial3d(plank), DespawnOnExit(GameState::Race)));
+    commands.spawn((Mesh3d(meshes.add(br.ribbon(None, -bw - 0.2, bw + 0.2, -0.45))), MeshMaterial3d(under.clone()), DespawnOnExit(GameState::Race)));
     let red = col(mats, Color::srgb(0.9, 0.15, 0.12), 0.6);
     let balloon_cols: Vec<Handle<StandardMaterial>> = [0.0f32, 30.0, 55.0, 120.0, 200.0, 280.0, 320.0]
         .iter()

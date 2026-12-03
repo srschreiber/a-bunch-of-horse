@@ -146,8 +146,8 @@ impl Plugin for RealModelsPlugin {
             // PostUpdate: after menus/race despawn horses this frame, so we never attach to a dead entity.
             .add_systems(PostUpdate, (build_graphs, attach_real, attach_rider, hook_players, recolor, tag_bones, dress_rider, drive_anims).chain().before(bevy::app::AnimationSystems))
             .add_systems(PostUpdate, (reveal_static, hop_seahorses).chain().after(attach_real).before(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Update, (lace_up, show_sneakers, saw_off))
-            .add_systems(PostUpdate, pose_rider.after(bevy::app::AnimationSystems).before(bevy::transform::TransformSystems::Propagate));
+            .add_systems(Update, (lace_up, show_sneakers, saw_off, find_necks))
+            .add_systems(PostUpdate, (turn_heads, pose_rider).after(bevy::app::AnimationSystems).before(bevy::transform::TransformSystems::Propagate));
     }
 }
 
@@ -924,8 +924,8 @@ fn pose_rider(
                 Quat::from_rotation_z(s * (0.8 + jab)) * Quat::from_rotation_x(0.8)
             }
             BoneKind::LowerLeg(s) => Quat::from_rotation_z(-s * 0.35) * Quat::from_rotation_x(-0.55),
-            BoneKind::Torso => Quat::from_rotation_x(0.08 + 0.18 * run + 0.05 * (a.phase * 2.0).sin() * run),
-            BoneKind::Head => Quat::from_rotation_x(-0.12 * run),
+            BoneKind::Torso => Quat::from_rotation_y(0.2 * a.look) * Quat::from_rotation_x(0.08 + 0.18 * run + 0.05 * (a.phase * 2.0).sin() * run),
+            BoneKind::Head => Quat::from_rotation_y((0.6 * a.look).clamp(-1.2, 1.2)) * Quat::from_rotation_x(-0.12 * run + 0.4 * a.nod),
             // Left hand on the reins, out in front.
             // ...or, holding out the carrot pole (Shift), arm reaching forward and up.
             BoneKind::UpperArm(s) if s > 0.0 => Quat::from_rotation_x(-0.35 - 0.95 * a.carrot),
@@ -953,6 +953,55 @@ fn pose_rider(
         }
     }
 }
+// ============================================================ heads
+
+/// A neck or head bone, with its share of the turn.
+#[derive(Component)]
+struct NeckBone {
+    root: Entity,
+    scene: Entity,
+    turn: f32,
+    nod: f32,
+    /// The clip's pose, and what we left it at (a clip that doesn't move this bone won't reset it for us).
+    base: Quat,
+    left: Quat,
+}
+
+fn find_necks(mut commands: Commands, names: Query<(Entity, &Name), Added<Name>>, parents: Query<&ChildOf>, bodies: Query<&RealBody>) {
+    for (e, n) in &names {
+        let (turn, nod) = match n.as_str() {
+            "Neck1" => (0.14, 0.1),
+            "Neck2" => (0.2, 0.15),
+            "Neck3" => (0.26, 0.15),
+            "Neck" => (0.45, 0.3),
+            "Head" => (0.4, 0.6),
+            _ => continue,
+        };
+        let Some(scene) = find_up_entity(e, &parents, &bodies) else { continue };
+        let Ok(b) = bodies.get(scene) else { continue };
+        commands.entity(e).try_insert(NeckBone { root: b.root, scene, turn, nod, base: Quat::IDENTITY, left: Quat::IDENTITY });
+    }
+}
+
+/// Horses look where their rider's camera looks, owl-style if need be.
+fn turn_heads(roots: Query<&HorseAnim>, mut bones: Query<(Entity, &mut NeckBone)>, parents: Query<&ChildOf>, mut tfs: Query<&mut Transform>) {
+    for (e, mut b) in &mut bones {
+        let Ok(a) = roots.get(b.root) else { continue };
+        let Ok(mut t) = tfs.get_mut(e) else { continue };
+        if t.rotation != b.left {
+            b.base = t.rotation;
+        }
+        t.rotation = b.base;
+        if a.look.abs() > 0.01 || a.nod.abs() > 0.01 {
+            let r = Quat::from_rotation_y(a.look.clamp(-2.5, 2.5) * b.turn) * Quat::from_rotation_x(a.nod * b.nod);
+            rotate_in_scene(e, b.scene, r, &parents, &mut tfs);
+        }
+        if let Ok(t) = tfs.get(e) {
+            b.left = t.rotation;
+        }
+    }
+}
+
 // ============================================================ sneakers
 
 /// Four actual sneakers, one per hoof, shown when the Sneakers upgrade is owned.

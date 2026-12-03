@@ -120,7 +120,7 @@ pub struct ItemMats {
     cow_pink: Handle<StandardMaterial>,
 }
 
-fn init_item_mats(mut commands: Commands, mut mats: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
+fn init_item_mats(mut soft: ResMut<crate::gfx::Soft>, mut smokes: ResMut<Assets<crate::gfx::SmokeMaterial>>, mut commands: Commands, mut mats: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
     let lit = |c: Color, r: f32| StandardMaterial { base_color: c, perceptual_roughness: r, ..default() };
     // Straw: long thin strands running along u, light and dark, with the odd green-ish stalk.
     let straw_tex = make_texture(&mut images, 256, 7, |u, v| {
@@ -149,7 +149,7 @@ fn init_item_mats(mut commands: Commands, mut mats: ResMut<Assets<StandardMateri
     let straw_end = mats.add(StandardMaterial { base_color: Color::WHITE, base_color_texture: Some(end_tex), perceptual_roughness: 0.95, ..default() });
     let tuft = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.82, 0.42), perceptual_roughness: 0.9, double_sided: true, cull_mode: None, ..default() });
     let tuft2 = mats.add(StandardMaterial { base_color: Color::srgb(0.75, 0.58, 0.25), perceptual_roughness: 0.9, double_sided: true, cull_mode: None, ..default() });
-    commands.insert_resource(ItemMats {
+    let im = ItemMats {
         straw,
         straw_end,
         tuft,
@@ -179,7 +179,11 @@ fn init_item_mats(mut commands: Commands, mut mats: ResMut<Assets<StandardMateri
         cow_white: mats.add(lit(Color::srgb(0.97, 0.97, 0.95), 0.8)),
         cow_black: mats.add(lit(Color::srgb(0.07, 0.07, 0.07), 0.8)),
         cow_pink: mats.add(lit(Color::srgb(0.95, 0.62, 0.66), 0.7)),
-    });
+    };
+    soft.add(&mut smokes, &im.twister, Color::srgba(0.72, 0.6, 0.45, 0.8), 0.0);
+    soft.add(&mut smokes, &im.twister2, Color::srgba(0.5, 0.42, 0.34, 0.75), 0.0);
+    soft.add(&mut smokes, &im.flame, Color::srgba(1.0, 0.5, 0.1, 1.0), 2.2);
+    commands.insert_resource(im);
 }
 
 // ============================================================ item roll
@@ -1025,9 +1029,10 @@ pub fn spawn_visual(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, en
                     let a = k as f32 / 9.0 * TAU;
                     let rr = if k == 0 { 0.0 } else { 1.9 };
                     c.spawn((
-                        Mesh3d(ma.cone.clone()),
+                        Mesh3d(ma.sphere.clone()),
                         MeshMaterial3d(im.flame.clone()),
-                        Transform::from_xyz(a.cos() * rr, 0.6, a.sin() * rr).with_scale(Vec3::new(0.7, 1.4, 0.7)),
+                        Transform::from_xyz(a.cos() * rr, 0.9, a.sin() * rr).with_scale(Vec3::new(1.7, 2.6, 1.7)),
+                        bevy::mesh::MeshTag::new(255 | ((k as u32 * 23 + 7) << 8)),
                         ItemPart { k: 3, i: k },
                         bevy::light::NotShadowCaster,
                     ));
@@ -1197,13 +1202,13 @@ pub fn item_visuals(
             FxKind::Fire if rng.gen::<f32>() < 30.0 * dt => {
                 let off = Vec3::new(rng.gen_range(-2.5..2.5), 0.3, rng.gen_range(-2.5..2.5));
                 let v = Vec3::new(rng.gen_range(-0.5..0.5), rng.gen_range(3.0..6.0), rng.gen_range(-0.5..0.5));
-                spawn_dust(&mut commands, &ma.cube, &fx.fire, p + off, v, rng.gen_range(0.15..0.35), 0.6, -2.0);
+                spawn_dust(&mut commands, &ma.sphere, &fx.fire, p + off, v, rng.gen_range(0.3..0.6), 0.6, -2.0);
                 if rng.gen_bool(0.3) {
                     spawn_dust(&mut commands, &ma.sphere, &fx.smoke, p + off + Vec3::Y * 2.0, v * 0.4, 0.8, 1.4, -0.5);
                 }
             }
             FxKind::Pigeon if rng.gen::<f32>() < 40.0 * dt => {
-                spawn_dust(&mut commands, &ma.cube, &fx.fire, p - Vec3::Y * 0.5, Vec3::new(rng.gen_range(-1.0..1.0), 1.0, rng.gen_range(-1.0..1.0)), 0.07, 0.3, 0.0);
+                spawn_dust(&mut commands, &ma.sphere, &fx.fire, p - Vec3::Y * 0.5, Vec3::new(rng.gen_range(-1.0..1.0), 1.0, rng.gen_range(-1.0..1.0)), 0.07, 0.3, 0.0);
             }
             _ => {}
         }
@@ -1221,9 +1226,9 @@ pub fn item_visuals(
             }
             3 => {
                 let i = pt.i as f32;
-                let fl = 1.0 + 0.35 * (t * 17.0 + i * 2.1).sin();
+                let fl = 1.0 + 0.2 * (t * 11.0 + i * 2.1).sin();
                 let fade = (it.life / 1.0).clamp(0.0, 1.0);
-                tr.scale = Vec3::new(0.7, 1.4 * fl, 0.7) * fade.max(0.05);
+                tr.scale = Vec3::new(1.7, 2.6 * fl, 1.7) * fade.max(0.05);
             }
             4 => {
                 let s = if pt.i == 0 { 1.0 } else { -1.0 };

@@ -124,22 +124,41 @@ impl Branch {
         let span = (self.s_b - self.s_a).rem_euclid(main_len);
         self.s_a + span * (s / self.len).clamp(0.0, 1.0)
     }
-    pub fn ribbon(&self, a: f32, b: f32, y: f32) -> Mesh {
+    /// The road surface from lateral offset a to b. It slips under the main track's dirt where they meet.
+    pub fn ribbon(&self, main: Option<&Track>, a: f32, b: f32, y: f32) -> Mesh {
         let n = self.n();
+        let cols = ((b - a) / 1.2).ceil().max(1.0) as u32;
         let (mut pos, mut nor, mut uv) = (vec![], vec![], vec![]);
         for i in 0..n {
             let nn = normal(self.tan[i]);
-            pos.push(v3(self.pts[i] + nn * a, y + self.elev[i]).to_array());
-            pos.push(v3(self.pts[i] + nn * b, y + self.elev[i]).to_array());
-            nor.push([0.0, 1.0, 0.0]);
-            nor.push([0.0, 1.0, 0.0]);
-            uv.push([0.0, self.cum[i] / 8.0]);
-            uv.push([1.0, self.cum[i] / 8.0]);
+            for c in 0..=cols {
+                let u = c as f32 / cols as f32;
+                let q = self.pts[i] + nn * (a + (b - a) * u);
+                let mut h = y + self.elev[i];
+                if let Some(main) = main {
+                    let j = main.nearest_global(q);
+                    // how far inside the dirt's edge we are (negative = outside)
+                    let d = q - main.pts[j];
+                    let inside = main.hw[j] - d.dot(normal(main.tan[j])).abs();
+                    if inside > -6.0 && d.length() < main.hw[j] + 8.0 {
+                        // ease onto the dirt's own slope, a hair proud outside its edge and under it inside
+                        let road = main.elev[j] + main.slope(j) * d.dot(main.tan[j]);
+                        let k = (1.0 + inside / 6.0).clamp(0.0, 1.0);
+                        h += (road + y - h) * k.sqrt() + (-inside * 0.12).clamp(-0.4, 0.06) * k.sqrt();
+                    }
+                }
+                pos.push(v3(q, h).to_array());
+                nor.push([0.0, 1.0, 0.0]);
+                uv.push([u, self.cum[i] / 8.0]);
+            }
         }
         let mut idx = vec![];
+        let w = cols + 1;
         for k in 0..(n - 1) as u32 {
-            let (l0, r0, l1, r1) = (2 * k, 2 * k + 1, 2 * k + 2, 2 * k + 3);
-            idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
+            for c in 0..cols {
+                let (l0, r0, l1, r1) = (k * w + c, k * w + c + 1, (k + 1) * w + c, (k + 1) * w + c + 1);
+                idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
+            }
         }
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
@@ -833,6 +852,22 @@ impl Track {
             .with_inserted_indices(Indices::U32(idx))
     }
 
+    /// The highest the grass may be at q so it doesn't spill onto the dirt (a shortcut joining from above
+    /// lifts the ground around it).
+    fn grass_cap(&self, q: Vec2) -> f32 {
+        let j = self.nearest_global(q);
+        let d = q - self.pts[j];
+        let out = d.length() - self.hw[j];
+        let road = self.elev[j] + self.slope(j) * d.dot(self.tan[j]);
+        if out > 12.0 {
+            f32::MAX
+        } else if out > 0.0 {
+            road - 0.02 + out * 0.3
+        } else {
+            road - 0.15 + out * 0.3
+        }
+    }
+
     /// Uphill grade at sample i (rise / run, positive = climbing).
     pub fn slope(&self, i: usize) -> f32 {
         let n = self.n();
@@ -993,22 +1028,7 @@ pub fn spawn_track(
             [b[0] * k, b[1] * k, b[2] * k]
         })
     });
-    let dirt_tex = make_texture(images, 512, 23, |u, v| {
-        let n = fbm(u, v, 23);
-        let pebble = hash((u * 128.0) as i32, (v * 128.0) as i32, 9);
-        let peb = if pebble > 0.965 { 0.25 } else if pebble < 0.03 { -0.2 } else { 0.0 };
-        let lane = (-((u - 0.3) * 9.0).powi(2)).exp() + (-((u - 0.7) * 9.0).powi(2)).exp();
-        let k = 0.8 + 0.35 * n + peb - 0.12 * lane;
-        [k, k * 0.97, k * 0.93]
-    });
-    // Height detail for the dirt: ruts along the racing lines, pebbles, and hoof divots.
-    let dirt_nrm = make_normal_map(images, 512, 0.7, |u, v| {
-        let lane = (-((u - 0.3) * 9.0).powi(2)).exp() + (-((u - 0.7) * 9.0).powi(2)).exp();
-        let peb = (hash((u * 128.0) as i32, (v * 128.0) as i32, 9) - 0.5).max(0.0) * 0.8;
-        let cell = Vec2::new((u * 24.0).fract() - 0.5, (v * 24.0).fract() - 0.5);
-        let divot = if hash((u * 24.0) as i32, (v * 24.0) as i32, 41) > 0.6 { -(0.15 - cell.length()).max(0.0) * 1.5 } else { 0.0 };
-        fbm(u, v, 23) * 0.8 - 0.25 * lane + peb + divot + 0.25 * vnoise(u, v, 128, 77)
-    });
+    let (dirt_tex, dirt_nrm) = dirt_maps(images);
     let edges: &[f32] = if map.arena { &[] } else { &[-1.0, 1.0] };
     let mut dirt_mesh = if map.arena { arena_disc() } else { track.ribbon_w(|w| (-w, w), 0.0) };
     let _ = dirt_mesh.generate_tangents();
@@ -1034,8 +1054,8 @@ pub fn spawn_track(
                 base_color_texture: Some(rt.clone()),
                 emissive: LinearRgba::rgb(0.35, 0.35, 0.35),
                 emissive_texture: Some(rt.clone()),
-                perceptual_roughness: 0.3,
-                reflectance: 0.6,
+                perceptual_roughness: 0.6,
+                reflectance: 0.3,
                 cull_mode: None,
                 ..default()
             },
@@ -1043,6 +1063,7 @@ pub fn spawn_track(
                 base_color: map.dirt,
                 base_color_texture: Some(dirt_tex.clone()),
                 normal_map_texture: Some(dirt_nrm),
+                uv_transform: DIRT_UV,
                 perceptual_roughness: 0.9,
                 reflectance: 0.35,
                 cull_mode: None,
@@ -1054,10 +1075,6 @@ pub fn spawn_track(
     let skirt_m = flat(mats, map.dirt.mix(&Color::BLACK, 0.45));
     for &side in edges {
         commands.spawn((Mesh3d(meshes.add(track.skirt(side, 0.6, 2.5))), MeshMaterial3d(skirt_m.clone()), DespawnOnExit(GameState::Race)));
-    }
-    // a strip of trampled verge just outside the dirt (no fence: you can run wide, the grass slows you)
-    for &side in edges {
-        commands.spawn((Mesh3d(meshes.add(track.ribbon_w(move |w| if side > 0.0 { (w, w + 1.4) } else { (-w - 1.4, -w) }, -0.02))), MeshMaterial3d(flat(mats, map.ground.mix(&Color::BLACK, 0.15))), DespawnOnExit(GameState::Race)));
     }
     let white = flat(mats, Color::srgb(0.95, 0.95, 0.92));
     for &side in edges {
@@ -1164,7 +1181,7 @@ pub fn spawn_track(
     let rope = flat(mats, Color::srgb(0.75, 0.62, 0.38));
     let asphalt = mats.add(StandardMaterial { base_color: Color::srgb(0.27, 0.27, 0.29), perceptual_roughness: 0.85, cull_mode: None, ..default() });
     let yellow = flat(mats, Color::srgb(0.95, 0.8, 0.1));
-    let trail = mats.add(StandardMaterial { base_color: map.dirt.mix(&Color::srgb(0.35, 0.25, 0.15), 0.4), base_color_texture: Some(dirt_tex.clone()), perceptual_roughness: 0.95, cull_mode: None, ..default() });
+    let trail = mats.add(StandardMaterial { base_color: map.dirt.mix(&Color::srgb(0.35, 0.25, 0.15), 0.4), base_color_texture: Some(dirt_tex.clone()), uv_transform: DIRT_UV, perceptual_roughness: 0.95, cull_mode: None, ..default() });
     let sign_board = meshes.add(Cuboid::new(4.0, 1.6, 0.15));
     // (the sky road and its trampoline are built in props.rs)
     for b in track.branches.iter().filter(|b| b.kind != Shortcut::SkyRoad) {
@@ -1172,11 +1189,11 @@ pub fn spawn_track(
         match b.kind {
             Shortcut::SkyRoad => {}
             Shortcut::GoatTrail => {
-                commands.spawn((Mesh3d(meshes.add(b.ribbon(-bw, bw, 0.0))), MeshMaterial3d(trail.clone()), DespawnOnExit(GameState::Race)));
+                commands.spawn((Mesh3d(meshes.add(b.ribbon(Some(track), -bw, bw, 0.0))), MeshMaterial3d(trail.clone()), DespawnOnExit(GameState::Race)));
             }
             Shortcut::Highway => {
-                commands.spawn((Mesh3d(meshes.add(b.ribbon(-bw, bw, 0.0))), MeshMaterial3d(asphalt.clone()), DespawnOnExit(GameState::Race)));
-                commands.spawn((Mesh3d(meshes.add(b.ribbon(-0.18, 0.18, 0.02))), MeshMaterial3d(yellow.clone()), DespawnOnExit(GameState::Race)));
+                commands.spawn((Mesh3d(meshes.add(b.ribbon(Some(track), -bw, bw, 0.0))), MeshMaterial3d(asphalt.clone()), DespawnOnExit(GameState::Race)));
+                commands.spawn((Mesh3d(meshes.add(b.ribbon(Some(track), -0.18, 0.18, 0.02))), MeshMaterial3d(yellow.clone()), DespawnOnExit(GameState::Race)));
             }
         }
         // edge posts (and rope) so you can see where the trail goes
@@ -1438,6 +1455,112 @@ pub(crate) fn fbm(u: f32, v: f32, seed: u32) -> f32 {
     sum - 0.5
 }
 
+/// The dirt texture is 26 m across and 16 m along (the track's own v runs 8 m a tile).
+const DIRT_UV: bevy::math::Affine2 = bevy::math::Affine2::from_cols(Vec2::new(1.0, 0.0), Vec2::new(0.0, 0.5), Vec2::ZERO);
+
+/// Value noise with its own number of cells each way, so it isn't stretched on a tile that isn't square.
+fn vnoise2(u: f32, v: f32, pu: i32, pv: i32, seed: u32) -> f32 {
+    let (x, y) = (u * pu as f32, v * pv as f32);
+    let (xi, yi) = (x.floor() as i32, y.floor() as i32);
+    let s = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (fx, fy) = (s(x - xi as f32), s(y - yi as f32));
+    let h = |a: i32, b: i32| hash(a.rem_euclid(pu), b.rem_euclid(pv), seed);
+    let a = h(xi, yi) + (h(xi + 1, yi) - h(xi, yi)) * fx;
+    let b = h(xi, yi + 1) + (h(xi + 1, yi + 1) - h(xi, yi + 1)) * fx;
+    a + (b - a) * fy
+}
+
+/// Scattered round things, one to a cell at most: (how far in from the edge 0..1, offset from its middle in cells, its random number).
+fn scatter(u: f32, v: f32, pu: i32, pv: i32, odds: f32, seed: u32) -> (f32, Vec2, f32) {
+    let p = Vec2::new(u * pu as f32, v * pv as f32);
+    let c = p.floor();
+    let mut best = (0.0, Vec2::ZERO, 0.0);
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let (i, j) = (c.x as i32 + dx, c.y as i32 + dy);
+            let h = |k: u32| hash(i.rem_euclid(pu), j.rem_euclid(pv), seed + k);
+            let r = h(0);
+            if r > odds {
+                continue;
+            }
+            let size = 0.2 + 0.28 * h(3);
+            let o = p - Vec2::new(i as f32 + 0.25 + 0.5 * h(1), j as f32 + 0.25 + 0.5 * h(2));
+            let k = 1.0 - o.length() / size;
+            if k > best.0 {
+                best = (k, o, h(4));
+            }
+        }
+    }
+    best
+}
+
+/// Churned dirt: lumps, small stones and hoofprints, worn smoother along the racing lines. Made once.
+fn dirt_maps(images: &mut Assets<Image>) -> (Handle<Image>, Handle<Image>) {
+    static MADE: std::sync::OnceLock<(Handle<Image>, Handle<Image>)> = std::sync::OnceLock::new();
+    MADE.get_or_init(|| {
+        const N: usize = 1024;
+        let mut high = vec![0.0f32; N * N];
+        let mut shade = vec![0.0f32; N * N];
+        for y in 0..N {
+            for x in 0..N {
+                let (u, v) = (x as f32 / N as f32, y as f32 / N as f32);
+                let lane = (-((u - 0.3) * 8.0).powi(2)).exp() + (-((u - 0.7) * 8.0).powi(2)).exp();
+                let mut n = 0.0;
+                for (k, (p, a)) in [(5, 0.34), (11, 0.26), (27, 0.2), (61, 0.14), (127, 0.1)].into_iter().enumerate() {
+                    n += a * vnoise2(u, v, p * 8 / 5, p, 300 + k as u32);
+                }
+                let n = n - 0.5;
+                let (stone, _, sr) = scatter(u, v, 208, 128, 0.3 - 0.14 * lane, 410);
+                let stone = (stone * 2.5).min(1.0);
+                // a horseshoe: a ring with the back missing, most of them where everybody rides
+                let (hoof, o, hr) = scatter(u, v, 34, 21, 0.28 + 0.3 * lane, 520);
+                let ring = if hoof > 0.0 && !(o.y > 0.0 && o.x.abs() < 0.08) { (1.0 - ((o.length() - 0.15) / 0.06).abs()).max(0.0) } else { 0.0 };
+                let i = y * N + x;
+                high[i] = n * (1.0 - 0.35 * lane.min(1.0)) + 0.14 * stone * (0.5 + 0.5 * sr) - 0.16 * ring * (0.6 + 0.4 * hr) - 0.05 * lane;
+                shade[i] = 0.82 + 0.42 * n + stone * 0.22 * (sr - 0.35) - 0.13 * ring - 0.07 * lane.min(1.0);
+            }
+        }
+        let tex = make_texture(images, N as u32, 23, |u, v| {
+            let k = shade[((v * N as f32 + 0.5) as usize % N) * N + (u * N as f32 + 0.5) as usize % N];
+            [k, k * 0.97, k * 0.93]
+        });
+        let nrm = make_normal_map(images, N as u32, 0.4, |u, v| high[((v * N as f32 + 0.5) as usize % N) * N + (u * N as f32 + 0.5) as usize % N]);
+        (tex, nrm)
+    })
+    .clone()
+}
+
+/// A repeating texture with mipmaps and anisotropic filtering, so the ground doesn't shimmer in the distance.
+fn tiling(images: &mut Assets<Image>, size: u32, mut data: Vec<u8>, format: TextureFormat) -> Handle<Image> {
+    let (mut s, mut from, mut levels) = (size as usize, 0usize, 1);
+    while s > 1 {
+        let h = s / 2;
+        let end = data.len();
+        for y in 0..h {
+            for x in 0..h {
+                for c in 0..4 {
+                    let at = |dx: usize, dy: usize| data[from + ((y * 2 + dy) * s + x * 2 + dx) * 4 + c] as u32;
+                    let sum = at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1);
+                    data.push(((sum + 2) / 4) as u8);
+                }
+            }
+        }
+        from = end;
+        s = h;
+        levels += 1;
+    }
+    let mut img = Image::new_uninit(Extent3d { width: size, height: size, depth_or_array_layers: 1 }, TextureDimension::D2, format, RenderAssetUsages::default());
+    img.texture_descriptor.mip_level_count = levels;
+    img.data = Some(data.into());
+    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        anisotropy_clamp: 16,
+        ..ImageSamplerDescriptor::linear()
+    });
+    images.add(img)
+}
+
 /// Greyscale-ish multiplier texture (tinted by the material's base colour), repeating.
 pub(crate) fn make_texture(images: &mut Assets<Image>, size: u32, _seed: u32, f: impl Fn(f32, f32) -> [f32; 3]) -> Handle<Image> {
     let mut data = Vec::with_capacity((size * size * 4) as usize);
@@ -1450,19 +1573,7 @@ pub(crate) fn make_texture(images: &mut Assets<Image>, size: u32, _seed: u32, f:
             data.push(255);
         }
     }
-    let mut img = Image::new(
-        Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8UnormSrgb,
-        RenderAssetUsages::default(),
-    );
-    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..ImageSamplerDescriptor::linear()
-    });
-    images.add(img)
+    tiling(images, size, data, TextureFormat::Rgba8UnormSrgb)
 }
 
 /// A clump of ~7 leaning grass blades (thin triangles), one mesh.
@@ -1632,6 +1743,9 @@ pub(crate) fn spawn_terrain(
             // Sunk a little below the track so the coarse grid never pokes through the dirt.
             let d = track.dist(p);
             h[j * w + i] = track.height_at(p, d) - if d < track.half_w + 14.0 { 0.6 } else { 0.04 };
+            if !map.arena && d < track.half_w + 14.0 {
+                h[j * w + i] = h[j * w + i].min(track.grass_cap(p) - 0.6);
+            }
         }
     }
     let hgt = |i: usize, j: usize| h[j.min(N) * w + i.min(N)];
@@ -1684,21 +1798,91 @@ pub(crate) fn spawn_terrain(
         let k = 0.74 + 0.45 * n + speck;
         [k * 0.97, k, k * 0.9]
     });
-    let grass_nrm = make_normal_map(images, 512, 1.5, |u, v| {
-        fbm(u * 2.0 % 1.0, v * 2.0 % 1.0, 31) + 0.6 * vnoise(u, v, 64, 33) + 0.3 * vnoise(u, v, 128, 34)
+    let grass_nrm = make_normal_map(images, 512, 0.4, |u, v| {
+        fbm(u * 2.0 % 1.0, v * 2.0 % 1.0, 31) + 0.3 * vnoise(u, v, 64, 33) + 0.25 * vnoise(u, v, 170, 34)
     });
-    commands.spawn((
-        Mesh3d(meshes.add(mesh)),
-        MeshMaterial3d(mats.add(StandardMaterial {
+    let grass = mats.add(StandardMaterial {
             base_color: map.ground,
             base_color_texture: Some(grass_tex),
             normal_map_texture: Some(grass_nrm),
             perceptual_roughness: 0.92,
             reflectance: 0.3,
             ..default()
-        })),
-        DespawnOnExit(GameState::Race),
-    ));
+    });
+    commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(grass.clone()), DespawnOnExit(GameState::Race)));
+    if map.arena {
+        return;
+    }
+    // Banks either side of the dirt and the shortcuts, at the height the horses really run on
+    // (the coarse terrain above is sunk below it).
+    let mut roads: Vec<Mesh> = Vec::new();
+    for side in [-1.0f32, 1.0] {
+        roads.push(bank_mesh(track, &track.pts, &track.tan, |i| track.hw[i], Some(&track.elev), side, true));
+        for b in track.branches.iter().filter(|b| b.kind != Shortcut::SkyRoad) {
+            roads.push(bank_mesh(track, &b.pts, &b.tan, |_| b.half_w - 0.3, None, side, false));
+        }
+    }
+    for m in roads {
+        commands.spawn((Mesh3d(meshes.add(m)), MeshMaterial3d(grass.clone()), bevy::light::NotShadowCaster, DespawnOnExit(GameState::Race)));
+    }
+}
+
+/// A strip of grass from the edge of a road out to where the coarse terrain takes over.
+/// `elev` = the road's own height at its edge (otherwise it follows the ground all the way).
+fn bank_mesh(main: &Track, pts: &[Vec2], tan: &[Vec2], hw: impl Fn(usize) -> f32, elev: Option<&[f32]>, side: f32, closed: bool) -> Mesh {
+    // (distance out from the edge, drop below the ground, shade)
+    const RINGS: [(f32, f32, f32); 6] = [(0.0, 0.0, 0.72), (1.3, 0.0, 0.8), (2.2, 0.0, 1.0), (6.0, 0.0, 1.0), (10.0, 0.1, 1.0), (15.0, 1.3, 1.0)];
+    let n = pts.len();
+    let rows = if closed { n + 1 } else { n };
+    let w = RINGS.len() as u32;
+    let (mut pos, mut nor, mut uv, mut col) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for k in 0..rows {
+        let i = k % n;
+        let nn = normal(tan[i]);
+        for (r, &(out, drop, shade)) in RINGS.iter().enumerate() {
+            let q = pts[i] + nn * side * (hw(i) + out);
+            let mut y = match elev {
+                Some(e) if r == 0 => e[i] - 0.02,
+                _ => ground(q) - drop,
+            };
+            // never over the main track's dirt, and rising gently away from its edge
+            y = y.min(main.grass_cap(q));
+            // the main road's bank ducks under any shortcut that crosses it
+            if elev.is_some() && r > 0 {
+                for b in main.branches.iter().filter(|b| b.kind != Shortcut::SkyRoad) {
+                    let d = b.pts.iter().map(|p| p.distance_squared(q)).fold(f32::MAX, f32::min).sqrt();
+                    y -= ((b.half_w + 2.5 - d) * 0.35).clamp(0.0, 1.0);
+                }
+            }
+            pos.push([q.x, y, q.y]);
+            let d = 2.0;
+            let g = Vec3::new(ground(q - Vec2::X * d) - ground(q + Vec2::X * d), 2.0 * d, ground(q - Vec2::Y * d) - ground(q + Vec2::Y * d)).normalize();
+            nor.push(g.to_array());
+            uv.push([q.x / 12.0, q.y / 12.0]);
+            let lush = wfbm(q.x / 60.0, q.y / 60.0, 5, 3);
+            col.push([(0.9 + 0.2 * lush) * shade, (1.0 + 0.1 * lush) * shade, 0.85 * shade, 1.0]);
+        }
+    }
+    let mut idx = Vec::new();
+    for k in 0..rows as u32 - 1 {
+        for r in 0..w - 1 {
+            let (a, b, c, d) = (k * w + r, k * w + r + 1, (k + 1) * w + r, (k + 1) * w + r + 1);
+            // same winding as the dirt ribbon (which runs from -normal to +normal)
+            if side > 0.0 {
+                idx.extend_from_slice(&[a, b, c, b, d, c]);
+            } else {
+                idx.extend_from_slice(&[b, a, d, a, c, d]);
+            }
+        }
+    }
+    let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+        .with_inserted_indices(Indices::U32(idx));
+    let _ = m.generate_tangents();
+    m
 }
 
 /// Dense grass: tens of thousands of blades merged into a handful of chunk meshes along the track.
@@ -1811,19 +1995,7 @@ fn make_normal_map(images: &mut Assets<Image>, size: u32, strength: f32, f: impl
             data.extend_from_slice(&[((n.x * 0.5 + 0.5) * 255.0) as u8, ((n.y * 0.5 + 0.5) * 255.0) as u8, ((n.z * 0.5 + 0.5) * 255.0) as u8, 255]);
         }
     }
-    let mut img = Image::new(
-        Extent3d { width: size, height: size, depth_or_array_layers: 1 },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8Unorm,
-        RenderAssetUsages::default(),
-    );
-    img.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
-        address_mode_u: ImageAddressMode::Repeat,
-        address_mode_v: ImageAddressMode::Repeat,
-        ..ImageSamplerDescriptor::linear()
-    });
-    images.add(img)
+    tiling(images, size, data, TextureFormat::Rgba8Unorm)
 }
 /// The deathmatch field: a flat disc of dirt.
 fn arena_disc() -> Mesh {
@@ -1836,7 +2008,7 @@ fn arena_disc() -> Mesh {
             let a = s as f32 / segs as f32 * std::f32::consts::TAU;
             let d = (ARENA_R + 3.0) * r as f32 / rings as f32;
             pos.push([a.cos() * d, 0.0, a.sin() * d]);
-            uv.push([a.cos() * d / 26.0, a.sin() * d / 26.0]);
+            uv.push([a.cos() * d / 26.0, a.sin() * d / 8.0]);
         }
     }
     let w = segs as u32 + 1;
