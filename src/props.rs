@@ -26,7 +26,7 @@ impl Plugin for PropsPlugin {
 
 /// Debug (HORSE_PROPCAM): the camera tours these, a few seconds each.
 #[derive(Component)]
-struct PropView(f32);
+pub struct PropView(pub f32);
 
 /// Rotates about a local axis forever (rotors, wheels).
 #[derive(Component)]
@@ -177,7 +177,7 @@ fn spot(track: &Track, rng: &mut impl Rng, used: &mut Vec<(Vec2, f32)>, near: f3
     None
 }
 
-fn clear_of_track(track: &Track, q: Vec2, clear: f32) -> bool {
+pub fn clear_of_track(track: &Track, q: Vec2, clear: f32) -> bool {
     track.dist(q) > 18.0 + RUNOFF + clear && !track.branches.iter().any(|b| b.pts.iter().step_by(3).any(|bp| bp.distance(q) < b.half_w + 6.0 + clear))
 }
 
@@ -986,7 +986,8 @@ fn blobs(time: Res<Time>, mut commands: Commands, mut q: Query<(Entity, &mut Blo
 }
 
 fn prop_cam(time: Res<Time>, props: Query<(&GlobalTransform, &PropView, Has<Bigfoot>)>, mut cam: Query<&mut Transform, With<crate::MainCamera>>) {
-    let all: Vec<(Vec3, f32, Vec3)> = props.iter().filter(|x| x.2 == (std::env::var("HORSE_PROPCAM").as_deref() == Ok("bigfoot"))).map(|(g, v, _)| (g.translation(), v.0, g.rotation() * Vec3::Z)).collect();
+    let gags = std::env::var("HORSE_PROPCAM").as_deref() == Ok("gags");
+    let all: Vec<(Vec3, f32, Vec3)> = props.iter().filter(|x| !gags || x.1.0 == 15.0).filter(|x| x.2 == (std::env::var("HORSE_PROPCAM").as_deref() == Ok("bigfoot"))).map(|(g, v, _)| (g.translation(), v.0, g.rotation() * Vec3::Z)).collect();
     if all.is_empty() {
         return;
     }
@@ -994,7 +995,8 @@ fn prop_cam(time: Res<Time>, props: Query<(&GlobalTransform, &PropView, Has<Bigf
     let (p, d, f) = all[((t / 3.0) as usize) % all.len()];
     // Bigfoot: close, from in front, swinging side to side
     let bf = std::env::var("HORSE_PROPCAM").as_deref() == Ok("bigfoot");
-    let (a, h, up) = if bf { (f.z.atan2(f.x) + (t * 0.8).sin() * 0.9, 0.35, 2.9) } else { (t * 0.15, 0.45, 2.0) };
+    let (a, h, up) = if bf { (f.z.atan2(f.x) + (t * 0.8).sin() * 0.9, 0.35, 2.9) } else if gags { (f.z.atan2(f.x) + 0.4, 0.35, 4.5) } else { (t * 0.15, 0.45, 2.0) };
+    let d = if gags { d * 1.25 } else { d };
     for mut c in &mut cam {
         *c = Transform::from_translation(p + Vec3::new(a.cos() * d, d * h, a.sin() * d)).looking_at(p + Vec3::Y * up, Vec3::Y);
     }

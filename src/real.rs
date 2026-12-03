@@ -86,6 +86,7 @@ fn species_for(b: Breed) -> Species {
         Breed::Shiba => Species::Shiba,
         Breed::Giraffe => Species::Giraffe,
         Breed::Long => Species::Long,
+        Breed::Bull => Species::Bull,
         _ => Species::Horse,
     }
 }
@@ -103,6 +104,12 @@ pub struct RealModels {
     rider_f_scene: Handle<WorldAsset>,
     rider_f_graph: Option<(Handle<AnimationGraph>, AnimationNodeIndex)>,
     torus: Handle<Mesh>,
+}
+
+impl RealModels {
+    pub fn horse(&self) -> &Handle<Gltf> {
+        &self.gltf[Species::Horse as usize]
+    }
 }
 
 impl FromWorld for RealModels {
@@ -157,6 +164,8 @@ pub struct RealModelsPlugin;
 impl Plugin for RealModelsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RealModels>()
+            .init_resource::<crate::costume::Costume>()
+            .add_systems(Update, crate::costume::sew)
             // PostUpdate: after menus/race despawn horses this frame, so we never attach to a dead entity.
             .add_systems(PostUpdate, (build_graphs, attach_real, attach_rider, hook_players, recolor, tag_bones, dress_rider, drive_anims).chain().before(bevy::app::AnimationSystems))
             .add_systems(PostUpdate, (reveal_static, hop_seahorses).chain().after(attach_real).before(bevy::transform::TransformSystems::Propagate))
@@ -221,6 +230,7 @@ fn attach_real(
         let Ok(mut ec) = commands.get_entity(e) else { continue };
         ec.remove::<WantsReal>().with_children(|c| {
             let tf = match sp {
+                Species::Bull if w.breed == Breed::Bull => Transform::from_xyz(0.0, 0.0, -0.25).with_scale(Vec3::splat(0.58)),
                 Species::Bull => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::splat(0.68)),
                 Species::Rhino => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::new(0.8, 0.62, 0.7)),
                 Species::Cow => Transform::from_scale(Vec3::splat(0.8)),
@@ -410,6 +420,8 @@ fn recolor(
             new.reflectance = 0.25;
             let l = r.look;
             match name.0.as_str() {
+                "Shirt" | "Pants" | "Skin" | "Hair" | "Eyes" if r.costume.is_some() => new.base_color = r.costume.unwrap().0,
+                "Socks" | "Shoes" if r.costume.is_some() => new.base_color = Color::srgb(0.05, 0.04, 0.035),
                 "Shirt" => new.base_color = l.shirt_c(),
                 "Skin" => {
                     new.base_color = l.skin_c();
@@ -484,7 +496,14 @@ fn recolor(
                 new.base_color = Color::WHITE;
             }
         }
-        if body.species == Species::Bull {
+        if body.species == Species::Bull && body.breed == Breed::Bull {
+            match name.0.as_str() {
+                "Main" => new.base_color = body.coat,
+                "Main_Light" => new.base_color = body.coat.mix(&Color::WHITE, 0.25),
+                "Horns" => new.base_color = Color::srgb(0.93, 0.88, 0.75),
+                _ => {}
+            }
+        } else if body.species == Species::Bull {
             // Cape buffalo: near-black hide, pale worn horns.
             match name.0.as_str() {
                 "Main" => new.base_color = Color::srgb(0.09, 0.075, 0.065),
@@ -562,8 +581,8 @@ fn drive_anims(
             (EATING, 1.0, true)
         } else if a.fall > 0.3 {
             (DEATH, 1.4, false)
-        } else if a.kick > 0.3 {
-            (KICK, 1.6, false)
+        } else if a.kick > 0.1 {
+            (KICK, 1.5, false)
         } else if a.fold > 0.5 || (a.air - a.deck > 0.15 && a.wings < 0.5) || a.rear > 0.3 {
             (JUMP, 1.6, true)
         } else if a.speed > 12.0 {
@@ -597,7 +616,15 @@ const RIDER_F_CLIP: &str = "HumanArmature|Female_Sitting";
 /// Fit of the Man model onto the Rider pivot (tuned by eye against the saddle).
 const RIDER_SCALE: f32 = 0.5;
 /// Where the rider's hips go, relative to the Rider pivot (the saddle).
-const SEAT: Vec3 = Vec3::new(0.0, 0.2, 0.55);
+const SEAT: Vec3 = Vec3::new(0.0, 0.34, 0.1);
+/// The man in the horse costume: big enough to sit on, and where his hips go.
+const COSTUME_SCALE: f32 = 0.92;
+const RUMP: Vec3 = Vec3::new(0.0, 1.72, -0.95);
+
+/// Whoever's in there isn't the rider.
+pub fn costume_look(rider: &RiderLook) -> RiderLook {
+    RiderLook { body: 0, skin: rider.skin.wrapping_add(2), hat: 99, ..*rider }
+}
 /// The Man model already faces +Z like the horse. Poses are written in the rider's frame (+Z forward,
 /// +X left) and converted to the model's frame with this (identity for this model).
 fn flip() -> Quat {
@@ -612,6 +639,8 @@ pub struct WantsRider {
     pub spur: f32,
     /// Along for the ride: both hands in the air.
     pub passenger: bool,
+    /// Not the rider at all: the man inside the horse (costume colour, mane colour).
+    pub costume: Option<(Color, Color)>,
 }
 
 /// On the rider's scene root.
@@ -621,6 +650,7 @@ struct RiderBody {
     look: RiderLook,
     spur: f32,
     passenger: bool,
+    costume: Option<(Color, Color)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -634,6 +664,10 @@ enum BoneKind {
     UpperArm(f32),
     LowerArm(f32),
     PalmR,
+    /// The whole man, above the feet (only the costumed one needs turning over).
+    Body,
+    /// Fingers, closed round something.
+    Fist,
 }
 
 #[derive(Component)]
@@ -642,6 +676,7 @@ struct RiderBone {
     scene: Entity,
     kind: BoneKind,
     passenger: bool,
+    costume: bool,
     /// The clip's (static) rotation for this bone, captured once; poses are applied on top of it.
     base: Option<Quat>,
     seen: u8,
@@ -694,8 +729,8 @@ fn attach_rider(mut commands: Commands, rm: Res<RealModels>, wants: Query<(Entit
         ec.remove::<WantsRider>().with_children(|c| {
             c.spawn((
                 WorldAssetRoot(if w.look.body == 1 { rm.rider_f_scene.clone() } else { rm.rider_scene.clone() }),
-                Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::splat(RIDER_SCALE)),
-                RiderBody { root: part.root, look: w.look, spur: w.spur, passenger: w.passenger },
+                Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::splat(if w.costume.is_some() { COSTUME_SCALE } else { RIDER_SCALE })),
+                RiderBody { root: part.root, look: w.look, spur: w.spur, passenger: w.passenger, costume: w.costume },
             ));
         });
     }
@@ -723,12 +758,14 @@ fn tag_bones(
             "LowerArm.L" => BoneKind::LowerArm(1.0),
             "LowerArm.R" => BoneKind::LowerArm(-1.0),
             "Palm.R" => BoneKind::PalmR,
+            "Body" => BoneKind::Body,
+            "MiddleHand.L" | "MiddleHand.R" | "Fingers.L" | "Fingers.R" => BoneKind::Fist,
             _ => continue,
         };
         let Some(scene) = find_up_entity(e, &parents, &riders) else { continue };
         let Ok(body) = riders.get(scene) else { continue };
         if let Ok(mut ec) = commands.get_entity(e) {
-            ec.try_insert(RiderBone { root: body.root, scene, kind, passenger: body.passenger, base: None, seen: 0, on_shin: None });
+            ec.try_insert(RiderBone { root: body.root, scene, kind, passenger: body.passenger, costume: body.costume.is_some(), base: None, seen: 0, on_shin: None });
         }
     }
 }
@@ -778,7 +815,7 @@ fn anchor(bone: Entity, scene: Entity, offset: Vec3, size: f32, parents: &Query<
 #[allow(clippy::too_many_arguments)]
 fn dress_rider(
     mut commands: Commands,
-    rm: Res<RealModels>,
+    (rm, kit): (Res<RealModels>, Res<crate::costume::Costume>),
     ma: Res<ModelAssets>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     bones: Query<(Entity, &RiderBone), Without<Dressed>>,
@@ -788,7 +825,7 @@ fn dress_rider(
     tfs: Query<&mut Transform>,
 ) {
     for (e, bone) in &bones {
-        if !matches!(bone.kind, BoneKind::Head | BoneKind::PalmR | BoneKind::LowerLeg(_)) {
+        if !matches!(bone.kind, BoneKind::Head | BoneKind::PalmR | BoneKind::LowerLeg(_) | BoneKind::Body) {
             continue;
         }
         let Ok(body) = riders.get(bone.scene) else { continue };
@@ -820,6 +857,39 @@ fn dress_rider(
         let t = |x: f32, y: f32, z: f32, sx: f32, sy: f32, sz: f32| Transform::from_xyz(x, y, z).with_scale(Vec3::new(sx, sy, sz));
         let torus = rm.torus.clone();
         match bone.kind {
+            BoneKind::LowerLeg(_) | BoneKind::PalmR if body.costume.is_some() => {
+                commands.entity(e).insert(Dressed);
+            }
+            BoneKind::Head | BoneKind::Body if body.costume.is_some() && kit.mask.is_empty() => {}
+            BoneKind::Head if body.costume.is_some() => {
+                let (coat, mane) = body.costume.unwrap_or_default();
+                let mut rubber = |c: Color, rough: f32| mats.add(StandardMaterial { base_color: c, perceptual_roughness: rough, reflectance: 0.45, cull_mode: None, double_sided: true, ..default() });
+                // (the model's parts, in order: coat, hair, dark, muzzle, hooves, light, eyes)
+                let skins = [coat, mane, coat.mix(&Color::BLACK, 0.35), Color::srgb(0.16, 0.1, 0.08), mane, coat.mix(&Color::WHITE, 0.15), Color::srgb(0.01, 0.01, 0.01), Color::srgb(0.95, 0.95, 0.93)];
+                let skins = skins.map(|c| rubber(c, 0.5));
+                let hair = rubber(mane, 0.75);
+                let a = anchor(e, bone.scene, Vec3::Y * unit * 0.12, unit, &parents, &tfs);
+                commands.entity(e).insert(Dressed).with_children(|c| {
+                    c.spawn((a, Visibility::default())).with_children(|c| {
+                        for (i, mesh) in &kit.mask {
+                            p(c, mesh, &skins[(*i).min(7)], Transform::IDENTITY);
+                        }
+                        p(c, &kit.mane, &hair, Transform::IDENTITY);
+                    });
+                });
+            }
+            BoneKind::Body => {
+                commands.entity(e).insert(Dressed);
+                let Some((_, mane)) = body.costume else { continue };
+                let hair = mats.add(StandardMaterial { base_color: mane, perceptual_roughness: 0.75, cull_mode: None, double_sided: true, ..default() });
+                // (he's upright here: his back is -Z, and the tail goes on what will be the rear end)
+                let a = anchor(e, bone.scene, Vec3::ZERO, unit, &parents, &tfs);
+                commands.entity(e).with_children(|c| {
+                    c.spawn((a, Visibility::default())).with_children(|c| {
+                        p(c, &kit.tail, &hair, Transform::from_xyz(0.0, -0.2, -0.45));
+                    });
+                });
+            }
             BoneKind::Head => {
                 // Accessory space: head centre at origin, head ~1 unit tall, +Z = face.
                 let a = anchor(e, bone.scene, Vec3::Y * unit * 0.12, unit, &parents, &tfs);
@@ -984,6 +1054,22 @@ fn dress_rider(
 }
 
 /// Where a limb bone points, in the rider's axes (+Y up, +Z forward, +X their left).
+/// The man in the costume, galloping: hands together, feet together, giving it everything.
+fn crawl(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
+    let run = (a.speed / 14.0).clamp(0.0, 1.0);
+    let w = a.phase * 0.8;
+    let v = Vec3::new;
+    let paw = if a.fall > 0.3 || a.rear > 0.3 { (t * 14.0).sin() } else { 0.0 };
+    let jump = ((a.air - a.deck) / 1.9).clamp(0.0, 1.0);
+    Some(match kind {
+        BoneKind::UpperLeg(s) => v(s * 0.16, -1.0, 0.25 + 0.95 * run * (w + s * 0.25).sin() - 1.2 * jump - 2.0 * a.kick),
+        BoneKind::LowerLeg(s) => v(s * 0.05, -1.0, -0.45 + 0.8 * run * (w - 0.9 + s * 0.25).sin() - 1.0 * jump - 2.0 * a.kick),
+        BoneKind::UpperArm(s) => v(s * 0.2, -1.0, 0.1 + 0.95 * run * (w + 2.5 + s * 0.2).sin() + 1.2 * jump + paw),
+        BoneKind::LowerArm(s) => v(s * 0.02, -1.0, 0.2 + 0.8 * run * (w + 1.9 + s * 0.2).sin() + 0.6 * jump + paw),
+        _ => return None,
+    })
+}
+
 fn limb(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
     let d = riding(a, kind, t)?;
     if a.dance < 0.01 || a.pop >= 0.0 {
@@ -1036,12 +1122,12 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
         BoneKind::LowerLeg(s) if a.chariot => v(s * 0.04, -1.0, -0.1 - 0.3 * up),
         BoneKind::UpperLeg(s) => {
             // knees ride up and out as they come out of the saddle
-            let ride = v(s, -0.32 - 0.2 * up, 0.42);
+            let ride = if a.thin { v(0.42 * s, -0.5 - 0.2 * up, 0.75) } else { v(s, -0.32 - 0.2 * up, 0.42) };
             mix(ride, v(s, 0.12, 0.3), kick_out(u) * spurring as u8 as f32)
         }
         BoneKind::LowerLeg(s) => {
             // feet flap out on the way up and slap back in on the way down
-            let ride = v(s * (0.18 + 0.75 * up), -0.95, -0.25);
+            let ride = v(s * (0.18 + 0.75 * up * if a.thin { 0.4 } else { 1.0 }), -0.95, -0.25);
             if spurring {
                 // heels: way out, then jammed into the ribs. Twice.
                 let k = kick_out(u);
@@ -1123,6 +1209,9 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
     })
 }
 
+/// How far each finger joint bends round what it's holding.
+const CURL: f32 = 1.1;
+
 /// Spurring, 0..1 through it: how far out the heels are. Two kicks: a slow swing out, a quick jab in.
 fn kick_out(u: f32) -> f32 {
     let w = (u * 2.0).fract();
@@ -1172,10 +1261,11 @@ fn pose_rider(
         }
         order.push((
             match b.kind {
-                BoneKind::Hips | BoneKind::Torso => 0,
-                BoneKind::Head | BoneKind::UpperArm(_) | BoneKind::UpperLeg(_) => 1,
-                BoneKind::LowerArm(_) | BoneKind::LowerLeg(_) => 2,
-                BoneKind::PalmR | BoneKind::Foot(_) => 3,
+                BoneKind::Hips | BoneKind::Body => 0,
+                BoneKind::Torso => 1,
+                BoneKind::Head | BoneKind::UpperArm(_) | BoneKind::UpperLeg(_) => 2,
+                BoneKind::LowerArm(_) | BoneKind::LowerLeg(_) => 3,
+                BoneKind::PalmR | BoneKind::Foot(_) | BoneKind::Fist => 4,
             },
             e,
         ));
@@ -1208,7 +1298,26 @@ fn pose_rider(
                 }
                 continue;
             }
-            BoneKind::Hips | BoneKind::PalmR => continue,
+            BoneKind::Fist => {
+                // (local: the fingers fold the same way wherever the hand is)
+                if !b.costume {
+                    if let Ok(mut tr) = tfs.get_mut(e) {
+                        tr.rotation *= Quat::from_rotation_x(CURL);
+                    }
+                }
+                continue;
+            }
+            BoneKind::Body if b.costume => {
+                let gallop = (a.speed / 14.0).clamp(0.0, 1.0) * 0.2 * (a.phase * 0.8 + 1.0).sin();
+                rotate_in_scene(e, b.scene, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2 + gallop - 0.06), &parents, &mut tfs);
+                continue;
+            }
+            BoneKind::Torso if b.costume => continue,
+            BoneKind::Head if b.costume => {
+                rotate_in_scene(e, b.scene, Quat::from_rotation_y(a.look * 0.6) * Quat::from_rotation_x(-1.85 + 0.3 * a.nod), &parents, &mut tfs);
+                continue;
+            }
+            BoneKind::Hips | BoneKind::PalmR | BoneKind::Body => continue,
             _ => {}
         }
         let turn = match b.kind {
@@ -1232,7 +1341,7 @@ fn pose_rider(
                 Quat::from_rotation_y((look + dazed).clamp(-1.2, 1.2)) * Quat::from_rotation_x(-0.2 * run + 0.12 * (a.phase - 0.6).sin().abs() * run + 0.4 * a.nod + 0.35 * a.blind)
             }
             _ => {
-                let Some(dir) = limb(a, b.kind, t).and_then(|d| d.try_normalize()) else { continue };
+                let Some(dir) = if b.costume { crawl(a, b.kind, t) } else { limb(a, b.kind, t) }.and_then(|d| d.try_normalize()) else { continue };
                 let (_, now, _) = in_scene(e, b.scene, &parents, &tfs).to_scale_rotation_translation();
                 Quat::from_rotation_arc(now * Vec3::Y, dir)
             }
@@ -1248,6 +1357,8 @@ fn pose_rider(
         let palm = parent_rot(e, hand.scene, &parents, &tfs);
         if let Ok(mut tr) = tfs.get_mut(e) {
             tr.rotation = palm.inverse() * Quat::from_rotation_arc(Vec3::Z, dir);
+            // in the fist, not on the wrist
+            tr.translation = Vec3::Y * 0.0032;
         }
         for k in kids {
             let Ok((h, mut vis)) = held.get_mut(*k) else { continue };
@@ -1266,6 +1377,13 @@ fn pose_rider(
         }
         let Ok(a) = roots.get(b.root) else { continue };
         let hips = in_scene(e, b.scene, &parents, &tfs).translation;
+        if b.costume {
+            if let Ok(mut st) = tfs.get_mut(b.scene) {
+                let bob = (a.speed / 14.0).clamp(0.0, 1.0) * 0.16 * (a.phase * 0.8).sin();
+                st.translation = RUMP + Vec3::Y * bob - st.rotation * (st.scale * Vec3::from(hips));
+            }
+            continue;
+        }
         let hop = if a.pop >= 0.0 { 0.0 } else if a.chariot { -0.12 * (a.phase - 0.6).sin().abs() * (a.speed / 18.0).min(1.0) } else { rider_hop(a) };
         if let Ok(mut st) = tfs.get_mut(b.scene) {
             // dancing: up on their feet, turned side on
@@ -1527,6 +1645,10 @@ fn fit_blinders(
             .entry(body.species)
             .or_insert_with(|| (meshes.add(blinders_mesh(eye, k)), mats.add(StandardMaterial { perceptual_roughness: 0.4, ..default() })))
             .clone();
+        if body.breed == Breed::Greaser {
+            let hair = mats.add(StandardMaterial { base_color: Color::srgb(0.045, 0.04, 0.05), perceptual_roughness: 0.42, reflectance: 0.45, cull_mode: None, double_sided: true, ..default() });
+            commands.entity(*j).with_child((Mesh3d(meshes.add(crate::hair::pompadour())), MeshMaterial3d(hair), Transform::from_matrix(*m), Visibility::Inherited));
+        }
         commands.entity(*j).try_insert(Fitted).with_child((Mesh3d(mesh), MeshMaterial3d(mat), Transform::from_matrix(*m), Visibility::Hidden, Blinder { root: body.root }));
     }
 }

@@ -321,7 +321,7 @@ fn ease(x: f32) -> f32 {
 }
 
 /// The model's own mane stays as the thick part on the crest; its tail is cut off at the dock. Then the strands.
-fn style(src: &Mesh, sp: Species, mane: bool) -> Option<Mesh> {
+pub fn style(src: &Mesh, sp: Species, mane: bool) -> Option<Mesh> {
     let m = crate::smooth::refine(src, 2, 0.0, None)?;
     let (p, j, w) = skin(&m)?;
     let (p, j, w) = (p.clone(), j.clone(), w.clone());
@@ -423,4 +423,101 @@ fn style(src: &Mesh, sp: Species, mane: bool) -> Option<Mesh> {
             .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, wig.weights)
             .with_inserted_indices(Indices::U32(wig.idx)),
     )
+}
+
+// ============================================================ the Greaser
+
+/// The regent: hair combed up off the neck and forward into an enormous roll, every strand of it.
+/// (Thousandths of a unit, in the horse's space, like the blinders.)
+pub fn pompadour() -> Mesh {
+    use std::f32::consts::{PI, TAU};
+    // down the middle of the roll: where, how wide, how tall
+    const SPINE: [(f32, f32, f32, f32); 7] = [
+        (-17.0, 41.0, 2.4, 2.6),
+        (-20.5, 44.6, 4.2, 4.4),
+        (-26.0, 48.0, 5.5, 6.0),
+        (-32.0, 51.4, 6.2, 6.6),
+        (-38.0, 55.0, 6.2, 6.3),
+        (-44.5, 56.4, 6.0, 6.1),
+        (-50.5, 56.8, 5.3, 5.4),
+    ];
+    let at = |t: f32| {
+        let s = t.clamp(0.0, 1.0) * (SPINE.len() - 1) as f32;
+        let i = (s as usize).min(SPINE.len() - 2);
+        let f = s - i as f32;
+        let g = |k: usize| SPINE[k.min(SPINE.len() - 1)];
+        let (a, b, c, d) = (g(i.saturating_sub(1)), g(i), g(i + 1), g(i + 2));
+        let cr = |a: f32, b: f32, c: f32, d: f32| 0.5 * (2.0 * b + (c - a) * f + (2.0 * a - 5.0 * b + 4.0 * c - d) * f * f + (3.0 * b - a - 3.0 * c + d) * f * f * f);
+        (Vec3::new(0.0, cr(a.0, b.0, c.0, d.0), cr(a.1, b.1, c.1, d.1)), cr(a.2, b.2, c.2, d.2), cr(a.3, b.3, c.3, d.3))
+    };
+    // comb marks: many fine ones, gathered into locks
+    let comb = |th: f32| 0.5 * (th * 9.0 + 0.6).sin() + 0.3 * (th * 23.0 + 2.0).sin() + 0.2 * (th * 47.0).sin();
+    // the surface: round the roll by `th`, along it by `t`, `lift` off it
+    let skin = |t: f32, th: f32, lift: f32| {
+        let (c, w, h) = at(t);
+        // rolled under at the front
+        let end = ((t - 0.86) / 0.14).clamp(0.0, 1.0);
+        let round = (1.0 - end * end).max(0.0).sqrt();
+        let r = round * (1.0 + 0.05 * comb(th)) + lift;
+        let turn = th;
+        c + Vec3::new(turn.sin() * w * r, 0.0, turn.cos() * h * r)
+    };
+    const A: usize = 220;
+    const L: usize = 64;
+    let (mut pos, mut nor, mut col, mut idx) = (vec![], vec![], vec![], vec![]);
+    for l in 0..=L {
+        // close together where it rounds off
+        let t = 1.0 - (1.0 - l as f32 / L as f32).powf(1.6);
+        for a in 0..=A {
+            let th = a as f32 / A as f32 * TAU;
+            let p = skin(t, th, 0.0);
+            let (da, dl) = (skin(t, th + 0.006, 0.0) - skin(t, th - 0.006, 0.0), skin(t + 0.004, th, 0.0) - skin(t - 0.004, th, 0.0));
+            let out = p - at(t).0;
+            let n = da.cross(dl).normalize_or(Vec3::NEG_Y);
+            pos.push(p.to_array());
+            nor.push((if n.dot(out + Vec3::NEG_Y * 0.5) < 0.0 { -n } else { n }).to_array());
+            let c = 0.75 + 0.55 * comb(th);
+            col.push([c, c, c, 1.0]);
+            if l < L && a < A {
+                let i = (l * (A + 1) + a) as u32;
+                let j = i + A as u32 + 1;
+                idx.extend([i, i + 1, j, j, i + 1, j + 1]);
+            }
+        }
+    }
+    let mut rng = rand::rngs::StdRng::seed_from_u64(1957);
+    const N: usize = 9;
+    for k in 0..1500 {
+        let th = rng.gen_range(-PI..PI);
+        // some don't lie flat
+        let stray = k % 16 == 0;
+        let from = rng.gen_range(-0.05..0.7f32).max(0.0);
+        let to = (from + rng.gen_range(0.25..0.55)).min(0.985);
+        let (lift, drift, width, shade) = (rng.gen_range(0.004..0.03) + if stray { 0.05 } else { 0.0 }, rng.gen_range(-0.12..0.12f32), rng.gen_range(0.09..0.2), rng.gen_range(0.45..2.1f32));
+        let first = pos.len() as u32;
+        for n in 0..=N {
+            let u = n as f32 / N as f32;
+            let t = from + (to - from) * u;
+            let th = th + drift * u;
+            let p = skin(t, th, lift * (u * PI).sin().max(0.0) + if stray { 0.08 * u * u } else { 0.0 });
+            let out = (p - at(t).0).normalize_or(Vec3::Z);
+            let along = skin(t + 0.01, th, 0.0) - skin(t - 0.01, th, 0.0);
+            let side = along.cross(out).normalize_or(Vec3::X);
+            for s in [-1.0f32, 1.0] {
+                pos.push((p + side * s * width * (1.0 - u.powi(4)) * (0.3 + 0.7 * (u * 6.0).min(1.0))).to_array());
+                nor.push((out + side * s * 0.5).normalize().to_array());
+                col.push([shade, shade, shade, 1.0]);
+            }
+            if n < N {
+                let i = first + 2 * n as u32;
+                idx.extend([i, i + 1, i + 2, i + 2, i + 1, i + 3]);
+            }
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, col)
+        .with_inserted_indices(Indices::U32(idx))
+        .scaled_by(Vec3::splat(0.001))
 }

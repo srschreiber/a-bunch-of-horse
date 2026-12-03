@@ -19,6 +19,10 @@ pub struct ModelAssets {
     /// Draped over a horse's back (a saddle blanket), and a plain strap the same shape.
     pub blanket: Handle<Mesh>,
     pub strap: Handle<Mesh>,
+    /// A metre of carrot, hanging point down.
+    pub carrot: Handle<Mesh>,
+    /// Red blanket, hanging in folds.
+    pub cape: Handle<Mesh>,
 }
 
 impl FromWorld for ModelAssets {
@@ -33,8 +37,43 @@ impl FromWorld for ModelAssets {
             rock: meshes.add(Sphere::new(0.5).mesh().ico(1).unwrap()),
             blanket: meshes.add(drape(1.25, true)),
             strap: meshes.add(drape(0.16, false)),
+            carrot: meshes.add(sheet(40, 48, |u, v| {
+                // broad shoulders, a long taper, and creases all the way down
+                let r = 0.5 * (1.0 - (1.0 - (v / 0.09).min(1.0)).powi(2)).sqrt() * (1.0 - v.powf(1.7)).powf(0.8);
+                let crease = 1.0 - 0.07 * (0.5 + 0.5 * (v * 52.0 + 2.0 * (u * 6.28).sin()).sin()).powi(6);
+                let (s, c) = (u * std::f32::consts::TAU).sin_cos();
+                Vec3::new(c * r * crease, 0.02 - v, s * r * crease)
+            })),
+            cape: meshes.add(sheet(60, 16, |u, v| {
+                let x = u * 2.0 - 1.0;
+                let fold = (u * 34.0 + 1.5 * v).sin() * (0.025 + 0.085 * v) + 0.05 * (u * 11.0).sin() * v;
+                Vec3::new(x * (1.0 - 0.05 * v) + 0.03 * v * (u * 34.0).cos(), -v * (1.35 + 0.06 * (u * 17.0).sin()), fold)
+            })),
         }
     }
+}
+
+/// A surface, from a function of two 0..1 coordinates.
+fn sheet(nu: usize, nv: usize, f: impl Fn(f32, f32) -> Vec3) -> Mesh {
+    let (mut pos, mut nor, mut idx) = (vec![], vec![], vec![]);
+    for j in 0..=nv {
+        for i in 0..=nu {
+            let (u, v) = (i as f32 / nu as f32, j as f32 / nv as f32);
+            let e = 0.004;
+            let n = (f(u + e, v) - f(u - e, v)).cross(f(u, (v + e).min(1.0)) - f(u, (v - e).max(0.0)));
+            pos.push(f(u, v).to_array());
+            nor.push(n.normalize_or(Vec3::Y).to_array());
+            if i < nu && j < nv {
+                let a = (j * (nu + 1) + i) as u32;
+                let b = a + nu as u32 + 1;
+                idx.extend([a, a + 1, b, b, a + 1, b + 1]);
+            }
+        }
+    }
+    Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+        .with_inserted_indices(bevy::mesh::Indices::U32(idx))
 }
 
 /// A strip of cloth hung over a horse: the middle of its back is the origin, `len` along the spine.
@@ -81,7 +120,17 @@ fn back_height(b: Breed) -> f32 {
     match b {
         Breed::Donkey | Breed::Alpaca | Breed::Shiba | Breed::Raptor | Breed::Triceratops | Breed::Seahorse => 2.2,
         Breed::Deer => 2.38,
+        Breed::Bull | Breed::Costume => 2.15,
         _ => 2.62,
+    }
+}
+
+/// How much lower than usual the rider sits.
+fn sunk(b: Breed) -> f32 {
+    match b {
+        Breed::Bull => 0.45,
+        Breed::Costume => 0.5,
+        _ => 0.0,
     }
 }
 
@@ -149,6 +198,8 @@ pub struct HorseAnim {
     pub speed_avg: f32,
     /// Extra horse behind the saddle (the Long Horse).
     pub long: f32,
+    /// Nothing much between the rider's knees.
+    pub thin: bool,
     pub boosting: bool,
     pub bumped: bool,
     /// What the rider's holding (Horse.stats.weapon), where it's pointed (radians, + = left of the horse),
@@ -268,10 +319,13 @@ impl Builder<'_> {
 
 /// A per-horse coat: the breed's colour, nudged in hue, saturation and brightness. Plain horse breeds
 /// sometimes get a different natural coat entirely (bay, chestnut, black, grey, palomino, dun, cream).
-fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
+pub fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
     use rand::Rng;
     let mut rng = rand::thread_rng();
     let plain = matches!(breed, Breed::Thoroughbred | Breed::Mustang | Breed::Clydesdale | Breed::MiniHorse | Breed::Long);
+    if matches!(breed, Breed::Greaser | Breed::Costume | Breed::Bull) {
+        return (coat, mane);
+    }
     if plain && rng.gen_bool(0.45) {
         let coats = [
             (Color::srgb(0.42, 0.24, 0.12), Color::srgb(0.08, 0.06, 0.05)), // bay
@@ -328,7 +382,8 @@ pub fn spawn_horse_model(
         b.pivot(c, PartKind::Model, Transform::IDENTITY).with_children(|m| {
             // ---------------- horse body
             b.pivot(m, PartKind::HorseGroup, Transform::IDENTITY)
-                .insert(crate::real::WantsReal { breed, coat: coat_c, mane: mane_c, species: None })
+                .insert_if(crate::real::WantsReal { breed, coat: coat_c, mane: mane_c, species: None }, || breed != Breed::Costume)
+                .insert_if(crate::real::WantsRider { look: crate::real::costume_look(look), spur: 1.0, passenger: false, costume: Some((coat_c, mane_c)) }, || breed == Breed::Costume)
                 .with_children(|h| {
                 b.ball(h, &coat, tf(0.0, 1.65, 0.0, 1.12, 1.09, 2.5));
                 b.ball(h, &coat, tf(0.0, 1.35, 0.0, 1.0, 0.66, 1.9));
@@ -716,7 +771,7 @@ pub fn spawn_horse_model(
 
             // ---------------- carrot on a stick: a fishing pole out over the horse's head (Shift boost)
             {
-                fishing_rod(&b, m, mats, PartKind::Carrot, Vec3::new(0.2, 2.82, 0.82), Vec3::new(0.12, 4.15, 4.35));
+                fishing_rod(&b, m, mats, PartKind::Carrot, breed, Vec3::new(0.2, 2.96 - sunk(breed), 0.36), Vec3::new(0.12, 7.9, 4.4));
             }
 
             // ---------------- dancing leprechaun on the rump (catch-up item)
@@ -752,7 +807,7 @@ pub fn spawn_horse_model(
                     ..*look
                 };
                 b.pivot(m, PartKind::Passenger, Transform::from_xyz(0.0, 2.15, -0.15 - long))
-                    .insert(crate::real::WantsRider { look: mate, spur: spur_size, passenger: true })
+                    .insert(crate::real::WantsRider { look: mate, spur: spur_size, passenger: true, costume: None })
                     .with_children(|r| {
                         b.ball(r, &shirt_m, tf(0.0, 0.8, 0.1, 0.8, 1.2, 0.75));
                         b.ball(r, &skin, tf(0.0, 1.5, 0.0, 0.48, 0.48, 0.48));
@@ -761,7 +816,7 @@ pub fn spawn_horse_model(
 
             // ---------------- the rider (large, proud)
             let w = 1.0f32;
-            b.pivot(m, PartKind::Rider, Transform::from_xyz(0.0, 2.15, -0.15)).insert(crate::real::WantsRider { look: *look, spur: spur_size, passenger: false }).with_children(|r| {
+            b.pivot(m, PartKind::Rider, Transform::from_xyz(0.0, 2.15 - sunk(breed), -0.15)).insert(crate::real::WantsRider { look: *look, spur: spur_size, passenger: false, costume: None }).with_children(|r| {
                 b.shape(r, &a.sphere, &shirt_m, tf(0.0, 0.55, 0.12, 0.8 * w, 0.75 * (0.6 + 0.4 * w), 0.75 * w));
                 b.ball(r, &shirt_m, tf(0.0, 1.0, -0.02, 0.7, 0.6, 0.5));
                 b.shape(r, &a.sphere, &skin, tf(0.0, 1.45, 0.0, 0.48, 0.48, 0.48));
@@ -801,8 +856,26 @@ fn body_pose(a: &HorseAnim, t: f32) -> Transform {
         tr.translation += pivot - r * pivot;
         tr.rotation = r * tr.rotation;
     }
+    let k = bucking(a);
+    if k > 0.0 {
+        // up on the front hooves, both hind legs out behind
+        let pivot = Vec3::new(0.0, 0.0, 1.3);
+        let r = Quat::from_rotation_x(0.8 * k / (1.0 + 0.3 * a.long));
+        tr.translation += pivot - r * pivot;
+        tr.rotation = r * tr.rotation;
+    }
     tr.scale = Vec3::new(1.0 + 0.5 * a.squash, 1.0 - a.squash, 1.0 + 0.5 * a.squash) * (1.0 + 0.45 * a.buffalo);
     tr
+}
+
+/// A mule kick, 0 (all four down) to 1 (standing on the front hooves): up fast, hangs there, drops.
+pub fn bucking(a: &HorseAnim) -> f32 {
+    let u = 1.0 - a.kick;
+    if a.kick <= 0.0 || a.fall > 0.0 {
+        return 0.0;
+    }
+    let e = |x: f32| { let x = x.clamp(0.0, 1.0); x * x * (3.0 - 2.0 * x) };
+    e(u / 0.22) * (1.0 - e((u - 0.5) / 0.5)) * if a.chariot { 0.5 } else { 1.0 }
 }
 
 /// The chariot, from its hitch: swings out in turns, rattles over the ruts, tips up on one wheel when pushed.
@@ -817,7 +890,7 @@ fn chariot_pose(a: &HorseAnim, t: f32) -> Transform {
 pub fn rider_hop(a: &HorseAnim) -> f32 {
     let run = (a.speed / 18.0).clamp(0.0, 1.0);
     let jump = ((a.air - a.deck) / 1.9).clamp(0.0, 1.0);
-    run * (0.06 + 0.24 * (a.phase - 0.6).sin().abs()) * (1.0 - a.fold) + 0.3 * jump + 0.22 * (a.spur * PI).sin()
+    run * (0.04 + 0.18 * (a.phase - 0.6).sin().abs()) * (1.0 - a.fold) + 0.3 * jump + 0.22 * (a.spur * PI).sin()
 }
 
 /// Which way the whip arm points, through a stroke: back over the shoulder, then out over the horse.
@@ -833,7 +906,7 @@ fn whip_swing(spur: f32) -> f32 {
 }
 
 /// Where the driver stands in the chariot, from the hitch.
-const DRIVER: Vec3 = Vec3::new(0.0, 1.86, -2.75);
+const DRIVER: Vec3 = Vec3::new(0.0, 1.72, -2.4);
 
 /// A chariot for this horse to pull, in its rider's colours: drawbar, tub, two wheels and two rockets.
 pub fn spawn_chariot(commands: &mut Commands, root: Entity, a: &ModelAssets, mats: &mut Assets<StandardMaterial>, breed: Breed, look: &RiderLook) {
@@ -904,10 +977,10 @@ pub fn spawn_chariot(commands: &mut Commands, root: Entity, a: &ModelAssets, mat
                 });
             }
             // the carrot still has to get past the horse's nose: a much longer rod
-            fishing_rod(&b, m, mats, PartKind::ChariotCarrot, Vec3::new(0.2, 2.56, -1.8), Vec3::new(0.12, 4.7, 5.9 + long));
+            fishing_rod(&b, m, mats, PartKind::ChariotCarrot, breed, Vec3::new(0.2, 2.56, -1.9), Vec3::new(0.12, 8.4, 6.0 + long));
             // the whip, in the driver's left hand
             let leather = mat(mats, Color::srgb(0.12, 0.07, 0.04));
-            b.pivot(m, PartKind::Whip, Transform::from_xyz(0.2, 2.55, -2.2)).insert(Visibility::Hidden).with_children(|w| {
+            b.pivot(m, PartKind::Whip, Transform::from_xyz(0.2, 2.55, -2.3)).insert(Visibility::Hidden).with_children(|w| {
                 b.shape(w, &a.cyl, &wood, tf(0.0, 0.35, 0.0, 0.08, 0.8, 0.08));
                 lash(&b, w, &leather, 0);
             });
@@ -916,29 +989,134 @@ pub fn spawn_chariot(commands: &mut Commands, root: Entity, a: &ModelAssets, mat
 }
 
 /// A fishing pole with a carrot on the end, from the hand out past the horse's nose.
-fn fishing_rod(b: &Builder, c: &mut ChildSpawnerCommands, mats: &mut Assets<StandardMaterial>, kind: PartKind, hand: Vec3, tip: Vec3) {
+fn fishing_rod(b: &Builder, c: &mut ChildSpawnerCommands, mats: &mut Assets<StandardMaterial>, kind: PartKind, breed: Breed, hand: Vec3, tip: Vec3) {
     let wood = mat(mats, Color::srgb(0.42, 0.26, 0.12));
     let line = mat(mats, Color::srgb(0.9, 0.9, 0.85));
-    let carrot = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.45, 0.05), emissive: LinearRgba::rgb(0.6, 0.15, 0.0), perceptual_roughness: 0.5, ..default() });
-    let leaf = mat(mats, Color::srgb(0.2, 0.65, 0.15));
     let dir = (tip - hand).normalize();
     let len = (tip - hand).length();
     b.pivot(c, kind, Transform::from_translation(hand)).insert(Visibility::Hidden).with_children(|p| {
-        p.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(dir * len * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)).with_scale(Vec3::new(0.06, len, 0.06))));
+        p.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(dir * len * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)).with_scale(Vec3::new(0.09, len, 0.09))));
         // reel near the hand
         p.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(line.clone()), Transform::from_translation(dir * 0.35 + Vec3::X * 0.06).with_rotation(Quat::from_rotation_z(PI / 2.0)).with_scale(Vec3::new(0.18, 0.06, 0.18))));
         b.pivot(p, PartKind::CarrotSwing, Transform::from_translation(tip - hand)).with_children(|s| {
-            s.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(line.clone()), Transform::from_xyz(0.0, -0.55, 0.0).with_scale(Vec3::new(0.015, 1.1, 0.015))));
+            s.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(line.clone()), Transform::from_xyz(0.0, -0.25, 0.0).with_scale(Vec3::new(0.03, 0.5, 0.03))));
             // the carrot, point down, hanging from its leafy top: it gets shorter as you boost
-            b.pivot(s, PartKind::CarrotBody, Transform::from_xyz(0.0, -1.08, 0.0)).with_children(|cb| {
-                cb.spawn((Mesh3d(b.a.cone.clone()), MeshMaterial3d(carrot.clone()), Transform::from_xyz(0.0, -0.5, 0.0).with_rotation(Quat::from_rotation_x(PI)).with_scale(Vec3::new(0.24, 1.0, 0.24))));
+            b.pivot(s, PartKind::CarrotBody, Transform::from_xyz(0.0, -0.5, 0.0)).with_children(|cb| {
+                // cartoonishly big
+                cb.spawn((Transform::from_scale(Vec3::splat(3.0)), Visibility::default())).with_children(|cb| bait(b, cb, mats, breed));
             });
-            for k in 0..3 {
-                let ang = k as f32 * 2.1;
-                s.spawn((Mesh3d(b.a.cone.clone()), MeshMaterial3d(leaf.clone()), Transform::from_xyz(ang.cos() * 0.05, -0.98, ang.sin() * 0.05).with_rotation(Quat::from_rotation_z(ang.cos() * 0.35) * Quat::from_rotation_x(ang.sin() * 0.35)).with_scale(Vec3::new(0.07, 0.32, 0.07))));
-            }
         });
     });
+}
+
+/// The "carrot": whatever this animal will actually chase. Hangs from the origin, about a metre long.
+fn bait(b: &Builder, c: &mut ChildSpawnerCommands, mats: &mut Assets<StandardMaterial>, breed: Breed) {
+    let a = b.a;
+    let mut m = |r: f32, g: f32, bl: f32| mats.add(StandardMaterial { base_color: Color::srgb(r, g, bl), emissive: LinearRgba::rgb(r * r * 0.3, g * g * 0.3, bl * bl * 0.3), perceptual_roughness: 0.5, ..default() });
+    let across = Quat::from_rotation_z(PI / 2.0);
+    let face = Quat::from_rotation_x(PI / 2.0);
+    match breed {
+        Breed::Bull => {
+            // a red blanket on a stick
+            let wood = m(0.42, 0.26, 0.12);
+            let red = mats.add(StandardMaterial { base_color: Color::srgb(0.75, 0.01, 0.02), perceptual_roughness: 0.85, cull_mode: None, double_sided: true, ..default() });
+            b.shape(c, &a.cyl, &wood, tf(0.0, 0.0, 0.0, 0.07, 2.1, 0.07).with_rotation(across));
+            b.shape(c, &a.cape, &red, Transform::IDENTITY);
+        }
+        Breed::Shiba => {
+            let bone = m(0.95, 0.92, 0.82);
+            b.shape(c, &a.cyl, &bone, tf(0.0, -0.5, 0.0, 0.16, 0.7, 0.16));
+            for (x, y) in [(-0.11f32, -0.12f32), (0.11, -0.12), (-0.11, -0.88), (0.11, -0.88)] {
+                b.ball(c, &bone, tf(x, y, 0.0, 0.26, 0.26, 0.2));
+            }
+        }
+        Breed::Raptor => {
+            let (meat, fat, bone) = (m(0.65, 0.08, 0.08), m(0.95, 0.8, 0.72), m(0.95, 0.93, 0.86));
+            b.ball(c, &fat, tf(0.0, -0.5, 0.0, 0.72, 0.95, 0.16));
+            b.ball(c, &meat, tf(0.0, -0.48, 0.0, 0.62, 0.84, 0.2));
+            b.shape(c, &a.cyl, &bone, tf(0.08, -0.35, 0.0, 0.2, 0.24, 0.2).with_rotation(face));
+        }
+        Breed::Triceratops => {
+            // an incoming meteor
+            let rock = m(0.2, 0.15, 0.13);
+            let fire = glow(mats, Color::srgb(1.0, 0.45, 0.1), LinearRgba::rgb(9.0, 3.0, 0.4));
+            b.ball(c, &rock, tf(0.0, -0.65, 0.0, 0.6, 0.6, 0.6));
+            b.shape(c, &a.cone, &fire, tf(0.0, -0.25, 0.0, 0.55, 0.9, 0.55));
+        }
+        Breed::Deer => {
+            // headlights
+            let (chrome, lamp) = (m(0.7, 0.72, 0.75), glow(mats, Color::srgb(1.0, 0.97, 0.8), LinearRgba::rgb(20.0, 18.0, 12.0)));
+            b.cube(c, &chrome, tf(0.0, -0.45, 0.0, 1.1, 0.12, 0.1));
+            for s in [-1.0f32, 1.0] {
+                b.shape(c, &a.cyl, &chrome, tf(0.4 * s, -0.45, 0.0, 0.42, 0.2, 0.42).with_rotation(face));
+                b.ball(c, &lamp, tf(0.4 * s, -0.45, -0.1, 0.36, 0.36, 0.14));
+            }
+        }
+        Breed::Seahorse => {
+            let (pink, pale) = (m(1.0, 0.45, 0.35), m(1.0, 0.75, 0.65));
+            for k in 0..7 {
+                let th = k as f32 * 0.45;
+                let r = 0.34 - 0.025 * k as f32;
+                b.ball(c, if k % 2 == 0 { &pink } else { &pale }, tf(0.34 * th.sin(), -0.45 - 0.36 * th.cos(), 0.0, r, r, r));
+            }
+        }
+        Breed::Alpaca => {
+            let (wool, stick) = (m(0.9, 0.2, 0.5), m(0.8, 0.7, 0.5));
+            b.ball(c, &wool, tf(0.0, -0.5, 0.0, 0.75, 0.75, 0.75));
+            for s in [-1.0f32, 1.0] {
+                b.shape(c, &a.cyl, &stick, tf(0.0, -0.5, 0.0, 0.05, 1.5, 0.05).with_rotation(Quat::from_rotation_z(0.7 * s)));
+            }
+        }
+        Breed::Giraffe => {
+            let (leaf, wood) = (m(0.2, 0.62, 0.15), m(0.4, 0.25, 0.12));
+            b.shape(c, &a.cyl, &wood, tf(0.0, -0.5, 0.0, 0.06, 1.0, 0.06));
+            for k in 0..10 {
+                let ang = k as f32 * 2.4;
+                b.ball(c, &leaf, tf(ang.cos() * 0.24, -0.1 - 0.09 * k as f32, ang.sin() * 0.24, 0.34, 0.1, 0.2).with_rotation(Quat::from_rotation_y(-ang)));
+            }
+        }
+        Breed::Costume => {
+            // a wallet that won't shut
+            let (hide, stitch, note, ink) = (m(0.33, 0.14, 0.05), m(0.75, 0.5, 0.25), m(0.4, 0.75, 0.38), m(0.1, 0.35, 0.13));
+            for k in 0..9 {
+                let lean = (k as f32 - 4.0) * 0.1;
+                let r = Quat::from_rotation_z(-lean);
+                let at = Vec3::new(lean * 0.9, -0.28 - 0.06 * (k as f32 * 2.3).sin(), 0.11 - 0.028 * k as f32);
+                b.cube(c, &note, tf(at.x, at.y, at.z, 0.42, 0.75, 0.014).with_rotation(r));
+                b.cube(c, &ink, tf(at.x, at.y, at.z, 0.34, 0.67, 0.018).with_rotation(r));
+                b.shape(c, &a.cyl, &note, Transform { translation: at + r * Vec3::Y * 0.12, rotation: r * face, scale: Vec3::new(0.2, 0.024, 0.2) });
+            }
+            for s in [-1.0f32, 1.0] {
+                let r = Quat::from_rotation_x(0.16 * s);
+                b.cube(c, &hide, tf(0.0, -0.75, 0.17 * s, 1.06, 0.66, 0.07).with_rotation(r));
+                for y in [-0.48f32, -1.0] {
+                    b.cube(c, &stitch, tf(0.0, y, (0.17 + if y > -0.7 { 0.045 } else { -0.04 }) * s, 0.98, 0.025, 0.085).with_rotation(r));
+                }
+            }
+            b.cube(c, &hide, tf(0.0, -1.07, 0.0, 1.06, 0.08, 0.3));
+        }
+        Breed::Zebra => {
+            for k in 0..5 {
+                let w = 0.3 - 0.055 * k as f32;
+                let c_ = if k % 2 == 0 { m(0.03, 0.03, 0.03) } else { m(0.96, 0.96, 0.96) };
+                b.shape(c, &a.cyl, &c_, tf(0.0, -0.1 - 0.2 * k as f32, 0.0, w, 0.2, w));
+            }
+        }
+        _ => {
+            // a carrot. (The Long Horse gets two; the Mini Horse's is bigger than it is)
+            let (orange, leaf) = (m(1.0, 0.45, 0.05), m(0.2, 0.65, 0.15));
+            let wide = if breed == Breed::MiniHorse { 0.6 } else { 0.4 };
+            let at: &[f32] = if breed == Breed::Long { &[-0.2, 0.2] } else { &[0.0] };
+            for x in at {
+                b.shape(c, &a.carrot, &orange, tf(*x, 0.0, 0.0, wide, 1.0, wide));
+                for k in 0..7 {
+                    let ang = k as f32 * 2.4;
+                    let r = Quat::from_rotation_y(ang) * Quat::from_rotation_z(0.22 + 0.07 * k as f32);
+                    b.ball(c, &leaf, Transform { translation: Vec3::X * *x + r * Vec3::Y * 0.2, rotation: r, scale: Vec3::new(0.05, 0.46, 0.12) });
+                }
+            }
+        }
+    }
 }
 
 /// The whip's thong: each length hangs off the end of the one before.
@@ -1114,9 +1292,7 @@ pub fn animate_parts(
             }
             PartKind::CarrotBody => {
                 // full bar = a whopping carrot; nearly empty = a nub
-                let len = 0.12 + 1.1 * a.carrot_len.clamp(0.0, 1.0);
-                let girth = 0.85 + 0.3 * a.carrot_len.clamp(0.0, 1.0);
-                tr.scale = Vec3::new(girth, len, girth);
+                tr.scale = Vec3::splat(0.35 + 0.75 * a.carrot_len.clamp(0.0, 1.0));
             }
             PartKind::CarrotSwing => {
                 // Pendulum: the carrot lags behind and swings side to side.

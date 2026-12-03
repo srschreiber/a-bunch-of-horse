@@ -290,7 +290,7 @@ fn spawn_show_horse(
         .spawn((
             Transform::from_xyz(3.6, 0.0, 0.0).with_scale(Vec3::splat(s)),
             Visibility::default(),
-            HorseAnim { speed: 8.0, pop: -1.0, long: if breed == Breed::Long { crate::hair::LONG } else { 0.0 }, ..default() },
+            HorseAnim { speed: 8.0, pop: -1.0, thin: breed == Breed::Costume, long: if breed == Breed::Long { crate::hair::LONG } else { 0.0 }, ..default() },
             ShowHorse,
             scope,
         ))
@@ -572,12 +572,12 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
         p.spawn((ft(&f.display, "A RACING GAME ABOUT HORSE", 22.0, MUTED), Node { margin: UiRect::top(Val::Px(-6.0)), ..default() }));
 
         section(p, f, "CHOOSE YOUR STEED");
-        p.spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(10.0), row_gap: Val::Px(10.0), width: Val::Px(704.0), ..default() }).with_children(|grid| {
+        p.spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(10.0), row_gap: Val::Px(8.0), width: Val::Px(790.0), ..default() }).with_children(|grid| {
             for (i, b) in BREEDS.iter().enumerate() {
                 grid.spawn((
                     button(),
                     Node {
-                        width: Val::Px(132.0),
+                        width: Val::Px(122.0),
                         height: Val::Px(46.0),
                         flex_direction: FlexDirection::Column,
                         justify_content: JustifyContent::Center,
@@ -700,13 +700,13 @@ fn breed_input(
         next.set(GameState::Lobby);
         return;
     }
-    // the grid is 5 wide: W/S move a row, A/D move along it
+    // the grid is 6 wide: W/S move a row, A/D move along it
     if keys.any_just_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) {
-        sel.idx = (sel.idx + 5) % n;
+        sel.idx = (sel.idx + 6) % n;
         sel.dirty = true;
     }
     if keys.any_just_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) {
-        sel.idx = (sel.idx + n - 5) % n;
+        sel.idx = (sel.idx + n - 6) % n;
         sel.dirty = true;
     }
     if keys.any_just_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
@@ -806,7 +806,7 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
         3 => "3rd. Podium! The horse cried a little.",
         4 => "4th. The horse is 'fine with it'.",
         5..=7 => "Mid-pack. The horse has seen worse.",
-        p if p > crate::race::NUM_RACERS - 3 => "BACK OF THE PACK. The glue factory has left a voicemail.",
+        p if p > crate::race::NUM_RACERS - 4 => "BACK OF THE PACK. The glue factory has left a voicemail.",
         _ => "Lower mid-pack. At least you beat somebody.",
     };
     // Who scored the most points (that's what pays).

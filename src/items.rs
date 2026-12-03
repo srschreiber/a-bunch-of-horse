@@ -114,7 +114,7 @@ pub struct ItemMats {
     ufo_glass: Handle<StandardMaterial>,
     ufo_light: Handle<StandardMaterial>,
     alien: Handle<StandardMaterial>,
-    beam: Handle<StandardMaterial>,
+    pub beam: Handle<StandardMaterial>,
     cow_white: Handle<StandardMaterial>,
     cow_black: Handle<StandardMaterial>,
     cow_pink: Handle<StandardMaterial>,
@@ -217,7 +217,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::GhostPepper(3), 10.0),
             (Item::BearTrap, 10.0),
             (Item::Stampede, 8.0),
-            (Item::Ufo, 4.0),
+            (Item::Ufo, 7.0),
         ];
         let total: f32 = table.iter().map(|x| x.1).sum();
         let mut r = rng.gen::<f32>() * total;
@@ -275,6 +275,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Haybale, 3.0),
             (Item::BearTrap, 4.0),
             (Item::Ram, 4.0),
+            (Item::Ufo, 2.0),
         ],
         _ => &[
             (Item::GhostPepper(3), 5.0),
@@ -290,7 +291,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Pigeon, 4.0),
             (Item::Stampede, 4.0),
             (Item::MuleCurse, if place >= 6 { 4.0 } else { 2.0 }),
-            (Item::Ufo, if place >= 6 { 3.0 } else { 1.0 }),
+            (Item::Ufo, if place >= 6 { 7.0 } else { 4.0 }),
         ],
     };
     let total: f32 = table.iter().map(|x| x.1).sum();
@@ -1336,7 +1337,7 @@ fn spawn_ufo(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, s: UfoStr
     ufo_body(commands, e, ma, im);
 }
 
-fn ufo_body(commands: &mut Commands, e: Entity, ma: &ModelAssets, im: &ItemMats) {
+pub fn ufo_body(commands: &mut Commands, e: Entity, ma: &ModelAssets, im: &ItemMats) {
     commands.entity(e).with_children(|c| {
         let sh = |c: &mut ChildSpawnerCommands, m: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
             c.spawn((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), t));

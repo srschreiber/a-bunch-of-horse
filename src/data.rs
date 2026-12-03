@@ -28,9 +28,14 @@ pub enum Breed {
     Giraffe,
     /// Seats two.
     Long,
+    /// Black, with an enormous pompadour.
+    Greaser,
+    Bull,
+    /// "Real Horse": a man in a horse costume, on all fours.
+    Costume,
 }
 
-pub const BREEDS: [Breed; 14] = [
+pub const BREEDS: [Breed; 17] = [
     Breed::Thoroughbred,
     Breed::Mustang,
     Breed::Clydesdale,
@@ -45,6 +50,9 @@ pub const BREEDS: [Breed; 14] = [
     Breed::Shiba,
     Breed::Giraffe,
     Breed::Long,
+    Breed::Greaser,
+    Breed::Bull,
+    Breed::Costume,
 ];
 
 pub struct BreedInfo {
@@ -240,6 +248,36 @@ impl Breed {
                 top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.0,
                 coat: Color::srgb(0.6, 0.32, 0.15),
                 mane: Color::srgb(0.95, 0.88, 0.7),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Greaser => BreedInfo {
+                name: "Greaser",
+                blurb: "The hair arrives first. The horse follows.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.0,
+                coat: Color::srgb(0.045, 0.04, 0.045),
+                mane: Color::srgb(0.02, 0.02, 0.025),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Bull => BreedInfo {
+                name: "Bull",
+                blurb: "Applied under a different name.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.0,
+                coat: Color::srgb(0.3, 0.16, 0.09),
+                mane: Color::srgb(0.1, 0.06, 0.04),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Costume => BreedInfo {
+                name: "Real Horse",
+                blurb: "Please do not check.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.0,
+                coat: Color::srgb(0.5, 0.3, 0.15),
+                mane: Color::srgb(0.12, 0.07, 0.04),
                 big_ears: false,
                 stripes,
                 antlers,
@@ -721,7 +759,7 @@ pub struct MapDef {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GameMode {
     Race,
-    /// A normal race, but every 15 s whoever is in last place is knocked out.
+    /// A normal race, but every 12 s whoever is in last place is knocked out.
     Eliminator,
     /// The arena: chariots, guns and nasty items, last one standing wins.
     Deathmatch,

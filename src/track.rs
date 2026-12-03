@@ -372,7 +372,7 @@ impl Track {
             cum.push(acc);
             acc += pts[i].distance(pts[(i + 1) % n]);
         }
-        // Hills along the lap: a few periodic swells, capped at a 9% grade.
+        // Hills along the lap: a few periodic swells, capped at each map's steepest grade.
         let tau = std::f32::consts::TAU;
         let raw = |s: f32| -> f32 {
             let u = s / acc * tau;
@@ -384,7 +384,7 @@ impl Track {
             let d = (elev[(i + 1) % n] - elev[i]).abs() / pts[i].distance(pts[(i + 1) % n]).max(0.1);
             max_slope = max_slope.max(d);
         }
-        let amp = m.hills.min(m.max_grade / max_slope);
+        let amp = (m.hills * 1.4).min(m.max_grade * 1.35 / max_slope);
         let base = elev.iter().cloned().fold(f32::MAX, f32::min);
         for e in elev.iter_mut() {
             *e = (*e - base) * amp;
@@ -397,7 +397,7 @@ impl Track {
             let u = s / acc * tau;
             let fade = ((s - 80.0) / 140.0).clamp(0.0, 1.0) * ((acc - 40.0 - s) / 80.0).clamp(0.0, 1.0);
             let fade = fade * fade * (3.0 - 2.0 * fade);
-            (6.5 * (k1 * u + m.hill_phase * 2.3).sin() + 2.8 * (k2 * u + m.hill_phase * 0.7).sin()) * fade
+            (11.0 * (k1 * u + m.hill_phase * 2.3).sin() + 4.0 * (k2 * u + m.hill_phase * 0.7).sin()) * fade
         };
         let mut rolls: Vec<f32> = cum.iter().map(|&s| roll(s)).collect();
         // keep the combined grade sane: shrink the rolls (not the big hills) if they'd make it too steep
@@ -409,7 +409,7 @@ impl Track {
                 worst = worst.max(((elev[j] + rolls[j]) - (elev[i] + rolls[i])).abs() / run);
             }
             // the rolls may go a good deal steeper than the big swells: short, punchy crests
-            if worst <= m.max_grade + 0.12 {
+            if worst <= m.max_grade * 1.35 + 0.17 {
                 break;
             }
             for r in rolls.iter_mut() {
@@ -1652,7 +1652,7 @@ fn soft_mesh(pos: Vec<Vec3>, nor: Vec<Vec3>, idx: Vec<u32>, centre: impl Fn(Vec3
 }
 
 /// Round broadleaf canopy: 7-9 overlapping blobs read as one soft cloud of leaves.
-fn canopy_mesh(seed: u64) -> Mesh {
+pub fn canopy_mesh(seed: u64) -> Mesh {
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     let blob = Sphere::new(0.5).mesh().uv(18, 12);

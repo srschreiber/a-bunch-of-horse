@@ -477,6 +477,12 @@ fn race_sounds(
         if cur.kick_anim > prev.kick_anim + 0.5 && (is_p || d < 40.0) {
             announce(&mut commands, "kick", true, &mut ann);
         }
+        // the hooves land a moment after the kick starts
+        if cur.kick_anim <= 0.78 && prev.kick_anim > 0.78 {
+            play(&mut commands, &sounds.thud, 1.0 * att, 0.55);
+            play(&mut commands, &rnd(&sounds.boom), 0.35 * att, 1.6);
+            play(&mut commands, &rnd(&sounds.whinny), 0.6 * att, pitch);
+        }
         if cur.mule_t > prev.mule_t + 0.5 && (is_p || rng.gen_bool(0.25)) {
             play(&mut commands, &sounds.bray, 0.7 * att, rng.gen_range(0.9..1.15));
         }

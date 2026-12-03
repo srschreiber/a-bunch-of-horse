@@ -16,7 +16,7 @@ use crate::net::Net;
 use crate::{AutoPlay, GameState, MainCamera, SkyMat};
 
 pub const FALL_TIME: f32 = 2.6;
-pub const NUM_RACERS: usize = 15;
+pub const NUM_RACERS: usize = 20;
 /// Global pace multiplier: everything goes this much faster than the breed stats say.
 pub const PACE: f32 = 1.35;
 /// Boost stacking soft cap: total boost approaches this (before PACE) however many you stack.
@@ -560,7 +560,7 @@ pub struct RaceState {
 }
 
 /// Eliminator: seconds between eliminations.
-pub const ELIM_EVERY: f32 = 15.0;
+pub const ELIM_EVERY: f32 = 12.0;
 
 impl RaceState {
     pub fn alloc_id(&mut self) -> u32 {
@@ -825,9 +825,9 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
     let mut names: Vec<&str> = RIVAL_NAMES.to_vec();
     names.shuffle(&mut rng);
     let ri = race_index as f32;
-    // humans start mid-grid: row 3 of 5, then the rows around it
+    // humans start mid-grid: the middle row of 5, then the rows around it
     let mut grid_for_humans: Vec<usize> = (0..NUM_RACERS).collect();
-    grid_for_humans.sort_by_key(|g| (*g as i32 - 7).abs());
+    grid_for_humans.sort_by_key(|g| (*g as i32 - 9).abs());
     let mut out: Vec<Option<RosterEntry>> = vec![None; NUM_RACERS];
     for (k, (name, breed, stats, slot, look)) in humans.iter().take(NUM_RACERS).enumerate() {
         out[grid_for_humans[k]] = Some(RosterEntry {
@@ -955,11 +955,11 @@ fn setup_race(
     let mut rng = rand::thread_rng();
     let mut player_e = None;
     for (slot, r) in roster.iter().enumerate() {
-        // rows of three, staggered
-        let row = slot / 3;
-        let col = slot % 3;
-        let s = 48.0 - row as f32 * if chariot { 10.5 } else { 7.5 } - col as f32 * 1.5;
-        let lat = [-6.0, 0.0, 6.0][col];
+        // rows of four, staggered
+        let row = slot / 4;
+        let col = slot % 4;
+        let s = 48.0 - row as f32 * if chariot { 10.5 } else { 7.5 } - col as f32 * 1.2;
+        let lat = [-9.6, -3.2, 3.2, 9.6][col];
         let (p, t) = track.point_at(s);
         // deathmatch: spread round the arena, facing the middle
         let (pos, t) = if dm {
@@ -1186,7 +1186,7 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
         } else {
         match k % 6 {
             0 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
-            // a full field of 15: two rows of horseshoes a lap section (fewer items flying about)
+            // a full field: two rows of horseshoes a lap section (fewer items flying about)
             // racing first: one row of horseshoes per section, not a carpet of them
             1 => items.extend([-5.0, 0.0, 5.0].map(|l| (PickupKind::ItemBox, l))),
             4 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
@@ -1460,7 +1460,7 @@ pub const PTS_KNOCKDOWN: u32 = 150;
 /// Flat bonus for landing any hit (shot, kick, haybale, trap, ram...).
 pub const PTS_HIT: u32 = 60;
 /// Finishing bonus by place.
-/// Finishing bonus by place (0 = 1st): 3000 for the win, tapering to 250 at the back of 15.
+/// Finishing bonus by place (0 = 1st): 3000 for the win, tapering to 250 at the back.
 pub fn place_points(i: usize) -> u32 {
     let k = (i as f32 / (NUM_RACERS - 1) as f32).clamp(0.0, 1.0);
     (250.0 + 2750.0 * (1.0 - k).powf(1.6)).round() as u32
@@ -2187,7 +2187,7 @@ fn horse_physics(
         let st = h.stats;
         let ctl = h.ctl;
         h.kick_now = false;
-        h.kick_anim = (h.kick_anim - dt * 3.0).max(0.0);
+        h.kick_anim = (h.kick_anim - dt / 0.85).max(0.0);
         h.shoot_anim = (h.shoot_anim - dt * 2.5).max(0.0);
         h.fire_now = false;
         h.swarm_now = false;
@@ -3045,6 +3045,14 @@ fn horse_collisions(
         let victim = q.iter().filter(|(_, h)| { let g = behind(h); g > 0.5 && g < 12.0 && h.pos.distance(*kp) < 12.0 && h.fall_t <= 0.0 && !h.safe() }).min_by(|a, b| a.1.pos.distance(*kp).total_cmp(&b.1.pos.distance(*kp))).map(|(e, _)| e);
         for (ve, mut h) in &mut q {
             let gap = behind(&h);
+            // everyone else back there gets the shock wave
+            if Some(ve) != victim && ve != *ke && gap > 0.5 && gap < 12.0 && h.pos.distance(*kp) < 12.0 && h.fall_t <= 0.0 && !h.safe() {
+                h.speed *= 0.82;
+                h.tag_hit(Some(*ke));
+                if h.human {
+                    shake.add(h.slot, 0.7);
+                }
+            }
             if Some(ve) == victim && gap > 0.5 && gap < 12.0 && h.pos.distance(*kp) < 12.0 && h.fall_t <= 0.0 {
                 h.speed *= 0.45;
                 h.trap_t = 0.8;
@@ -3857,6 +3865,7 @@ fn sync_anim(time: Res<Time>, race: Res<RaceState>, auto: Res<AutoPlay>, mut q: 
         tr.rotation = Quat::from_rotation_y(h.heading) * Quat::from_rotation_x(-grade.atan());
         tr.scale = Vec3::splat(h.stats.scale);
         a.speed = h.speed.abs();
+        a.thin = h.breed == Breed::Costume;
         a.long = if h.breed == Breed::Long { crate::hair::LONG } else { 0.0 };
         let rate = if h.plowing() { 0.35 } else { 0.5 };
         a.phase += dt * (h.speed.abs() * rate).min(26.0);
@@ -4396,8 +4405,8 @@ pub fn finish_run(run: &mut Run, race: &RaceState, mut standings: Vec<Standing>,
     let [farts, traps, hits] = me.dealt;
     let total = (points / POINTS_PER_DOLLAR) as i64;
     // No strikes in multiplayer: everybody plays the full series together.
-    // bottom three of the field is a strike
-    let strike = !multiplayer && place > NUM_RACERS - 3;
+    // the last four home is a strike
+    let strike = !multiplayer && place > NUM_RACERS - 4;
     run.money += total as u32;
     run.skill_points += psp;
     if strike {

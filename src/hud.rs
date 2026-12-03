@@ -262,7 +262,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                 .with_children(|b| {
                     b.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(18.0), padding: UiRect::axes(Val::Px(18.0), Val::Px(2.0)), ..default() }).with_children(|r| {
                         r.spawn((Node { width: Val::Px(84.0), justify_content: JustifyContent::Center, ..default() },)).with_children(|n| {
-                            n.spawn((tx(d, "15", 84.0, Color::WHITE), Elim::Clock));
+                            n.spawn((tx(d, "12", 84.0, Color::WHITE), Elim::Clock));
                         });
                         r.spawn(Node { flex_direction: FlexDirection::Column, ..default() }).with_children(|t| {
                             t.spawn((tx(d, "", 21.0, Color::srgba(1.0, 1.0, 1.0, 0.75)), Elim::Head));
