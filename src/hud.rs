@@ -392,9 +392,9 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                         tx(
                             d,
                             if chariot {
-                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V WHIP   SHIFT CARROT + ROCKETS   F/LMB SHOOT   E ITEM   C KICK   R RESET"
+                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V WHIP   SHIFT CARROT + ROCKETS   F/LMB SHOOT   E ITEM   C KICK   G DANCE   R RESET"
                             } else {
-                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q TRANSFORM   C KICK   R RESET"
+                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q TRANSFORM   C KICK   G DANCE   R RESET"
                             },
                             17.0,
                             Color::srgba(1.0, 1.0, 1.0, 0.7),

@@ -17,7 +17,7 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 
 use crate::data::{Breed, RiderLook};
-use crate::model::{HorseAnim, ModelAssets, Part};
+use crate::model::{rider_hop, whip_arm, HorseAnim, ModelAssets, Part};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Species {
@@ -645,10 +645,24 @@ struct RiderBone {
     /// The clip's (static) rotation for this bone, captured once; poses are applied on top of it.
     base: Option<Quat>,
     seen: u8,
+    /// Feet are loose bones in this skeleton: where this one sits on its shin.
+    on_shin: Option<(Entity, Affine3A)>,
 }
 
 #[derive(Component)]
 struct Dressed;
+
+/// In the rider's right hand: turned each frame to point where they're aiming.
+#[derive(Component)]
+struct InHand {
+    root: Entity,
+    scene: Entity,
+}
+
+/// One of the things they might be holding (a weapon number), or the flash at the muzzle.
+#[derive(Component)]
+struct Held(u8);
+const FLASH: u8 = 99;
 
 fn find_up<'a, T: Component>(mut e: Entity, parents: &Query<&ChildOf>, q: &'a Query<&T>) -> Option<&'a T> {
     for _ in 0..40 {
@@ -714,7 +728,7 @@ fn tag_bones(
         let Some(scene) = find_up_entity(e, &parents, &riders) else { continue };
         let Ok(body) = riders.get(scene) else { continue };
         if let Ok(mut ec) = commands.get_entity(e) {
-            ec.try_insert(RiderBone { root: body.root, scene, kind, passenger: body.passenger, base: None, seen: 0 });
+            ec.try_insert(RiderBone { root: body.root, scene, kind, passenger: body.passenger, base: None, seen: 0, on_shin: None });
         }
     }
 }
@@ -903,13 +917,64 @@ fn dress_rider(
                     });
                 });
             }
+            BoneKind::PalmR if body.passenger => {
+                commands.entity(e).insert(Dressed);
+            }
             BoneKind::PalmR => {
                 let a = anchor(e, bone.scene, Vec3::ZERO, unit, &parents, &tfs);
+                let red = m(&mut mats, Color::srgb(0.8, 0.08, 0.05), 0.6);
+                let steel = mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.87, 0.9), metallic: 1.0, perceptual_roughness: 0.18, ..default() });
+                let brass = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.7, 0.25), metallic: 1.0, perceptual_roughness: 0.3, ..default() });
+                let hot = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.85, 0.4), emissive: LinearRgba::rgb(40.0, 22.0, 5.0), unlit: true, ..default() });
+                let along = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
                 commands.entity(e).insert(Dressed).with_children(|c| {
-                    c.spawn((a, Visibility::default())).with_children(|c| {
-                        p(c, &ma.cube, &metal, t(0.0, 0.12, 0.38, 0.11, 0.11, 0.62));
-                        p(c, &ma.cube, &wood, t(0.0, -0.04, 0.0, 0.13, 0.36, 0.17).with_rotation(Quat::from_rotation_x(0.35)));
-                        p(c, &ma.cube, &metal, t(0.0, 0.2, -0.02, 0.05, 0.1, 0.12));
+                    c.spawn((a, Visibility::default(), InHand { root: bone.root, scene: bone.scene })).with_children(|c| {
+                        // +Z is down the barrel
+                        c.spawn((Transform::default(), Visibility::Hidden, Held(0))).with_children(|c| {
+                            p(c, &ma.cyl, &metal, t(0.0, 0.16, 0.55, 0.13, 1.0, 0.13).with_rotation(along));
+                            p(c, &ma.cyl, &brass, t(0.0, 0.16, 1.02, 0.17, 0.08, 0.17).with_rotation(along));
+                            p(c, &ma.cube, &wood, t(0.0, 0.08, 0.3, 0.14, 0.12, 0.7));
+                            p(c, &ma.cube, &wood, t(0.0, -0.08, -0.06, 0.14, 0.42, 0.18).with_rotation(Quat::from_rotation_x(0.35)));
+                            p(c, &ma.cube, &metal, t(0.0, 0.28, 0.02, 0.05, 0.14, 0.12));
+                        });
+                        c.spawn((Transform::default(), Visibility::Hidden, Held(1))).with_children(|c| {
+                            for x in [-0.08f32, 0.08] {
+                                p(c, &ma.cyl, &metal, t(x, 0.16, 0.85, 0.15, 1.6, 0.15).with_rotation(along));
+                            }
+                            p(c, &ma.cube, &wood, t(0.0, 0.05, 0.55, 0.24, 0.12, 0.6));
+                            p(c, &ma.cube, &wood, t(0.0, -0.06, -0.35, 0.16, 0.26, 0.8).with_rotation(Quat::from_rotation_x(-0.2)));
+                        });
+                        c.spawn((Transform::default(), Visibility::Hidden, Held(2))).with_children(|c| {
+                            for k in 0..6 {
+                                let z = 0.3 + 0.3 * k as f32;
+                                let bend = 0.02 * (k * k) as f32;
+                                p(c, &ma.cube, &steel, t(0.0, 0.05 + bend, z, 0.035, 0.15 - 0.012 * k as f32, 0.34).with_rotation(Quat::from_rotation_x(-0.06 * k as f32)));
+                            }
+                            p(c, &ma.cyl, &brass, t(0.0, 0.05, 0.12, 0.34, 0.05, 0.34).with_rotation(along));
+                            p(c, &ma.cyl, &wood, t(0.0, 0.0, -0.06, 0.1, 0.36, 0.1).with_rotation(along));
+                        });
+                        c.spawn((Transform::default(), Visibility::Hidden, Held(3))).with_children(|c| {
+                            for (x, y) in [(-0.08f32, 0.0f32), (0.08, 0.0), (0.0, 0.14)] {
+                                p(c, &ma.cyl, &red, t(x, y, 0.1, 0.16, 0.7, 0.16).with_rotation(along));
+                            }
+                            p(c, &ma.cyl, &band, t(0.0, 0.05, 0.1, 0.36, 0.08, 0.34).with_rotation(along));
+                            p(c, &ma.cyl, &band, t(0.0, 0.06, 0.55, 0.03, 0.25, 0.03).with_rotation(along));
+                            p(c, &ma.sphere, &hot, t(0.0, 0.06, 0.68, 0.1, 0.1, 0.1));
+                        });
+                        c.spawn((Transform::default(), Visibility::Hidden, Held(4))).with_children(|c| {
+                            p(c, &ma.cyl, &metal, t(0.0, 0.05, 0.1, 0.28, 0.5, 0.28).with_rotation(along));
+                            p(c, &ma.cyl, &steel, t(0.0, 0.05, 0.1, 0.3, 0.1, 0.3).with_rotation(along));
+                            p(c, &ma.cyl, &brass, t(0.0, 0.05, 0.4, 0.14, 0.14, 0.14).with_rotation(along));
+                            p(c, &torus, &steel, t(0.14, 0.12, 0.42, 0.2, 0.2, 0.2));
+                        });
+                        c.spawn((t(0.0, 0.16, 1.15, 1.0, 1.0, 1.0), Visibility::Hidden, Held(FLASH))).with_children(|c| {
+                            p(c, &ma.sphere, &hot, t(0.0, 0.0, 0.1, 0.45, 0.45, 0.45));
+                            p(c, &ma.cone, &hot, t(0.0, 0.0, 0.6, 0.5, 1.2, 0.5).with_rotation(along));
+                            for k in 0..5 {
+                                let r = Quat::from_rotation_z(k as f32 * 1.257);
+                                p(c, &ma.cone, &hot, Transform::from_translation(r * Vec3::Y * 0.4 + Vec3::Z * 0.2).with_rotation(r).with_scale(Vec3::new(0.16, 0.8, 0.16)));
+                            }
+                        });
                     });
                 });
             }
@@ -918,16 +983,180 @@ fn dress_rider(
     }
 }
 
-/// After the sitting clip has been applied: straddle the horse, lean into the gallop, raise the pistol.
+/// Where a limb bone points, in the rider's axes (+Y up, +Z forward, +X their left).
+fn limb(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
+    let d = riding(a, kind, t)?;
+    if a.dance < 0.01 || a.pop >= 0.0 {
+        return Some(d);
+    }
+    // feet planted, hips going round over them, hands on head
+    let hips = hula(t);
+    let step = match kind {
+        BoneKind::UpperLeg(s) => Vec3::new(s * 0.1 - hips.x, -1.0, 0.14 - hips.z),
+        BoneKind::LowerLeg(s) => Vec3::new(s * 0.04 - hips.x, -1.0, -0.14 - hips.z),
+        BoneKind::UpperArm(s) => Vec3::new(s, 0.45, -0.1),
+        BoneKind::LowerArm(s) => Vec3::new(-s * 0.9, 0.6, 0.15),
+        _ => d,
+    };
+    Some(d.normalize_or_zero().lerp(step.normalize(), a.dance))
+}
+
+/// Where the hips are, dancing: round and round.
+fn hula(t: f32) -> Vec3 {
+    Vec3::new((t * 7.5).cos() * 0.3, 0.0, (t * 7.5).sin() * 0.3)
+}
+
+fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
+    use std::f32::consts::{PI, TAU};
+    let v = Vec3::new;
+    let run = (a.speed / 18.0).clamp(0.0, 1.0) * (1.0 - a.fold);
+    let up = (a.phase - 0.6).sin().abs() * run;
+    let mix = |x: Vec3, y: Vec3, k: f32| x.lerp(y, k.clamp(0.0, 1.0));
+    let u = 1.0 - a.spur;
+    let spurring = a.spur > 0.0;
+    let ahead = v(a.aim.sin(), 0.0, a.aim.cos());
+    let thrown = a.weapon >= 3;
+    // thrown off: all four limbs going round
+    if a.pop >= 0.0 {
+        let s = match kind {
+            BoneKind::UpperLeg(s) | BoneKind::LowerLeg(s) | BoneKind::UpperArm(s) | BoneKind::LowerArm(s) => s,
+            _ => return None,
+        };
+        let w = t * 17.0 + s * 1.3;
+        return Some(match kind {
+            BoneKind::UpperLeg(_) => v(s * 0.6, -0.8, 0.7 * w.sin()),
+            BoneKind::LowerLeg(_) => v(s * 0.3, -0.8, 0.8 * (w + 1.0).cos()),
+            BoneKind::UpperArm(_) => v(s * 0.8, w.sin(), w.cos()),
+            _ => v(s * 0.5, (w + 0.7).sin(), (w + 0.7).cos()),
+        });
+    }
+    Some(match kind {
+        // ---- legs
+        BoneKind::UpperLeg(s) if a.chariot => v(s * 0.16, -1.0, 0.2 + 0.3 * up),
+        BoneKind::LowerLeg(s) if a.chariot => v(s * 0.04, -1.0, -0.1 - 0.3 * up),
+        BoneKind::UpperLeg(s) => {
+            // knees ride up and out as they come out of the saddle
+            let ride = v(s, -0.32 - 0.2 * up, 0.42);
+            mix(ride, v(s, 0.12, 0.3), kick_out(u) * spurring as u8 as f32)
+        }
+        BoneKind::LowerLeg(s) => {
+            // feet flap out on the way up and slap back in on the way down
+            let ride = v(s * (0.18 + 0.75 * up), -0.95, -0.25);
+            if spurring {
+                // heels: way out, then jammed into the ribs. Twice.
+                let k = kick_out(u);
+                mix(v(s * 0.02, -0.75, -0.6), v(s * 1.0, -0.3, 0.15), k)
+            } else {
+                ride
+            }
+        }
+        // ---- left arm: the reins, pumping with the stride
+        BoneKind::UpperArm(s) if s > 0.0 => {
+            let pump = a.phase.sin() * run;
+            let mut d = v(0.3, -0.8, 0.45 + 0.3 * pump);
+            if !thrown && a.weapon != 2 {
+                d = mix(d, v(0.2, -0.75, 0.55), a.reload);
+            }
+            d = mix(d, v(0.15, -0.2, 1.0), a.carrot);
+            if spurring && a.carrot < 0.5 {
+                d = if a.chariot { whip_arm(a.spur) } else { mix(d, v(0.75, 0.75, 0.0), (a.spur * PI).sin() * 1.6) };
+            }
+            d = mix(d, v(0.35, 0.15, 0.95), a.blind);
+            d = mix(d, v(0.8, 0.8, 0.3 * (t * 13.0).sin()), a.hurt);
+            mix(d, v(0.45, 1.0, 0.0), a.cheer)
+        }
+        BoneKind::LowerArm(s) if s > 0.0 => {
+            let mut d = v(-0.3, 0.05, 1.0);
+            if !thrown && a.weapon != 2 {
+                // ramming the next one down the barrel
+                d = mix(d, v(-0.7, 0.45 + 0.45 * (t * 11.0).sin(), 0.75), a.reload);
+            }
+            d = mix(d, v(0.05, 0.1, 1.0), a.carrot);
+            if spurring && a.carrot < 0.5 {
+                // yee, and indeed, haw
+                d = if a.chariot { whip_arm(a.spur) } else { mix(d, v(0.5 * (t * 22.0).sin(), 1.0, 0.1), (a.spur * PI).sin() * 1.6) };
+            }
+            // forearm across the eyes
+            d = mix(d, v(-1.0, 0.45, 0.05), a.blind);
+            d = mix(d, v(0.3 * (t * 17.0).sin(), 1.0, 0.2), a.hurt);
+            mix(d, v(0.0, 1.0, 0.35 * (t * 9.0).sin()), a.cheer)
+        }
+        // ---- right arm: whatever's in the hand
+        BoneKind::UpperArm(_) => {
+            let carry = v(-0.4, -0.85, 0.25 + 0.15 * a.phase.sin() * run);
+            let d = match a.weapon {
+                2 if a.shoot > 0.0 => slash(a.shoot),
+                2 => mix(carry, v(-0.85, -0.2, 0.2), a.aiming),
+                3 | 4 if a.shoot > 0.0 => lob(a.shoot, ahead),
+                3 | 4 => mix(carry, v(-0.65, 0.35, -0.45), a.aiming),
+                _ => mix(carry, ahead + v(-0.05, -0.12 + 0.55 * a.shoot * a.shoot, 0.0), a.aiming),
+            };
+            let d = mix(d, v(-0.25, -0.85, 0.4), a.reload);
+            let d = mix(d, v(-0.8, 0.7, 0.3 * (t * 13.0).cos()), a.hurt);
+            mix(d, v(-0.45, 1.0, 0.0), a.cheer)
+        }
+        BoneKind::LowerArm(_) => {
+            let carry = v(-0.05, 0.55, 0.8);
+            let d = match a.weapon {
+                2 if a.shoot > 0.0 => slash(a.shoot),
+                2 => mix(carry, v(-0.25, 0.9, 0.2), a.aiming),
+                3 | 4 if a.shoot > 0.0 => lob((a.shoot - 0.08).max(0.0), ahead),
+                3 | 4 => mix(carry, v(0.1, 1.0, -0.15), a.aiming),
+                _ => mix(carry, ahead + v(0.0, 0.03 + 1.1 * a.shoot * a.shoot, 0.0), a.aiming),
+            };
+            let d = mix(d, v(0.4, 0.3, 0.85), a.reload);
+            let d = mix(d, v(0.3 * (t * 15.0).sin(), 1.0, 0.2), a.hurt);
+            mix(d, v(0.0, 1.0, 0.1), a.cheer)
+        }
+        // the weapon itself: where the business end points
+        BoneKind::PalmR => {
+            let d = match a.weapon {
+                2 if a.shoot > 0.0 => slash((a.shoot - 0.15).max(0.0)),
+                2 => v(0.15, 1.0, 0.3),
+                3 | 4 => v(0.1, 0.9, 0.4),
+                _ => mix(v(0.1, 0.8, 0.6), ahead + v(0.0, 1.3 * a.shoot * a.shoot, 0.0), a.aiming),
+            };
+            let d = mix(d, v(0.45, 0.85, 0.35), if a.weapon < 2 { a.reload } else { 0.0 });
+            mix(d, v(0.1 * (t * TAU).sin(), 1.0, 0.1), a.cheer.max(a.hurt))
+        }
+        _ => return None,
+    })
+}
+
+/// Spurring, 0..1 through it: how far out the heels are. Two kicks: a slow swing out, a quick jab in.
+fn kick_out(u: f32) -> f32 {
+    let w = (u * 2.0).fract();
+    if w < 0.55 { (w / 0.55 * std::f32::consts::FRAC_PI_2).sin() } else { (1.0 - (w - 0.55) / 0.16).clamp(0.0, 1.0) }
+}
+
+/// The sabre (from 1 to 0 through the swing): round from behind the right shoulder to the far side of the horse.
+fn slash(shoot: f32) -> Vec3 {
+    let u = ((1.0 - shoot) * 1.6).min(1.0);
+    let th = -2.3 + 3.7 * u * u * (3.0 - 2.0 * u);
+    Vec3::new(th.sin(), 0.35 - 0.5 * u, th.cos())
+}
+
+/// Throwing something (from 1 to 0): wound up behind the head, over the top, and away.
+fn lob(shoot: f32, ahead: Vec3) -> Vec3 {
+    let u = ((1.0 - shoot) * 2.2).min(1.0);
+    let th = -0.9 + 2.6 * u * u;
+    Vec3::Y * th.cos() + ahead * th.sin() + Vec3::X * -0.2
+}
+
+/// After the sitting clip has been applied: the riding, shooting, spurring and falling off.
 fn pose_rider(
-    gts: Query<(&GlobalTransform, Option<&ViewVisibility>)>,
     time: Res<Time>,
     roots: Query<&HorseAnim>,
     mut bones: Query<(Entity, &mut RiderBone)>,
+    mut hands: Query<(Entity, &InHand, &Children)>,
+    mut held: Query<(&Held, &mut Visibility)>,
     parents: Query<&ChildOf>,
     mut tfs: Query<&mut Transform>,
+    mut order: Local<Vec<(u8, Entity)>>,
 ) {
     let t = time.elapsed_secs();
+    // everything back to the clip's pose first, then posed from the body outwards
+    order.clear();
     for (e, mut b) in &mut bones {
         // Let the sitting clip settle for a few frames, then remember its pose for this bone.
         if b.seen < 4 {
@@ -941,57 +1170,115 @@ fn pose_rider(
         if let Ok(mut tr) = tfs.get_mut(e) {
             tr.rotation = base;
         }
+        order.push((
+            match b.kind {
+                BoneKind::Hips | BoneKind::Torso => 0,
+                BoneKind::Head | BoneKind::UpperArm(_) | BoneKind::UpperLeg(_) => 1,
+                BoneKind::LowerArm(_) | BoneKind::LowerLeg(_) => 2,
+                BoneKind::PalmR | BoneKind::Foot(_) => 3,
+            },
+            e,
+        ));
+    }
+    order.sort_unstable();
+    // feet: note where they sit on the shins while the legs are still as the clip left them
+    let feet: Vec<(Entity, Entity, f32)> = bones.iter().filter(|(_, b)| b.on_shin.is_none() && b.base.is_some()).filter_map(|(e, b)| if let BoneKind::Foot(s) = b.kind { Some((e, b.scene, s)) } else { None }).collect();
+    for (e, scene, s) in feet {
+        let shin = bones.iter().find(|(_, b)| b.scene == scene && b.kind == BoneKind::LowerLeg(s) && b.base.is_some()).map(|(l, _)| l);
+        if let Some(shin) = shin {
+            let rel = in_scene(shin, scene, &parents, &tfs).inverse() * in_scene(e, scene, &parents, &tfs);
+            if let Ok((_, mut b)) = bones.get_mut(e) {
+                b.on_shin = Some((shin, rel));
+            }
+        }
+    }
+    for &(_, e) in order.iter() {
+        let Ok((_, b)) = bones.get(e) else { continue };
         let Ok(a) = roots.get(b.root) else { continue };
         let run = (a.speed / 18.0).clamp(0.0, 1.0);
-        if b.kind == BoneKind::Head && std::env::var("HORSE_RIDER_DEBUG").is_ok() && (t * 2.0).fract() < 0.02 {
-            println!("[horse] head world {:?} scene world {:?} root {:?}", gts.get(e).map(|g| g.0.translation()), gts.get(b.scene).map(|g| (g.0.translation(), g.1.map(|v| v.get()))), gts.get(b.root).map(|g| g.0.translation()));
-        }
         let wave = (t * 9.0).sin() * 0.16 * run;
-        let r = match b.kind {
+        match b.kind {
+            BoneKind::Foot(_) => {
+                let Some((shin, rel)) = b.on_shin else { continue };
+                let want = in_scene(shin, b.scene, &parents, &tfs) * rel;
+                let Ok(p) = parents.get(e) else { continue };
+                let local = in_scene(p.parent(), b.scene, &parents, &tfs).inverse() * want;
+                if let Ok(mut tr) = tfs.get_mut(e) {
+                    *tr = Transform::from_matrix(Mat4::from(local));
+                }
+                continue;
+            }
+            BoneKind::Hips | BoneKind::PalmR => continue,
+            _ => {}
+        }
+        let turn = match b.kind {
             // the passenger is having the time of their life
             BoneKind::UpperArm(s) if b.passenger => Quat::from_rotation_z(s * (0.35 + wave)) * Quat::from_rotation_x(-0.6 - 1.7 * run),
             BoneKind::LowerArm(_) if b.passenger => Quat::from_rotation_x(-0.25 * (1.0 - run)),
             BoneKind::Head if b.passenger => Quat::from_rotation_y((t * 0.9).sin() * 0.7) * Quat::from_rotation_x(-0.15 * run),
-            // Spurring: heels swing out, then jab in (a.spur: 1 at the kick, decaying).
-            // driving a chariot: stood up, knees soft, whip hand up and over
-            BoneKind::UpperLeg(s) if a.chariot => Quat::from_rotation_z(s * 0.12) * Quat::from_rotation_x(1.35),
-            BoneKind::LowerLeg(_) if a.chariot => Quat::from_rotation_x(-1.2),
-            BoneKind::UpperArm(s) if s > 0.0 && a.chariot => Quat::from_rotation_x(-0.5 - 1.9 * a.spur.max(0.45 * a.carrot)),
-            BoneKind::UpperLeg(s) => {
-                let ph = 1.0 - a.spur;
-                let jab = if a.spur > 0.0 { (ph * std::f32::consts::TAU).sin() * 0.55 } else { 0.0 };
-                Quat::from_rotation_z(s * (0.8 + jab)) * Quat::from_rotation_x(0.8)
+            BoneKind::Torso => {
+                // forward with the gallop, round to the target, back with the recoil or a knock
+                let beat = (a.phase - 0.6).sin().abs() * run;
+                let twist = 0.2 * a.look + 0.4 * a.aim * a.aiming;
+                let pitch = 0.06 + 0.3 * run - 0.2 * beat - 0.28 * a.shoot * a.aiming - 0.45 * a.hurt - 0.3 * (a.spur * std::f32::consts::PI).sin() - 0.15 * a.cheer;
+                let ride = Quat::from_rotation_y(twist) * Quat::from_rotation_z(0.07 * a.phase.sin() * run) * Quat::from_rotation_x(pitch);
+                // shoulders stay put while the hips go round: the body leans back over them
+                let hips = hula(t);
+                ride.slerp(Quat::from_rotation_z(hips.x * 1.3) * Quat::from_rotation_x(-hips.z * 1.3), a.dance)
             }
-            BoneKind::LowerLeg(s) => Quat::from_rotation_z(-s * 0.35) * Quat::from_rotation_x(-0.55),
-            BoneKind::Torso => Quat::from_rotation_y(0.2 * a.look) * Quat::from_rotation_x(0.08 + 0.18 * run + 0.05 * (a.phase * 2.0).sin() * run),
-            BoneKind::Head => Quat::from_rotation_y((0.6 * a.look).clamp(-1.2, 1.2)) * Quat::from_rotation_x(-0.12 * run + 0.4 * a.nod),
-            // Left hand on the reins, out in front.
-            // ...or, holding out the carrot pole (Shift), arm reaching forward and up.
-            BoneKind::UpperArm(s) if s > 0.0 => Quat::from_rotation_x(-0.35 - 0.95 * a.carrot),
-            BoneKind::LowerArm(s) if s > 0.0 => Quat::from_rotation_x(-0.3 + 0.2 * a.carrot),
-            // Right arm: pistol held up, snaps forward to aim and kicks back on firing.
-            BoneKind::UpperArm(_) => Quat::from_rotation_x(-0.3 - 0.9 * a.shoot.min(1.0) + 0.04 * (t * 3.0).sin()),
-            BoneKind::LowerArm(_) => Quat::from_rotation_x(-0.5 + 0.4 * a.shoot.min(1.0)),
-            BoneKind::PalmR | BoneKind::Hips | BoneKind::Foot(_) => continue,
+            BoneKind::Head => {
+                let dazed = a.blind * (t * 11.0).sin() * 0.35;
+                let look = if a.aiming > 0.5 { a.aim * 0.5 } else { 0.6 * a.look };
+                Quat::from_rotation_y((look + dazed).clamp(-1.2, 1.2)) * Quat::from_rotation_x(-0.2 * run + 0.12 * (a.phase - 0.6).sin().abs() * run + 0.4 * a.nod + 0.35 * a.blind)
+            }
+            _ => {
+                let Some(dir) = limb(a, b.kind, t).and_then(|d| d.try_normalize()) else { continue };
+                let (_, now, _) = in_scene(e, b.scene, &parents, &tfs).to_scale_rotation_translation();
+                Quat::from_rotation_arc(now * Vec3::Y, dir)
+            }
         };
-        if std::env::var("HORSE_RAWPOSE").is_ok() {
+        rotate_in_scene(e, b.scene, turn, &parents, &mut tfs);
+    }
+    // what's in the hand
+    for (e, hand, kids) in &mut hands {
+        let Ok(a) = roots.get(hand.root) else { continue };
+        let Some(dir) = limb(a, BoneKind::PalmR, t).and_then(|d| d.try_normalize()) else {
             continue;
+        };
+        let palm = parent_rot(e, hand.scene, &parents, &tfs);
+        if let Ok(mut tr) = tfs.get_mut(e) {
+            tr.rotation = palm.inverse() * Quat::from_rotation_arc(Vec3::Z, dir);
         }
-        let q = flip();
-        rotate_in_scene(e, b.scene, q * r * q.inverse(), &parents, &mut tfs);
+        for k in kids {
+            let Ok((h, mut vis)) = held.get_mut(*k) else { continue };
+            let gone = a.weapon >= 3 && (a.reload > 0.1 || a.shoot > 0.0 && a.shoot < 0.72);
+            let show = match h.0 {
+                FLASH => a.weapon < 2 && a.shoot > 0.82,
+                w => w == a.weapon && !gone,
+            };
+            vis.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });
+        }
     }
     // Park the hips on the saddle whatever the clip does with the root.
     for (e, b) in &bones {
         if b.kind != BoneKind::Hips || b.base.is_none() {
             continue;
         }
+        let Ok(a) = roots.get(b.root) else { continue };
         let hips = in_scene(e, b.scene, &parents, &tfs).translation;
+        let hop = if a.pop >= 0.0 { 0.0 } else if a.chariot { -0.12 * (a.phase - 0.6).sin().abs() * (a.speed / 18.0).min(1.0) } else { rider_hop(a) };
         if let Ok(mut st) = tfs.get_mut(b.scene) {
-            let target = SEAT - st.rotation * (st.scale * Vec3::from(hips));
+            // dancing: up on their feet, turned side on
+            st.rotation = flip() * Quat::from_rotation_y(a.dance * std::f32::consts::FRAC_PI_2);
+            let stood = if a.chariot { 0.0 } else { 0.95 };
+            let hop = hop * (1.0 - a.dance) + stood * a.dance;
+            let round = st.rotation * hula(t) * a.dance;
+            let target = SEAT + Vec3::Y * hop + round - st.rotation * (st.scale * Vec3::from(hips));
             st.translation = target;
         }
     }
 }
+
 // ============================================================ heads
 
 /// A neck or head bone, with its share of the turn.

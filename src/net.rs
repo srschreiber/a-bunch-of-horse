@@ -80,7 +80,7 @@ pub struct Shout {
     pub taunt: Option<u8>,
 }
 
-const VERSION: u32 = 13;
+const VERSION: u32 = 14;
 
 #[derive(Resource, Default)]
 pub struct Net {
@@ -92,14 +92,14 @@ pub struct Net {
     pub join_addr: String,
     // host side
     pub inputs: HashMap<u8, NetInput>,
-    pub seen_presses: HashMap<u8, [u8; 7]>,
+    pub seen_presses: HashMap<u8, [u8; 8]>,
     pub outgoing_snapshot: Option<Snapshot>,
     pub race_over: Option<Vec<Standing>>,
     pub host_ready: bool,
     client_slots: HashMap<u64, u8>,
     dropped: Vec<u8>,
     // client side
-    pub my_presses: [u8; 7],
+    pub my_presses: [u8; 8],
     pub outgoing_input: Option<NetInput>,
     pub incoming_snapshot: Option<Snapshot>,
     /// Slots of riders who just shouted (you included): nearby rivals answer back.
@@ -519,7 +519,7 @@ fn pump_client(
                 run.race_index = race_index as usize;
                 next_roster.0 = Some(roster);
                 net.waiting = false;
-                net.my_presses = [0; 7];
+                net.my_presses = [0; 8];
                 net.incoming_snapshot = None;
                 net.client_race_over = None;
                 println!("[horse] net: host started race {}", race_index + 1);

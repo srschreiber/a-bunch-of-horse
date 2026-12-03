@@ -2,7 +2,7 @@
 //!
 //! In a race, `race::player_input` reads the pad directly (analog stick + triggers), see `PadRace`.
 //! In the menus, pad buttons are turned into the keys the menus already understand
-//! (D-pad / left stick -> arrows, A -> Enter, B -> Escape, X -> C, Y -> H), so every screen works
+//! (D-pad / left stick -> arrows, A -> Enter, B -> Escape, X -> C, Y -> H, LB -> R, RB -> X, RT -> V, View -> J), so every screen works
 //! with a controller without its own pad code.
 
 use bevy::input::gamepad::{GamepadRumbleIntensity, GamepadRumbleRequest};
@@ -71,11 +71,12 @@ pub struct PadRace {
     pub buffalo: bool,
     pub kick: bool,
     pub reset: bool,
+    pub dance: bool,
 }
 
 /// Layout (Xbox names):
 /// RT gallop, LT brake, left stick steer, right stick look around, RB drift (hold), LB carrot boost (hold),
-/// A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad right taunt (catchphrase), View reset.
+/// A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad left taunt (catchphrase), D-pad right dance, View reset.
 pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
     let g = pads.iter().next()?;
     let rt = g.get(GamepadButton::RightTrigger2).unwrap_or(0.0);
@@ -96,18 +97,19 @@ pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
         buffalo: g.just_pressed(GamepadButton::DPadUp),
         kick: g.just_pressed(GamepadButton::DPadDown),
         reset: g.just_pressed(GamepadButton::Select),
+        dance: g.just_pressed(GamepadButton::DPadRight),
     })
 }
 
 /// Menus: press the matching keys so menu code sees `just_pressed` this frame.
 fn menu_keys(pads: Query<&Gamepad>, state: Res<State<GameState>>, mut keys: ResMut<ButtonInput<KeyCode>>, mut stick: Local<(i8, i8)>) {
     if *state.get() == GameState::Race {
-        // in a race only the taunt goes through the keyboard path (D-pad right = T)
+        // in a race only the taunt goes through the keyboard path (D-pad left = T)
         for g in &pads {
-            if g.just_pressed(GamepadButton::DPadRight) {
+            if g.just_pressed(GamepadButton::DPadLeft) {
                 keys.press(KeyCode::KeyT);
             }
-            if g.just_released(GamepadButton::DPadRight) {
+            if g.just_released(GamepadButton::DPadLeft) {
                 keys.release(KeyCode::KeyT);
             }
         }
@@ -124,6 +126,10 @@ fn menu_keys(pads: Query<&Gamepad>, state: Res<State<GameState>>, mut keys: ResM
             (GamepadButton::East, KeyCode::Escape),
             (GamepadButton::West, KeyCode::KeyC),
             (GamepadButton::North, KeyCode::KeyH),
+            (GamepadButton::LeftTrigger, KeyCode::KeyR),
+            (GamepadButton::RightTrigger, KeyCode::KeyX),
+            (GamepadButton::RightTrigger2, KeyCode::KeyV),
+            (GamepadButton::Select, KeyCode::KeyJ),
         ];
         for (b, k) in map {
             if g.just_pressed(b) {

@@ -180,8 +180,11 @@ pub struct Control {
     pub shoot: bool,
     pub drift: bool,
     pub jump: bool,
+    pub dance: bool,
 }
 
+/// How long a dance on the saddle goes on.
+const DANCE_TIME: f32 = 4.0;
 pub const RELOAD_TIME: f32 = 6.5;
 pub const GUN_DAMAGE: f32 = 35.0;
 /// Seconds between shots for each weapon (WEAPON_NAMES order).
@@ -458,6 +461,8 @@ pub struct Horse {
     /// Pegasus Wings item: seconds of flight left.
     pub wings_t: f32,
     pub gold_t: f32,
+    /// Dancing on the saddle.
+    pub dance_t: f32,
     /// Where the gun points, relative to the horse's heading (the mouse swings it).
     pub aim: f32,
     /// Camera pitch: the horse nods along.
@@ -1087,6 +1092,7 @@ fn setup_race(
                     fear: 0.0,
                     wings_t: 0.0,
                     gold_t: 0.0,
+                    dance_t: 0.0,
                     aim: 0.0,
                     nod: 0.0,
                     lock: None,
@@ -1781,6 +1787,7 @@ fn player_input(
             buffalo: keys.just_pressed(KeyCode::KeyQ) || pad.buffalo,
             kick: go[3],
             reset: keys.just_pressed(KeyCode::KeyR) || pad.reset,
+            dance: keys.just_pressed(KeyCode::KeyG) || pad.dance,
         };
         // the gun points where the camera looks (mouse)
         h.aim = look.0;
@@ -2017,6 +2024,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         let over = h.speed - v_allow;
         let throttle = if over > 4.0 { -1.0 } else if over > 0.0 || (diff.abs() > 0.45 && h.speed > 30.0) { 0.0 } else { 1.0 };
         let mut c = Control { throttle, steer: steer.clamp(-1.0, 1.0), jump: tramp_jump, ..default() };
+        // showing off when there's nobody near enough to punish it
+        c.dance = h.place <= 2 && !race.deathmatch && rng.gen::<f32>() < dt * 0.04;
         if race.deathmatch {
             let (steer, throttle) = hunt(me_i, h.pos, h.heading, h.speed, h.health / h.stats.max_health, h.item.is_none(), sk, b, &others, &hunted, &pickups, dt, &mut rng);
             c.steer = steer;
@@ -2266,6 +2275,7 @@ fn horse_physics(
             &mut h.panic_t,
             &mut h.wings_t,
             &mut h.gold_t,
+            &mut h.dance_t,
             &mut h.bumped_t,
             &mut h.mercy_t,
         ] {
@@ -2351,6 +2361,17 @@ fn horse_physics(
                         callout.say_to(h.slot, "JUMP [SPACE] on the trampoline!", GOLD, 1.0);
                     }
                 }
+            }
+
+            // ---- dancing on the saddle: for no reason
+            if ctl.dance && h.dance_t <= 0.0 {
+                h.dance_t = DANCE_TIME;
+                if h.human {
+                    callout.say_to(h.slot, pick(&["DANCE BREAK", "hips don't neigh", "this is not helping", "the horse is embarrassed"]), GOLD, 1.2);
+                }
+            }
+            if ctl.shoot || ctl.spur || ctl.jump || ctl.kick || h.trap_t > 0.0 {
+                h.dance_t = 0.0;
             }
 
             // ---- spurs: a bank of charges that refill one at a time; no harm to the horse.
@@ -3822,12 +3843,13 @@ pub(crate) fn spawn_poop(commands: &mut Commands, fx: &FxAssets, ma: &ModelAsset
     }
     ec.id()
 }
-fn sync_anim(time: Res<Time>, race: Res<RaceState>, auto: Res<AutoPlay>, mut q: Query<(&Horse, &mut Transform, &mut HorseAnim)>) {
+fn sync_anim(time: Res<Time>, race: Res<RaceState>, auto: Res<AutoPlay>, mut q: Query<(Entity, &Horse, &mut Transform, &mut HorseAnim)>) {
     let t = time.elapsed_secs();
-    let all: Vec<Vec2> = q.iter().map(|(h, ..)| if h.fall_t > 0.0 { Vec2::splat(1.0e6) } else { h.pos }).collect();
+    let spots: Vec<(Entity, Vec2, bool)> = q.iter().map(|(e, h, ..)| (e, h.pos, h.fall_t > 0.0)).collect();
+    let all: Vec<Vec2> = q.iter().map(|(_, h, ..)| if h.fall_t > 0.0 { Vec2::splat(1.0e6) } else { h.pos }).collect();
     let dt = time.delta_secs();
     let k = |rate: f32| (rate * dt).min(1.0);
-    for (h, mut tr, mut a) in &mut q {
+    for (me, h, mut tr, mut a) in &mut q {
         tr.translation = gv3(h.pos, 0.0);
         // Pitch with the hill: nose up climbing, down on the descent.
         let fh = fwd(h.heading);
@@ -3883,6 +3905,22 @@ fn sync_anim(time: Res<Time>, race: Res<RaceState>, auto: Res<AutoPlay>, mut q: 
         a.look += (look - a.look) * k(9.0);
         a.nod += (nod - a.nod) * k(9.0);
         a.shoot = h.shoot_anim;
+        a.weapon = h.stats.weapon;
+        // the gun follows whoever the circle's on; otherwise wherever the rider is looking
+        let mark = h.lock.and_then(|le| spots.iter().find(|s| s.0 == le)).map(|s| s.1);
+        let mark = mark.or_else(|| if h.lock_k > 0.0 { aim_target(me, h.pos, h.heading + h.aim, &spots).map(|(_, p)| p) } else { None });
+        let at = mark.map_or(h.aim, |p| wrap(heading_of(p - h.pos) - h.heading));
+        a.aim += wrap(at.clamp(-2.4, 2.4) - a.aim) * k(12.0);
+        let up = h.fall_t <= 0.0 && (h.shoot_anim > 0.0 || h.gun_cd <= 0.0 && h.lock_k > 0.0);
+        a.aiming += (if up { 1.0 } else { 0.0 } - a.aiming) * k(11.0);
+        let flag = |b: bool| if b { 1.0f32 } else { 0.0 };
+        a.reload += (flag(h.gun_cd > 0.0 && h.shoot_anim <= 0.05) - a.reload) * k(8.0);
+        a.blind += (flag(h.blind_t > 0.0) - a.blind) * k(9.0);
+        a.hurt += (flag(h.trap_t > 0.0 || h.spin_t > 0.0) - a.hurt) * k(10.0);
+        // (whoever wins can't help themselves)
+        let dancing = h.dance_t > 0.0 || h.finished.is_some() && h.place == 1;
+        a.dance += (flag(dancing && h.fall_t <= 0.0) - a.dance) * k(7.0);
+        a.cheer += (flag(h.finished.is_some() && h.place <= 3) - a.cheer) * k(5.0);
         a.lean += (lean - a.lean) * k(6.0);
         a.nitro = h.nitrous_on;
         a.rig = h.stats.rig;
@@ -3919,8 +3957,8 @@ fn sync_anim(time: Res<Time>, race: Res<RaceState>, auto: Res<AutoPlay>, mut q: 
         a.lep = if h.lep_t > 0.0 { 1.0 } else { 0.0 };
         // (flickers back to horse as it runs out)
         a.gold = h.gold_t > 1.0 || (h.gold_t * 8.0) as i32 % 2 == 1;
-        // spur_t starts at 1.4 per spur: the first 0.45 s drives the heel jab
-        a.spur = ((h.spur_t - 0.95) / 0.45).clamp(0.0, 1.0);
+        // spur_t starts at 1.4 per spur: the first 0.7 s drives the kicking
+        a.spur = ((h.spur_t - 0.7) / 0.7).clamp(0.0, 1.0);
     }
 }
 
@@ -4409,8 +4447,8 @@ pub struct NetInput {
     pub steer: f32,
     pub nitrous: bool,
     pub drift: bool,
-    /// Edge-triggered buttons as wrapping counters (spur, item, buffalo, kick, reset, shoot, jump), so a dropped packet can't eat a press.
-    pub presses: [u8; 7],
+    /// Edge-triggered buttons as wrapping counters (spur, item, buffalo, kick, reset, shoot, jump, dance), so a dropped packet can't eat a press.
+    pub presses: [u8; 8],
     /// Where the gun points (mouse look), relative to the horse.
     #[serde(default)]
     pub aim: f32,
@@ -4423,6 +4461,7 @@ pub struct NetInput {
 #[derive(Serialize, Deserialize, Clone, Copy, Default, Debug)]
 pub struct HorseSnapExtra {
     pub wings_t: f32,
+    pub dance_t: f32,
     pub gold_t: f32,
     pub launch: [f32; 4],
     pub deck: f32,
@@ -4591,6 +4630,7 @@ impl Horse {
             x: HorseSnapExtra {
                 wings_t: self.wings_t,
                 gold_t: self.gold_t,
+                dance_t: self.dance_t,
                 launch: [self.launch_t, self.launch_dur, self.launch_peak, self.launch_base],
                 deck: self.deck,
                 bumped_t: self.bumped_t,
@@ -4686,6 +4726,7 @@ impl Horse {
         let x = s.x;
         self.wings_t = x.wings_t;
         self.gold_t = x.gold_t;
+        self.dance_t = x.dance_t;
         [self.launch_t, self.launch_dur, self.launch_peak, self.launch_base] = x.launch;
         self.deck = x.deck;
         self.bumped_t = x.bumped_t;
@@ -4790,6 +4831,7 @@ pub fn host_apply_inputs(mut net: ResMut<Net>, mut horses: Query<&mut Horse>) {
             reset: edge(4),
             shoot: edge(5),
             jump: edge(6),
+            dance: edge(7),
         };
         h.aim = inp.aim.clamp(-3.0, 3.0);
         h.nod = inp.nod.clamp(-1.0, 1.0);
@@ -4804,7 +4846,7 @@ pub fn client_send_input(mut net: ResMut<Net>, horses: Query<&Horse>) {
     }
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
     let c = h.ctl;
-    for (k, on) in [c.spur, c.use_item, c.buffalo, c.kick, c.reset, c.shoot, c.jump].into_iter().enumerate() {
+    for (k, on) in [c.spur, c.use_item, c.buffalo, c.kick, c.reset, c.shoot, c.jump, c.dance].into_iter().enumerate() {
         if on {
             net.my_presses[k] = net.my_presses[k].wrapping_add(1);
         }

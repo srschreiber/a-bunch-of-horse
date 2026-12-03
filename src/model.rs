@@ -151,6 +151,17 @@ pub struct HorseAnim {
     pub long: f32,
     pub boosting: bool,
     pub bumped: bool,
+    /// What the rider's holding (Horse.stats.weapon), where it's pointed (radians, + = left of the horse),
+    /// how far it's raised (0..1), and 0..1 for: reloading, can't see, just been hit, won something.
+    pub weapon: u8,
+    pub aim: f32,
+    pub aiming: f32,
+    pub reload: f32,
+    pub blind: f32,
+    pub hurt: f32,
+    pub cheer: f32,
+    /// Stood up on the saddle, side on, hands on head, hips going round.
+    pub dance: f32,
     /// Pulling a chariot: which way that points (world), and how far off the horse's line it has swung.
     pub chariot: bool,
     pub tow_h: f32,
@@ -705,7 +716,7 @@ pub fn spawn_horse_model(
 
             // ---------------- carrot on a stick: a fishing pole out over the horse's head (Shift boost)
             {
-                fishing_rod(&b, m, mats, PartKind::Carrot, Vec3::new(0.32, 3.05, 0.85), Vec3::new(0.12, 4.15, 4.35));
+                fishing_rod(&b, m, mats, PartKind::Carrot, Vec3::new(0.2, 2.82, 0.82), Vec3::new(0.12, 4.15, 4.35));
             }
 
             // ---------------- dancing leprechaun on the rump (catch-up item)
@@ -802,6 +813,19 @@ fn chariot_pose(a: &HorseAnim, t: f32) -> Transform {
     Transform::from_xyz(0.0, y, -1.4 - a.long).with_rotation(Quat::from_rotation_y(a.tow) * Quat::from_rotation_z(roll))
 }
 
+/// How far the rider is out of the saddle: up with every stride, higher over a jump, a hop on the spurs.
+pub fn rider_hop(a: &HorseAnim) -> f32 {
+    let run = (a.speed / 18.0).clamp(0.0, 1.0);
+    let jump = ((a.air - a.deck) / 1.9).clamp(0.0, 1.0);
+    run * (0.06 + 0.24 * (a.phase - 0.6).sin().abs()) * (1.0 - a.fold) + 0.3 * jump + 0.22 * (a.spur * PI).sin()
+}
+
+/// Which way the whip arm points, through a stroke: back over the shoulder, then out over the horse.
+pub fn whip_arm(spur: f32) -> Vec3 {
+    let ang = -0.75 + 2.2 * whip_swing(spur);
+    Vec3::new(0.22, ang.cos(), ang.sin()).normalize()
+}
+
 /// Whip stroke, 0 (drawn back) to 1 (landed), from the spur timer (1 at the crack of it, falling to 0).
 fn whip_swing(spur: f32) -> f32 {
     let u = ((1.0 - spur) / 0.45).clamp(0.0, 1.0);
@@ -809,7 +833,7 @@ fn whip_swing(spur: f32) -> f32 {
 }
 
 /// Where the driver stands in the chariot, from the hitch.
-const DRIVER: Vec3 = Vec3::new(0.0, 1.55, -2.75);
+const DRIVER: Vec3 = Vec3::new(0.0, 1.86, -2.75);
 
 /// A chariot for this horse to pull, in its rider's colours: drawbar, tub, two wheels and two rockets.
 pub fn spawn_chariot(commands: &mut Commands, root: Entity, a: &ModelAssets, mats: &mut Assets<StandardMaterial>, breed: Breed, look: &RiderLook) {
@@ -880,10 +904,10 @@ pub fn spawn_chariot(commands: &mut Commands, root: Entity, a: &ModelAssets, mat
                 });
             }
             // the carrot still has to get past the horse's nose: a much longer rod
-            fishing_rod(&b, m, mats, PartKind::ChariotCarrot, Vec3::new(0.42, 2.75, -2.0), Vec3::new(0.12, 4.7, 5.9 + long));
+            fishing_rod(&b, m, mats, PartKind::ChariotCarrot, Vec3::new(0.2, 2.56, -1.8), Vec3::new(0.12, 4.7, 5.9 + long));
             // the whip, in the driver's left hand
             let leather = mat(mats, Color::srgb(0.12, 0.07, 0.04));
-            b.pivot(m, PartKind::Whip, Transform::from_xyz(0.5, 2.9, -2.1)).insert(Visibility::Hidden).with_children(|w| {
+            b.pivot(m, PartKind::Whip, Transform::from_xyz(0.2, 2.55, -2.2)).insert(Visibility::Hidden).with_children(|w| {
                 b.shape(w, &a.cyl, &wood, tf(0.0, 0.35, 0.0, 0.08, 0.8, 0.08));
                 lash(&b, w, &leather, 0);
             });
@@ -951,6 +975,7 @@ pub fn animate_parts(
             PartKind::Whip => {
                 // over the shoulder, then down across the horse's back
                 *vis = if a.spur > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+                tr.translation = b.translation + whip_arm(a.spur) * 0.42;
                 tr.rotation = Quat::from_rotation_x(whip_swing(a.spur) * 2.4 - 1.5);
             }
             PartKind::WhipLash(k) => {
@@ -1083,7 +1108,7 @@ pub fn animate_parts(
                 let k = a.carrot;
                 let ease = 1.0 - (1.0 - k).powi(3);
                 let bob = (a.phase * 2.0).sin() * 0.05 * run;
-                tr.translation = b.translation;
+                tr.translation = b.translation + Vec3::Y * if a.chariot { 0.0 } else { rider_hop(a) };
                 tr.rotation = Quat::from_rotation_x(-(1.0 - ease) * 1.2 + bob);
                 tr.scale = Vec3::splat(ease.max(0.01));
             }

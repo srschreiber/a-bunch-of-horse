@@ -363,6 +363,7 @@ fn spin_showroom(preview: Res<FormPreview>, run: Res<Run>, time: Res<Time>, mut 
         a.bags = run.owned[GEAR_BAGS] as u8;
         a.boosting = a.rig[RIG_PIPES] > 0 && (time.elapsed_secs() % 3.0) < 0.6;
         a.lance = run.levels[UP_JOUST];
+        a.weapon = run.weapon;
         a.sneakers = run.levels[UP_SNEAKERS] > 0;
         a.form = run.form;
         a.buffalo = if preview.0 > 0.0 { 1.0 } else { 0.0 };
