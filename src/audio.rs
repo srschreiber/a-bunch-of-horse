@@ -26,6 +26,7 @@ impl Plugin for AudioFxPlugin {
             .init_resource::<Announcer>()
             .add_systems(Startup, start_muted)
             .add_systems(Update, (music, toggle_mute))
+            .add_systems(Update, title_speech.run_if(in_state(GameState::BreedSelect)))
             .add_systems(OnEnter(GameState::Race), reset_race_audio)
             .add_systems(Update, (race_sounds, taunts, rival_replies).run_if(in_state(GameState::Race)));
     }
@@ -1273,7 +1274,8 @@ fn hoedown(bpm: f32, fiddle: bool, seed: u32) -> Vec<f32> {
     out
 }
 
-/// Someone shouted: the few nearest AI riders answer, one after another, each in their own voice.
+/// Rivals say their catchphrase, each in their own voice: whenever they use an item near you, and (the few
+/// nearest, one after another) when somebody shouts. Item use is read off the horses, so it works online too.
 fn rival_replies(
     mut commands: Commands,
     time: Res<Time>,
@@ -1282,7 +1284,23 @@ fn rival_replies(
     mut feed: ResMut<Feed>,
     horses: Query<(Entity, &Horse)>,
     mut queue: Local<Vec<(f32, Entity, usize)>>,
+    mut held: Local<std::collections::HashMap<Entity, (Option<crate::race::Item>, f32)>>,
 ) {
+    let dt = time.delta_secs();
+    let ear = horses.iter().find(|(_, h)| h.is_player).map(|(_, h)| h.pos).unwrap_or_default();
+    held.retain(|e, _| horses.contains(*e));
+    for (e, h) in horses.iter().filter(|(_, h)| !h.human) {
+        let (was, cd) = held.entry(e).or_insert((h.item, 0.0));
+        *cd -= dt;
+        let used = was.is_some() && *was != h.item;
+        *was = h.item;
+        if used && *cd <= 0.0 && h.eliminated.is_none() && h.pos.distance(ear) < 70.0 && !queue.iter().any(|q| q.1 == e) {
+            if let Some(i) = crate::data::RIVAL_PHRASES.iter().position(|p| p.0 == h.name) {
+                *cd = 3.0;
+                queue.push((0.15, e, i));
+            }
+        }
+    }
     if !net.shouted.is_empty() {
         for slot in std::mem::take(&mut net.shouted) {
             let Some((_, me)) = horses.iter().find(|(_, h)| h.human && h.slot == slot) else { continue };
@@ -1299,8 +1317,6 @@ fn rival_replies(
             }
         }
     }
-    let dt = time.delta_secs();
-    let ear = horses.iter().find(|(_, h)| h.is_player).map(|(_, h)| h.pos).unwrap_or_default();
     queue.retain_mut(|(t, e, i)| {
         *t -= dt;
         if *t > 0.0 {
@@ -1314,3 +1330,39 @@ fn rival_replies(
         false
     });
 }
+
+/// Title screen: the commentator explains what the game is about, at length, forever.
+fn title_speech(mut commands: Commands, time: Res<Time>, assets: Res<AssetServer>, mut clips: Local<Vec<Handle<AudioSource>>>, mut next: Local<usize>, mut gap: Local<f32>, mut reminder: Local<u32>, talking: Query<(), With<TitleSpeech>>) {
+    if clips.is_empty() {
+        *clips = (0..crate::data::INTRO_LINES.len()).map(|i| assets.load(format!("voice/intro/{i}.wav"))).collect();
+        *gap = 1.5;
+    }
+    if !talking.is_empty() {
+        return;
+    }
+    *gap -= time.delta_secs();
+    // every 5 to 9 animals he reminds you what it IS about
+    let remind = *reminder == 1 && *next > 1;
+    let clip = if remind { clips.len() - 1 } else { *next };
+    if *gap > 0.0 || !assets.is_loaded(&clips[clip]) {
+        return;
+    }
+    commands.spawn((
+        AudioPlayer::new(clips[clip].clone()),
+        PlaybackSettings { mode: PlaybackMode::Despawn, volume: Volume::Linear(1.0), ..default() },
+        TitleSpeech,
+        DespawnOnExit(GameState::BreedSelect),
+    ));
+    debug!("title speech: {}", crate::data::INTRO_LINES[clip]);
+    *gap = if *next == 0 { 0.7 } else { 0.45 };
+    if remind || *reminder == 0 {
+        *reminder = rand::thread_rng().gen_range(6..=10);
+    }
+    *reminder = (*reminder - 1).max(1);
+    if !remind {
+        *next = (*next + 1) % (clips.len() - 1);
+    }
+}
+
+#[derive(Component)]
+struct TitleSpeech;

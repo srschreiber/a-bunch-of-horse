@@ -17,7 +17,7 @@ pub struct PropsPlugin;
 
 impl Plugin for PropsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (spin, drive_tractors, stuck_trucks, drift_balloons, crows, flap, blobs, bob, sign_hits, bigfoot_hunts, strides, client_bigfoots, tumbleweeds, train_smoke).run_if(in_state(GameState::Race)));
+        app.add_systems(Update, (spin, drive_tractors, stuck_trucks, drift_balloons, crows, flap, blobs, bob, sign_hits, bigfoot_hunts, client_bigfoots, tumbleweeds, train_smoke).run_if(in_state(GameState::Race)));
         if std::env::var("HORSE_PROPCAM").is_ok() {
             app.add_systems(PostUpdate, prop_cam.before(bevy::transform::TransformSystems::Propagate).run_if(in_state(GameState::Race)));
         }
@@ -214,14 +214,6 @@ pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
         mud: k.mud.clone(),
         smoke: mats.add(StandardMaterial { base_color: Color::srgba(0.22, 0.22, 0.24, 0.55), alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, ..default() }),
         dust: mats.add(StandardMaterial { base_color: Color::srgba(0.55, 0.42, 0.28, 0.45), alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, ..default() }),
-    });
-    commands.insert_resource(BigfootKit {
-        cube: k.cube.clone(),
-        ball: k.ball.clone(),
-        fur: col(mats, Color::srgb(0.32, 0.22, 0.14), 1.0),
-        face: col(mats, Color::srgb(0.55, 0.42, 0.32), 0.9),
-        dark: k.black.clone(),
-        white: k.white.clone(),
     });
     if cloud {
         cloud_banks(commands, mats, &k, track, &mut rng);
@@ -992,29 +984,22 @@ fn blobs(time: Res<Time>, mut commands: Commands, mut q: Query<(Entity, &mut Blo
     }
 }
 
-fn prop_cam(time: Res<Time>, props: Query<(&GlobalTransform, &PropView)>, mut cam: Query<&mut Transform, With<crate::MainCamera>>) {
-    let all: Vec<(Vec3, f32)> = props.iter().map(|(g, v)| (g.translation(), v.0)).collect();
+fn prop_cam(time: Res<Time>, props: Query<(&GlobalTransform, &PropView, Has<Bigfoot>)>, mut cam: Query<&mut Transform, With<crate::MainCamera>>) {
+    let all: Vec<(Vec3, f32, Vec3)> = props.iter().filter(|x| x.2 == (std::env::var("HORSE_PROPCAM").as_deref() == Ok("bigfoot"))).map(|(g, v, _)| (g.translation(), v.0, g.rotation() * Vec3::Z)).collect();
     if all.is_empty() {
         return;
     }
     let t = time.elapsed_secs();
-    let (p, d) = all[((t / 3.0) as usize) % all.len()];
-    let a = t * 0.15;
+    let (p, d, f) = all[((t / 3.0) as usize) % all.len()];
+    // Bigfoot: close, from in front, swinging side to side
+    let bf = std::env::var("HORSE_PROPCAM").as_deref() == Ok("bigfoot");
+    let (a, h, up) = if bf { (f.z.atan2(f.x) + (t * 0.8).sin() * 0.9, 0.35, 2.9) } else { (t * 0.15, 0.45, 2.0) };
     for mut c in &mut cam {
-        *c = Transform::from_translation(p + Vec3::new(a.cos() * d, d * 0.45, a.sin() * d)).looking_at(p + Vec3::Y * 2.0, Vec3::Y);
+        *c = Transform::from_translation(p + Vec3::new(a.cos() * d, d * h, a.sin() * d)).looking_at(p + Vec3::Y * up, Vec3::Y);
     }
 }
-// ============================================================ Bigfoot (eliminator)
 
-#[derive(Resource)]
-pub struct BigfootKit {
-    cube: Handle<Mesh>,
-    ball: Handle<Mesh>,
-    fur: Handle<StandardMaterial>,
-    face: Handle<StandardMaterial>,
-    dark: Handle<StandardMaterial>,
-    white: Handle<StandardMaterial>,
-}
+// ============================================================ Bigfoot (eliminator)
 
 /// Sent out of the woods for whoever's in last place: sprints them down, flattens them, celebrates,
 /// and runs off again.
@@ -1031,55 +1016,28 @@ pub struct Bigfoot {
 #[derive(Component)]
 struct NeedsBody;
 
-/// A swinging bigfoot limb (arm or leg) on its shoulder / hip pivot.
-#[derive(Component)]
-struct Stride {
-    side: f32,
-    arm: bool,
-}
-
 pub fn send_bigfoot(commands: &mut Commands, target: Entity, from: Vec2) {
     commands.spawn((
         Transform::from_translation(v3(from, ground(from))).with_scale(Vec3::splat(1.3)),
         Visibility::default(),
         Bigfoot { target, pos: from, t: 0.0, caught: -1.0, dir: Vec2::Y },
         NeedsBody,
+        PropView(7.5),
         DespawnOnExit(GameState::Race),
     ));
 }
 
-fn build_bigfoot(c: &mut ChildSpawnerCommands, k: &BigfootKit) {
-    let sh = |c: &mut ChildSpawnerCommands, m: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
-        c.spawn((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), t));
-    };
-    sh(c, &k.ball, &k.fur, Transform::from_xyz(0.0, 2.6, 0.0).with_scale(Vec3::new(1.7, 2.3, 1.2)));
-    sh(c, &k.ball, &k.face, Transform::from_xyz(0.0, 2.45, 0.38).with_scale(Vec3::new(1.0, 1.3, 0.6)));
-    sh(c, &k.ball, &k.fur, Transform::from_xyz(0.0, 4.0, 0.05).with_scale(Vec3::new(0.95, 1.05, 0.95)));
-    sh(c, &k.ball, &k.face, Transform::from_xyz(0.0, 3.92, 0.38).with_scale(Vec3::new(0.62, 0.62, 0.32)));
-    sh(c, &k.cube, &k.fur, Transform::from_xyz(0.0, 4.2, 0.4).with_scale(Vec3::new(0.75, 0.14, 0.22)));
-    for s in [-1.0f32, 1.0] {
-        // wild eyes, a grimace
-        sh(c, &k.ball, &k.white, Transform::from_xyz(0.17 * s, 4.03, 0.52).with_scale(Vec3::splat(0.18)));
-        sh(c, &k.ball, &k.dark, Transform::from_xyz(0.17 * s, 4.03, 0.6).with_scale(Vec3::splat(0.08)));
-        // long arms (down to the knees)
-        c.spawn((Transform::from_xyz(0.95 * s, 3.4, 0.0), Visibility::default(), Stride { side: s, arm: true })).with_children(|a| {
-            sh(a, &k.ball, &k.fur, Transform::from_xyz(0.0, -1.0, 0.0).with_scale(Vec3::new(0.42, 2.1, 0.42)));
-            sh(a, &k.ball, &k.face, Transform::from_xyz(0.0, -2.05, 0.05).with_scale(Vec3::new(0.38, 0.45, 0.32)));
-        });
-        // stumpy legs, enormous feet
-        c.spawn((Transform::from_xyz(0.45 * s, 1.6, 0.0), Visibility::default(), Stride { side: -s, arm: false })).with_children(|l| {
-            sh(l, &k.ball, &k.fur, Transform::from_xyz(0.0, -0.75, 0.0).with_scale(Vec3::new(0.55, 1.6, 0.55)));
-            sh(l, &k.cube, &k.face, Transform::from_xyz(0.0, -1.5, 0.3).with_scale(Vec3::new(0.62, 0.22, 1.25)));
-        });
+impl Bigfoot {
+    pub fn celebrating(&self) -> bool {
+        (0.0..1.5).contains(&self.caught)
     }
-    sh(c, &k.cube, &k.dark, Transform::from_xyz(0.0, 3.72, 0.55).with_scale(Vec3::new(0.32, 0.06, 0.04)));
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn bigfoot_hunts(
     time: Res<Time>,
     mut commands: Commands,
-    kit: Option<Res<BigfootKit>>,
+    server: Res<AssetServer>,
     mut feet: Query<(Entity, &mut Bigfoot, &mut Transform, Has<NeedsBody>)>,
     mut horses: Query<(Entity, &mut crate::race::Horse)>,
     mut race: ResMut<crate::race::RaceState>,
@@ -1091,8 +1049,7 @@ fn bigfoot_hunts(
     let dt = time.delta_secs().min(0.05);
     for (e, mut b, mut tr, needs) in &mut feet {
         if needs {
-            let Some(k) = kit.as_deref() else { continue };
-            commands.entity(e).remove::<NeedsBody>().with_children(|c| build_bigfoot(c, k));
+            commands.entity(e).remove::<NeedsBody>().with_children(|c| crate::bigfoot::build(c, &server));
         }
         b.t += dt;
         if b.caught < 0.0 {
@@ -1150,13 +1107,7 @@ fn bigfoot_hunts(
 
 const RED_C: Color = Color::srgb(1.0, 0.3, 0.25);
 
-fn strides(time: Res<Time>, mut q: Query<(&Stride, &mut Transform)>) {
-    let t = time.elapsed_secs();
-    for (s, mut tr) in &mut q {
-        let swing = (t * 14.0).sin() * if s.arm { 1.1 } else { 0.8 };
-        tr.rotation = Quat::from_rotation_x(swing * s.side);
-    }
-}
+
 /// Online clients: the host picks who's doomed; send a Bigfoot after them locally (visual).
 fn client_bigfoots(mut commands: Commands, net: Res<crate::net::Net>, horses: Query<(Entity, &crate::race::Horse)>, feet: Query<&Bigfoot>) {
     if !net.is_client() {

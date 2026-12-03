@@ -29,7 +29,7 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | Mouse | look around: the cursor is captured in a race, the camera swings round your horse and your gun aims where you look. Let go and it drifts back behind you. ESC frees the cursor, a click grabs it again |
 | F or left mouse | fire your weapon: the flintlock pistol by default (35 damage, ~6.5 s reload), or whatever you equipped at the outfitter. **Lock-on:** hold your sights on a rival and the circle closes (about 0.85 s for the pistol, quicker for the scattergun); fire when it's red and the shot goes to them. Fire early and it goes straight down the sights |
 | E | use item (see the item list below) |
-| T | shout your own catchphrase (set on the cowboy screen); a random taunt if you haven't set one. AI riders nearby shout theirs back |
+| T | shout your own catchphrase (set on the cowboy screen); a random taunt if you haven't set one. AI riders nearby shout theirs back (and whenever they use an item) |
 | Y | random redneck taunt (voiced) |
 | M | mute / unmute all sound |
 | F11 | toggle fullscreen / windowed (starts borderless fullscreen at native res) |
@@ -127,7 +127,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - **Fart clouds:** a clump of billowing lobes that waft downwind and rise, shedding stink motes. Collision is still a simple circle.
 - **Music:** three 1925 old-time fiddle records from the Internet Archive's Great 78 Project, public domain in the US: *Cripple Creek* and *Sour Wood Mountains* (Fiddlin' Powers & Family, Edison) and *Dixie Division* (Fiddlin' John Carson and His Virginia Reelers, Okeh). Races pick one at random; the menus play Sour Wood Mountains. They're in `assets/music/`. If they're missing, the synthesized hoedown plays instead.
 - **Audio:** the sound effects are synthesized in code at startup, so there are no sound files to license. That covers the fallback music (an arranged hoedown: banjo intro, the A tune, a minor-ish B part, a stomp-and-clap breakdown, then the A tune a step up with a fiddle harmony; banjo rolls, walking bass, kick/snare/washboard and guitar strums), farts, gunshots, explosions, whip cracks, whinnies, hoofbeats timed to the gallop (different on dirt, grass and planks), snorts, body bumps, the T-Rex roar, the train's whistle and chuffing, flies, bear-trap snaps, munching, drift screeches, the buffalo moo, the lap bell and the crowd cheer.
-- **Announcer, taunts and rivals:** AI-generated voices, recorded once with OpenAI text-to-speech and stored in `assets/voice/`. The game never contacts OpenAI. The announcer has his own voice. Players' own catchphrases use the Windows robot voice. OpenAI asks that players are told the voices are AI-generated, so say so on the Steam page.
+- **Announcer, taunts and rivals:** AI-generated voices, recorded once with OpenAI text-to-speech and stored in `assets/voice/`. The game never contacts OpenAI. The announcer has his own voice, and on the title screen he explains what the game is about. All of them have a twang. Players' own catchphrases use the Windows robot voice. OpenAI asks that players are told the voices are AI-generated, so say so on the Steam page.
 - **Seahorse breed:** "Seahorse" by **Poly by Google** (CC-BY 3.0, via poly.pizza), in `assets/models/seahorse.glb`. It isn't rigged, so it pogo-hops on its tail, squashing and stretching and leaning into the run.
 - **Sense of speed:** at speed the camera drops low, hangs back and leans into turns, and the FOV kicks out on boosts. Wind lines whip past the camera, the edge vignette tightens (orange on boosts, blue in a slipstream), motion blur opens up, a rushing-wind loop rises in pitch, and flags line both edges of the dirt for parallax. Passing ~160 mph sets off a **sonic boom**: a vapour ring, a bang and a white flash. **Slipstream:** tuck in behind a rival for about a second to get a draft boost.
 - **Animals:** rigged and animated **Horse**, **Donkey**, **Stag** (also the Moose, bigger and darker), **Bull** (used for the Cape Buffalo, recoloured near-black), **Cow**, **Alpaca**, **Shiba Inu**, **T-Rex**, **Velociraptor** and **Triceratops** models by **Quaternius** (Ultimate Animated Animal Pack), from poly.pizza, released as CC0 / public domain. They're in `assets/models/`. Horse breeds recolour the horse model, and the animal gallops, walks, kicks and plays its death animation when it falls. If the models are missing, the old procedural horse is used.
@@ -156,7 +156,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - `HORSE_LOWPOLY=1`: skip the load-time mesh smoothing (original low-poly look).
 - `HORSE_MAP=<n>`: start on map n (5 = Cloud Nine). `HORSE_MODE=race|elim|dm`: force the race mode.
 - `HORSE_FORM=<n>`: give your horse transformation n (1 buffalo, 2 rhino, 3 T-rex, 4 moose, 5 steam train).
-- `HORSE_PROPCAM=1`: the camera tours the countryside props instead of following you.
+- `HORSE_PROPCAM=1`: the camera tours the countryside props instead of following you. `HORSE_PROPCAM=bigfoot` films Bigfoot instead (use it with `HORSE_MODE=elim`).
 
 ## Tools
 
