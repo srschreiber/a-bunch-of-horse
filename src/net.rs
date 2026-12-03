@@ -102,6 +102,8 @@ pub struct Net {
     pub my_presses: [u8; 7],
     pub outgoing_input: Option<NetInput>,
     pub incoming_snapshot: Option<Snapshot>,
+    /// Client: the latest UFO cow deliveries from the host, for the visuals.
+    pub ufo_snap: Option<Vec<(u32, [f32; 3], Option<[f32; 3]>, f32)>>,
     client_race_over: Option<Vec<Standing>>,
     send_ready: Option<(Breed, HorseStats)>,
     pub waiting: bool,

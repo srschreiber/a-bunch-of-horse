@@ -92,6 +92,8 @@ pub struct Sounds {
     thud: Handle<AudioSource>,
     music_race: Handle<AudioSource>,
     music_menu: Handle<AudioSource>,
+    /// Public-domain 1925 fiddle records (assets/music). Races pick one at random.
+    records: Vec<Handle<AudioSource>>,
     voice: HashMap<&'static str, Handle<AudioSource>>,
     taunts: Vec<Handle<AudioSource>>,
 }
@@ -104,6 +106,11 @@ macro_rules! voice {
 
 impl FromWorld for Sounds {
     fn from_world(world: &mut World) -> Self {
+        // the music records stream from assets/music (loaded before the synthesized sounds borrow the store)
+        let records: Vec<Handle<AudioSource>> = {
+            let server = world.resource::<AssetServer>();
+            ["music/cripple_creek.mp3", "music/sour_wood_mountains.mp3", "music/dixie_division.mp3"].iter().map(|p| server.load(*p)).collect()
+        };
         let mut a = world.resource_mut::<Assets<AudioSource>>();
         let mut add = |s: Vec<f32>| a.add(AudioSource { bytes: Arc::from(wav(&s).into_boxed_slice()) });
         let farts = (0..4).map(|i| add(fart(0.55 + 0.2 * i as f32, 70.0 + 18.0 * i as f32, i))).collect();
@@ -187,6 +194,7 @@ impl FromWorld for Sounds {
             thud,
             music_race,
             music_menu,
+            records,
             voice,
             taunts,
         }
@@ -265,9 +273,18 @@ fn music(
     for e in &playing {
         commands.entity(e).despawn();
     }
+    // the old 78s if they're there (a random one each race; Sour Wood Mountains in the menus),
+    // otherwise the synthesized hoedown
+    let track = if sounds.records.is_empty() {
+        if is_race { sounds.music_race.clone() } else { sounds.music_menu.clone() }
+    } else if is_race {
+        rnd(&sounds.records)
+    } else {
+        sounds.records[1.min(sounds.records.len() - 1)].clone()
+    };
     commands.spawn((
-        AudioPlayer::new(if is_race { sounds.music_race.clone() } else { sounds.music_menu.clone() }),
-        PlaybackSettings { mode: PlaybackMode::Loop, volume: Volume::Linear(if is_race { 0.32 } else { 0.4 }), ..default() },
+        AudioPlayer::new(track),
+        PlaybackSettings { mode: PlaybackMode::Loop, volume: Volume::Linear(if is_race { 0.45 } else { 0.5 }), ..default() },
         MusicPlayer,
     ));
 }

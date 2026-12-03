@@ -56,6 +56,7 @@ impl Plugin for RacePlugin {
                     flies_and_poop,
                     score_points,
                     eliminator_tick,
+                    spook_fear,
                 )
                     .chain()
                     .in_set(RaceSet::Sim)
@@ -79,7 +80,8 @@ impl Plugin for RacePlugin {
             )
             .add_systems(Update, (host_apply_inputs, client_send_input, client_apply_snapshot, crate::items::client_items).chain().in_set(RaceSet::Net))
             .add_systems(Update, (bounce_spectators, animate_pickups, animate_hurdles).run_if(in_state(GameState::Race)))
-            .add_systems(Update, grab_cursor);
+            .add_systems(Update, grab_cursor)
+            .add_systems(Update, hide_eliminated.run_if(in_state(GameState::Race)));
     }
 }
 
@@ -383,6 +385,14 @@ pub struct Horse {
     pub item2: Option<Item>,
     /// Deathmatch: when this rider was knocked out of the match for good.
     pub eliminated: Option<f32>,
+    /// Eliminator: picked as last place; Bigfoot is on the way.
+    pub doomed: bool,
+    /// Sideways slide from being bumped (m/s), bleeding off quickly.
+    pub shove: Vec2,
+    /// Who bumped us last, and for how much longer it counts: if we crash into something while
+    /// this is running, the crash scores for them (a bump on its own scores nothing).
+    pub bumped_by: Option<Entity>,
+    pub bumped_t: f32,
     pub buffalo_t: f32,
     pub buffalo_cd: f32,
     pub kick_cd: f32,
@@ -428,6 +438,8 @@ pub struct Horse {
     pub deck: f32,
     /// Firecracker panic: the horse ignores the rider and swerves about.
     pub panic_t: f32,
+    /// Nerves: tumbleweeds and snakes wind the horse up; at 1 it goes haywire (panic).
+    pub fear: f32,
     /// Pegasus Wings item: seconds of flight left.
     pub wings_t: f32,
     /// Where the gun points, relative to the horse's heading (the mouse swings it).
@@ -818,6 +830,8 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
         st.buffalo_recharge = 45.0;
         // Rivals buy transformations too: most have the buffalo, some get wings later in the season.
         st.form = if rng.gen_bool(0.85) { rng.gen_range(FORM_BUFFALO..=FORM_MOOSE) } else { FORM_NONE };
+        // some rivals bring a lance later in the season
+        st.joust = if race_index >= 2 && rng.gen_bool(0.3) { rng.gen_range(1..=(race_index as u8).min(5)) } else { 0 };
         st.ai_skill = skills[ai_k % skills.len()];
         // the two sharpest riders in every field have names
         st.kick_recharge = if rng.gen_bool(0.5) { 24.0 } else { 0.0 };
@@ -987,6 +1001,10 @@ fn setup_race(
                     item: None,
                     item2: None,
                     eliminated: None,
+                    doomed: false,
+                    shove: Vec2::ZERO,
+                    bumped_by: None,
+                    bumped_t: 0.0,
                     buffalo_t: 0.0,
                     buffalo_cd: if r.human { 8.0 } else { rng.gen_range(12.0..30.0) },
                     kick_cd: 5.0,
@@ -1018,6 +1036,7 @@ fn setup_race(
                     launch_base: 0.0,
                     deck: 0.0,
                     panic_t: 0.0,
+                    fear: 0.0,
                     wings_t: 0.0,
                     aim: 0.0,
                     lock: None,
@@ -1381,11 +1400,16 @@ pub const POINTS_PER_DOLLAR: u32 = 5;
 
 impl Horse {
     /// Remember who's hurting us, so the damage that follows scores for them.
+    #[track_caller]
     pub(crate) fn tag_hit(&mut self, by: Option<Entity>) {
+        let from = std::panic::Location::caller();
         if by.is_some() {
             // a new hit (not the same attacker still burning you) earns a flat bonus on top of damage
             if self.hit_by_t <= 0.0 || self.hit_by != by {
                 self.fresh_hit = true;
+                if auto_log() {
+                    println!("[horse] hit: {} place={} src={}:{}", self.name, self.place, from.file(), from.line());
+                }
             }
             self.hit_by = by;
             self.hit_by_t = 1.0;
@@ -1480,8 +1504,58 @@ pub(crate) fn eliminate(h: &mut Horse, race: &mut RaceState, callout: &mut Callo
     feed.push(format!("{} is OUT", h.name));
 }
 
+/// Spooks: near a tumbleweed or a rattlesnake the horse's nerves wind up (faster if you're yanking
+/// the reins, slower with Blinders). Full nerves: it goes haywire for a couple of seconds.
+fn spook_fear(time: Res<Time>, race: Res<RaceState>, track: Res<Track>, mut callout: ResMut<Callout>, mut q: Query<&mut Horse>) {
+    let dt = time.delta_secs().min(0.05);
+    if !race.started || race.cloud {
+        return;
+    }
+    let spooks = crate::props::spook_spots(&track, race.time);
+    for mut h in &mut q {
+        if h.fall_t > 0.0 || h.eliminated.is_some() || h.flying() || h.air() > 2.0 {
+            h.fear = (h.fear - dt * 0.3).max(0.0);
+            continue;
+        }
+        let f = fwd(h.heading);
+        let near = spooks.iter().any(|(p, r)| {
+            let d = *p - h.pos;
+            d.length() < *r && d.dot(f) > -2.0
+        });
+        if near {
+            let yank = if h.ctl.steer.abs() > 0.5 || h.drifting { 1.6 } else { 0.6 };
+            let calm = if h.human { h.stats.calm } else { h.stats.calm.max(0.3 * h.stats.ai_skill) };
+            h.fear += dt * 0.9 * yank * (1.0 - calm.min(0.75));
+            // a nervous horse shies sideways a little
+            if h.fear > 0.4 {
+                let side = Vec2::new(-f.y, f.x) * if (race.time * 3.0 + h.roster_idx as f32).sin() > 0.0 { 1.0 } else { -1.0 };
+                h.shove += side * dt * 6.0;
+            }
+        } else {
+            h.fear = (h.fear - dt * 0.25).max(0.0);
+        }
+        if h.fear >= 1.0 && h.panic_t <= 0.0 {
+            h.fear = 0.35;
+            h.panic_t = 2.0;
+            h.panic_swerve = (0.0, 1.0);
+            if h.human {
+                callout.say_to(h.slot, pick(&["SPOOKED", "it saw a tumbleweed. it's over.", "horse has left the conversation"]), RED, 1.4);
+            }
+        }
+    }
+}
+
+/// Eliminated riders lie there a moment, then vanish (no bodies littering the track all race).
+fn hide_eliminated(race: Res<RaceState>, mut q: Query<(&Horse, &mut Visibility)>) {
+    for (h, mut v) in &mut q {
+        if h.eliminated.is_some_and(|t| race.time - t > 1.6) && *v != Visibility::Hidden {
+            *v = Visibility::Hidden;
+        }
+    }
+}
+
 /// Eliminator: every ELIM_EVERY seconds, whoever is last among the riders still racing is out.
-fn eliminator_tick(time: Res<Time>, mut race: ResMut<RaceState>, mut callout: ResMut<Callout>, mut feed: ResMut<Feed>, mut q: Query<&mut Horse>) {
+fn eliminator_tick(time: Res<Time>, mut commands: Commands, mut race: ResMut<RaceState>, mut callout: ResMut<Callout>, mut feed: ResMut<Feed>, mut q: Query<(Entity, &mut Horse)>) {
     if !race.eliminator || !race.started || race.finish_timer.is_some() {
         return;
     }
@@ -1490,16 +1564,23 @@ fn eliminator_tick(time: Res<Time>, mut race: ResMut<RaceState>, mut callout: Re
         return;
     }
     race.elim_t = ELIM_EVERY;
-    let racing = q.iter().filter(|h| h.eliminated.is_none() && h.finished.is_none()).count();
+    let racing = q.iter().filter(|(_, h)| h.eliminated.is_none() && h.finished.is_none() && !h.doomed).count();
     if racing < 2 {
         return;
     }
-    if let Some(mut h) = q.iter_mut().filter(|h| h.eliminated.is_none() && h.finished.is_none()).min_by(|a, b| a.progress.total_cmp(&b.progress)) {
-        let h = &mut *h;
+    // last place doesn't just vanish: Bigfoot comes out of the woods for them
+    if let Some((e, mut h)) = q.iter_mut().filter(|(_, h)| h.eliminated.is_none() && h.finished.is_none() && !h.doomed).min_by(|a, b| a.1.progress.total_cmp(&b.1.progress)) {
+        h.doomed = true;
         if auto_log() {
-            println!("[horse] eliminated: {} at {:.0}s", h.name, race.time);
+            println!("[horse] eliminated: {} at {:.0}s (bigfoot dispatched)", h.name, race.time);
         }
-        eliminate(h, &mut race, &mut callout, &mut feed);
+        if h.human {
+            callout.say_to(h.slot, "LAST PLACE. something large is running at you from the trees.", RED, 3.0);
+        }
+        feed.push(format!("{} is last. BIGFOOT has been released.", h.name));
+        let f = fwd(h.heading);
+        let side = Vec2::new(-f.y, f.x) * if rand::thread_rng().gen_bool(0.5) { 1.0 } else { -1.0 };
+        crate::props::send_bigfoot(&mut commands, e, h.pos - f * 50.0 + side * 45.0);
     }
 }
 
@@ -1837,7 +1918,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             && h.gun_cd <= 0.0
             // AI riders wait for the lock-on circle to close too (sharp ones don't wait for long: see lock_time)
             && (h.lock_k >= 1.0 || h.stats.weapon == 2)
-            && rng.gen::<f32>() < dt * if race.deathmatch { 4.0 } else { 0.6 }
+            && rng.gen::<f32>() < dt * if race.deathmatch { 4.0 } else { 0.25 }
             && others.iter().any(|(p, down)| {
                 let d = *p - h.pos;
                 let (lo, hi, cone) = match h.stats.weapon {
@@ -1850,6 +1931,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         c.kick = !opening
             && h.stats.kick_recharge > 0.0
             && h.kick_cd <= 0.0
+            && rng.gen::<f32>() < dt * if race.deathmatch { 3.0 } else { 0.5 }
             && progs.iter().any(|&o| {
                 let g = h.progress - o;
                 g > 1.0 && g < 9.0
@@ -1988,6 +2070,7 @@ fn horse_physics(
             &mut h.launch_t,
             &mut h.panic_t,
             &mut h.wings_t,
+            &mut h.bumped_t,
         ] {
             *t = (*t - dt).max(0.0);
         }
@@ -2230,6 +2313,10 @@ fn horse_physics(
             bonus += 30.0;
         }
         cap += BOOST_SOFT * bonus / (BOOST_SOFT + bonus);
+        // tucked into a slipstream: less air to push (the burst comes after ~1 s, see items.rs)
+        if h.draft_t > 0.15 {
+            cap *= 1.07;
+        }
         if h.health < st.max_health * 0.25 {
             cap *= 0.9;
         }
@@ -2351,6 +2438,10 @@ fn horse_physics(
         h.move_h = h.heading - slip;
         let f = fwd(h.move_h);
         h.pos += f * h.speed * dt;
+        // being bumped: slide sideways, bleeding it off
+        let sh = h.shove;
+        h.pos += sh * dt;
+        h.shove *= (-3.5 * dt).exp();
 
         // ---- track (main loop or a shortcut)
         let mut contact: Option<(f32, f32, Vec2, Vec2)> = None; // (lat, lim, normal, tangent) of the path we're on
@@ -2728,18 +2819,51 @@ fn horse_collisions(
     while let Some([(ea, mut a), (eb, mut b)]) = combos.fetch_next() {
         // a pegasus flies over the pack: it can't bump or plow anyone, and nobody can touch it
         // (and horses up on the sky road don't bump the ones underneath it)
-        if a.fall_t > 0.0 || b.fall_t > 0.0 || a.flying() || b.flying() || (a.air() - b.air()).abs() > 2.5 {
+        // (on Cloud Nine everyone flies, so flyers bump each other there)
+        if a.fall_t > 0.0 || b.fall_t > 0.0 || ((a.flying() || b.flying()) && !race.cloud) || (a.air() - b.air()).abs() > 2.5 {
             continue;
         }
-        let ra = 1.0 * a.stats.scale * if a.plowing() || a.lep_t > 0.0 { 1.6 } else { 1.0 };
-        let rb = 1.0 * b.stats.scale * if b.plowing() || b.lep_t > 0.0 { 1.6 } else { 1.0 };
-        let d = b.pos - a.pos;
-        let dist = d.length();
-        if dist >= ra + rb || dist < 1e-4 {
-            continue;
+        // Each horse is two circles, chest and rump, so a long horse is solid along its whole body.
+        let ra = 0.8 * a.stats.scale * if a.plowing() || a.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let rb = 0.8 * b.stats.scale * if b.plowing() || b.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let (fa, fb) = (fwd(a.heading) * 0.95 * a.stats.scale, fwd(b.heading) * 0.95 * b.stats.scale);
+        let mut best: Option<(Vec2, f32)> = None;
+        for ca in [a.pos + fa, a.pos - fa] {
+            for cb in [b.pos + fb, b.pos - fb] {
+                let d = cb - ca;
+                let dist = d.length();
+                let ov = ra + rb - dist;
+                if ov > 0.0 && dist > 1e-4 && best.map_or(true, |(_, o)| ov > o) {
+                    best = Some((d / dist, ov));
+                }
+            }
         }
-        let nrm = d / dist;
-        let overlap = ra + rb - dist;
+        let Some((nrm, overlap)) = best else { continue };
+        // Bump: an impulse from how fast you're closing on them, shared by weight. Hit a slow horse
+        // at speed and it gets sent sideways (onto the grass, into a sign) and hurt; same speed, a nudge.
+        let va = fwd(a.move_h) * a.speed + a.shove;
+        let vb = fwd(b.move_h) * b.speed + b.shove;
+        let closing = (va - vb).dot(nrm);
+        if closing > 0.5 && (a.hit_cd <= 0.0 || b.hit_cd <= 0.0) {
+            let (ma_, mb_) = (a.weight() * a.stats.scale, b.weight() * b.stats.scale);
+            // a jousting pole makes your side of the bump count for more
+            let j = closing * 1.25;
+            let (ka, kb) = (1.0 + 0.3 * a.stats.joust as f32, 1.0 + 0.3 * b.stats.joust as f32);
+            b.shove += nrm * j * ka * ma_ / (ma_ + mb_);
+            a.shove -= nrm * j * kb * mb_ / (ma_ + mb_);
+            // the one shoved harder (the lighter one, or whoever got rammed) remembers who did it: a bump
+            // itself does no damage and scores nothing, but run them into a sign and that crash is yours
+            let a_hurt = mb_ > ma_;
+            let (hitter_e, victim) = if a_hurt { (eb, &mut a) } else { (ea, &mut b) };
+            if j > 6.0 {
+                victim.bumped_by = Some(hitter_e);
+                victim.bumped_t = 2.5;
+                if victim.human && j > 12.0 {
+                    shake.add(victim.slot, 0.5);
+                    callout.say_to(victim.slot, pick(&["SHOVED", "rubbin's racin'", "that was a bump. that was intentional."]), RED, 0.9);
+                }
+            }
+        }
         let (ab, bb) = (a.plowing() || a.lep_t > 0.0, b.plowing() || b.lep_t > 0.0);
         if ab != bb {
             let (plow, victim, pe) = if ab { (&mut a, &mut b, ea) } else { (&mut b, &mut a, eb) };
@@ -2767,14 +2891,25 @@ fn horse_collisions(
             }
             continue;
         }
-        a.pos -= nrm * overlap * 0.5;
-        b.pos += nrm * overlap * 0.5;
+        // trade paint: shove apart, nudge headings away from each other, swap a little speed; whoever
+        // ran into the other from behind loses a bit more
+        a.pos -= nrm * overlap * 0.55;
+        b.pos += nrm * overlap * 0.55;
         let avg = (a.speed + b.speed) * 0.5;
-        a.speed = a.speed * 0.9 + avg * 0.1;
-        b.speed = b.speed * 0.9 + avg * 0.1;
-        if overlap > 0.2 {
-            shake.add(a.slot, 0.15);
-            shake.add(b.slot, 0.15);
+        a.speed = a.speed * 0.85 + avg * 0.15;
+        b.speed = b.speed * 0.85 + avg * 0.15;
+        let rear_a = (b.pos - a.pos).dot(fwd(a.heading)) > 0.5; // a is behind b
+        if rear_a {
+            a.speed *= 0.97;
+        } else {
+            b.speed *= 0.97;
+        }
+        let push = (overlap * 0.6).min(0.12);
+        a.heading -= push * nrm.perp_dot(fwd(a.heading)).signum() * 0.5;
+        b.heading += push * nrm.perp_dot(fwd(b.heading)).signum() * 0.5;
+        if overlap > 0.15 {
+            shake.add(a.slot, 0.25);
+            shake.add(b.slot, 0.25);
         }
     }
 }
@@ -3138,6 +3273,11 @@ fn guns(
             h.tag_hit(Some(b.owner));
             h.health -= if buff { b.dmg * 0.4 } else { b.dmg } * h.stats.armor[0];
             h.speed *= 0.7;
+            // the hit shoves the horse along the bullet's path: a square side-on hit knocks it
+            // sideways hard, a shot up the tail barely moves it
+            let dir = Vec2::new(b.vel.x, b.vel.z).normalize_or_zero();
+            let side = dir.dot(Vec2::new(-h.heading.cos(), h.heading.sin())).abs();
+            h.shove += dir * (3.0 + 11.0 * side) * if buff { 0.4 } else { 1.0 };
             h.trap_t = h.trap_t.max(0.35);
             debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 2.5), 10, 7.0);
             if h.human {
@@ -3481,6 +3621,7 @@ fn sync_anim(time: Res<Time>, mut q: Query<(&Horse, &mut Transform, &mut HorseAn
         let bf = if h.plowing() { 1.0 } else { 0.0 };
         a.buffalo += (bf - a.buffalo) * k(8.0);
         a.form = h.stats.form;
+        a.lance = h.stats.joust;
         let wf = if h.flying() { 1.0 } else { 0.0 };
         a.wings += (wf - a.wings) * k(5.0);
         a.kick = h.kick_anim;
@@ -3730,7 +3871,8 @@ fn camera_follow(
     let d = if grabbed { motion.delta } else { Vec2::ZERO };
     if d.length_squared() > 0.01 {
         look.0 = (look.0 - d.x * 0.004).clamp(-2.6, 2.6);
-        look.1 = (look.1 - d.y * 0.004).clamp(-0.5, 0.9);
+        // mouse up lowers the camera, mouse down raises it
+        look.1 = (look.1 + d.y * 0.004).clamp(-0.5, 0.9);
         look.2 = 0.0;
     } else {
         look.2 += dt;
@@ -3931,6 +4073,28 @@ pub struct NetInput {
     pub drift: bool,
     /// Edge-triggered buttons as wrapping counters (spur, item, buffalo, kick, reset, shoot, jump), so a dropped packet can't eat a press.
     pub presses: [u8; 7],
+    /// Where the gun points (mouse look), relative to the horse.
+    #[serde(default)]
+    pub aim: f32,
+}
+
+/// Newer per-horse state: flight, launches and decks, panic, lock-on, eliminations, the saddle bag,
+/// and anything the host can change about a horse mid-race (weapon from a crate).
+#[derive(Serialize, Deserialize, Clone, Copy, Default, Debug)]
+pub struct HorseSnapExtra {
+    pub wings_t: f32,
+    pub launch: [f32; 4],
+    pub deck: f32,
+    pub panic_t: f32,
+    pub fear: f32,
+    pub lock_k: f32,
+    pub aim: f32,
+    pub eliminated: Option<f32>,
+    pub doomed: bool,
+    pub item2: u8,
+    pub weapon: u8,
+    pub form: u8,
+    pub on: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -3956,6 +4120,8 @@ pub struct HorseSnap {
     pub falls: u16,
     pub human: bool,
     pub score: u32,
+    #[serde(default)]
+    pub x: HorseSnapExtra,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -3976,6 +4142,12 @@ pub struct Snapshot {
     pub shake: [f32; 8],
     /// Live item things (tornadoes, bulls, pigeons, fire, bales, ropes).
     pub items: Vec<crate::items::ItemSnap>,
+    /// Eliminator countdown.
+    #[serde(default)]
+    pub elim_t: f32,
+    /// UFO cow deliveries: (id, saucer position, cow position if dropped, seconds since the cow landed).
+    #[serde(default)]
+    pub ufos: Vec<(u32, [f32; 3], Option<[f32; 3]>, f32)>,
 }
 
 fn item_code(i: Option<Item>) -> u8 {
@@ -4075,6 +4247,21 @@ impl Horse {
             falls: self.falls as u16,
             human: self.human,
             score: self.score,
+            x: HorseSnapExtra {
+                wings_t: self.wings_t,
+                launch: [self.launch_t, self.launch_dur, self.launch_peak, self.launch_base],
+                deck: self.deck,
+                panic_t: self.panic_t,
+                fear: self.fear,
+                lock_k: self.lock_k,
+                aim: self.aim,
+                eliminated: self.eliminated,
+                doomed: self.doomed,
+                item2: item_code(self.item2),
+                weapon: self.stats.weapon,
+                form: self.stats.form,
+                on: self.on.map(|b| b as u8),
+            },
         }
     }
 
@@ -4133,6 +4320,22 @@ impl Horse {
         self.falls = s.falls as u32;
         self.human = s.human;
         self.score = s.score;
+        let x = s.x;
+        self.wings_t = x.wings_t;
+        [self.launch_t, self.launch_dur, self.launch_peak, self.launch_base] = x.launch;
+        self.deck = x.deck;
+        self.panic_t = x.panic_t;
+        self.fear = x.fear;
+        self.lock_k = x.lock_k;
+        if !self.is_player {
+            self.aim = x.aim;
+        }
+        self.eliminated = x.eliminated;
+        self.doomed = x.doomed;
+        self.item2 = item_from(x.item2);
+        self.stats.weapon = x.weapon;
+        self.stats.form = x.form;
+        self.on = x.on.map(|b| b as usize);
     }
 }
 
@@ -4152,6 +4355,7 @@ pub fn host_snapshot(
     mut shake: ResMut<CamShake>,
     mut timer: Local<f32>,
     item_ents: Query<&crate::items::ItemEnt>,
+    ufos: Query<&crate::items::UfoStrike>,
 ) {
     if !net.is_host() {
         return;
@@ -4190,6 +4394,8 @@ pub fn host_snapshot(
         cows_down: cows.iter().filter(|c| c.down).fold(0u8, |m, c| m | (1 << c.index.min(7))),
         shake: shake.2,
         items: item_ents.iter().map(|i| i.snap()).collect(),
+        elim_t: race.elim_t,
+        ufos: ufos.iter().map(|u| u.snap()).collect(),
     });
     shake.2 = [0.0; 8];
 }
@@ -4219,6 +4425,7 @@ pub fn host_apply_inputs(mut net: ResMut<Net>, mut horses: Query<&mut Horse>) {
             shoot: edge(5),
             jump: edge(6),
         };
+        h.aim = inp.aim.clamp(-3.0, 3.0);
         *seen = inp.presses;
     }
 }
@@ -4235,7 +4442,7 @@ pub fn client_send_input(mut net: ResMut<Net>, horses: Query<&Horse>) {
             net.my_presses[k] = net.my_presses[k].wrapping_add(1);
         }
     }
-    net.outgoing_input = Some(NetInput { throttle: c.throttle, steer: c.steer, nitrous: c.nitrous, drift: c.drift, presses: net.my_presses });
+    net.outgoing_input = Some(NetInput { throttle: c.throttle, steer: c.steer, nitrous: c.nitrous, drift: c.drift, presses: net.my_presses, aim: h.aim });
 }
 
 /// Client: dead-reckon between snapshots, then fold in the newest snapshot and spawn/despawn replicated things.
@@ -4290,8 +4497,10 @@ pub fn client_apply_snapshot(
     race.time = snap.time;
     race.countdown = snap.countdown;
     race.started = snap.started;
+    race.elim_t = snap.elim_t;
     shake.0 += snap.shake[(net.local_slot() as usize).min(7)];
     net.item_snap = Some(snap.items.clone());
+    net.ufo_snap = Some(snap.ufos.clone());
     let mut by_idx: Vec<Entity> = vec![Entity::PLACEHOLDER; snap.horses.len()];
     for (e, mut h) in &mut horses {
         let Some(s) = snap.horses.get(h.roster_idx) else { continue };

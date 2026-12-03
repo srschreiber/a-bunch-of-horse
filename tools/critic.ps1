@@ -113,3 +113,21 @@ $seg | Group-Object Kind | ForEach-Object {
 
 "`n-- Terrain (per track built) --"
 $lines | Where-Object { $_ -match 'trackcheck' } | Select-Object -Unique
+
+# The fun check: mostly racing, skill matters, the odd ambush, not getting hit non-stop.
+"`n-- Fun check --"
+$hitLines = @($lines | Where-Object { $_ -match '\[horse\] hit: (.+) place=(\d+)' })
+$hits = foreach ($l in $hitLines) { if ($l -match '\[horse\] hit: (.+) place=(\d+)') { [pscustomobject]@{ Name = $matches[1]; Place = [int]$matches[2] } } }
+$youHits = @($hits | Where-Object Name -eq 'YOU').Count / $nRaces
+$allHits = @($hits).Count / $nRaces / [math]::Max(1, $maxPlace)
+$midHits = @($hits | Where-Object { $_.Place -ge 6 }).Count / $nRaces / [math]::Max(1, $maxPlace - 5)
+$youFalls = ($res | Where-Object Player | Measure-Object Falls -Average).Average
+"hits taken per race: you {0:N1}   average rider {1:N1}   mid/back-pack rider (6th+) {2:N1}" -f $youHits, $allHits, $midHits
+$corr = 0; if ($ai.Count -gt 3) { $corr = $cov / [math]::Sqrt($vx * $vy + 1e-9) }
+$checks = @(
+    @{ Name = 'skill decides (corr <= -0.4)'; Ok = $corr -le -0.4; Val = '{0:N2}' -f $corr },
+    @{ Name = 'you get hit now and then, not non-stop (<= 6 hits/race)'; Ok = $youHits -le 6; Val = '{0:N1}' -f $youHits },
+    @{ Name = 'mid-pack riders not pummelled (<= 5 hits/race)'; Ok = $midHits -le 5; Val = '{0:N1}' -f $midHits },
+    @{ Name = 'you mostly stay up (<= 1.5 falls/race)'; Ok = $youFalls -le 1.5; Val = '{0:N2}' -f $youFalls }
+)
+foreach ($c in $checks) { "{0,-4} {1,-58} {2}" -f $(if ($c.Ok) { 'OK' } else { 'FIX' }), $c.Name, $c.Val }

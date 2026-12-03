@@ -42,6 +42,8 @@ struct Shadow;
 enum BarFill {
     Health,
     Energy,
+    /// Nerves: fills up near tumbleweeds and snakes; full = the horse goes haywire.
+    Fear,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -301,6 +303,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
                         for (label, kind, col_a, col_b) in [
                             ("HEALTH", BarFill::Health, Color::srgb(0.95, 0.22, 0.2), Color::srgb(1.0, 0.45, 0.35)),
                             ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.5, 0.08), Color::srgb(1.0, 0.75, 0.35)),
+                            ("NERVES", BarFill::Fear, Color::srgb(0.55, 0.35, 0.9), Color::srgb(0.85, 0.55, 1.0)),
                         ] {
                             col.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }).with_children(|r| {
                                 r.spawn((tx(d, label, 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)), Node { width: Val::Px(104.0), ..default() }));
@@ -578,6 +581,7 @@ fn update_hud(
         let f = match kind {
             BarFill::Health => h.health / st.max_health,
             BarFill::Energy => h.energy / st.max_energy,
+            BarFill::Fear => h.fear.clamp(0.0, 1.0),
         };
         node.width = Val::Percent((f * 100.0).clamp(0.0, 100.0));
     }
@@ -819,7 +823,7 @@ fn minimap(
         return;
     }
     for (dot, mut node, mut bg, mut bc, mut z) in &mut dots {
-        let Ok((_, h)) = horses.get(dot.0) else {
+        let Ok((_, h)) = horses.get(dot.0).map(|x| x).ok().filter(|(_, h)| h.eliminated.is_none()).ok_or(()) else {
             node.display = Display::None;
             continue;
         };

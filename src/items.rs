@@ -27,7 +27,9 @@ pub struct ItemsPlugin;
 
 impl Plugin for ItemsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ItemUses>().add_systems(Startup, init_item_mats).add_systems(Update, ufo_strikes.run_if(in_state(GameState::Race)));
+        app.init_resource::<ItemUses>()
+            .add_systems(Startup, init_item_mats)
+            .add_systems(Update, (ufo_strikes.run_if(crate::race::is_authority), client_ufos).run_if(in_state(GameState::Race)));
     }
 }
 
@@ -239,8 +241,8 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Haybale, 16.0),
             (Item::GoldenCarrot, 14.0),
             (Item::BearTrap, 12.0),
-            (Item::PoopBomb, 6.0),
-            (Item::Lasso, 6.0),
+            (Item::PoopBomb, 3.0),
+            (Item::Lasso, 5.0),
             (Item::Firecracker, 4.0),
             (Item::Ram, 2.0),
         ],
@@ -248,11 +250,11 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::WhoopieCushion, 12.0),
             (Item::GoldenCarrot, 13.0),
             (Item::BeanCan, 10.0),
-            (Item::GhostPepper(3), 11.0),
-            (Item::Pegasus, 9.0),
+            (Item::GhostPepper(3), 6.0),
+            (Item::Pegasus, 10.0),
             (Item::Moonshine, 8.0),
             (Item::Lasso, 8.0),
-            (Item::PoopBomb, 8.0),
+            (Item::PoopBomb, 4.0),
             (Item::Firecracker, 6.0),
             (Item::Tornado, 5.0),
             (Item::Haybale, 6.0),
@@ -260,8 +262,8 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Ram, 4.0),
         ],
         _ => &[
-            (Item::GhostPepper(3), 15.0),
-            (Item::Pegasus, 14.0),
+            (Item::GhostPepper(3), 8.0),
+            (Item::Pegasus, 16.0),
             (Item::Moonshine, 12.0),
             (Item::GoldenCarrot, 11.0),
             (Item::Lasso, 8.0),
@@ -532,7 +534,8 @@ pub fn apply_item_uses(
                 let tgt = who.iter().filter(|w| w.e != e && !w.down).min_by_key(|w| w.place).map(|w| (w.e, w.name.clone(), w.pos));
                 let Some((te, tname, tpos)) = tgt else { continue };
                 let start = gv3(me.pos - f * 30.0, 35.0);
-                spawn_ufo(&mut commands, &ma, &im, UfoStrike { owner: e, owner_name: my_name.clone(), target: te, t: 0.0, pos: start, aim: tpos, cow: None, cow_y: 0.0, cow_v: 0.0, landed: -1.0 });
+                let id = race.alloc_id();
+                spawn_ufo(&mut commands, &ma, &im, UfoStrike { id, owner: e, owner_name: my_name.clone(), target: te, t: 0.0, pos: start, aim: tpos, cow: None, cow_y: 0.0, cow_v: 0.0, landed: -1.0 });
                 feed.push(format!("{my_name} called in a UFO. it is carrying a cow. it is coming for {tname}"));
                 if human {
                     callout.say_to(slot, format!("UFO INBOUND: one (1) cow for {}", tname.to_uppercase()), GOLD, 1.8);
@@ -553,9 +556,9 @@ pub fn apply_item_uses(
                     }
                     n += 1;
                     oh.panic_t = PANIC_TIME;
+                    oh.fear = 0.9;
                     oh.panic_swerve = (0.0, if rng.gen_bool(0.5) { 1.0 } else { -1.0 });
                     oh.nitrous_on = false;
-                    oh.tag_hit(Some(e));
                     if oh.human {
                         shake.add(oh.slot, 1.2);
                         callout.say_to(oh.slot, format!("BANG!! {my_name}'s FIRECRACKER: your horse has PANICKED"), RED, 2.0);
@@ -693,7 +696,7 @@ pub fn item_sim(
             && bodies.iter().any(|(oe, p, sp)| {
                 let rel = *p - h.pos;
                 let ahead = rel.dot(f);
-                *oe != e && *sp > 15.0 && ahead > 3.0 && ahead < 16.0 && rel.dot(n).abs() < 2.0
+                *oe != e && *sp > 15.0 && ahead > 3.0 && ahead < 22.0 && rel.dot(n).abs() < 3.0
             });
         if drafting {
             h.draft_t += dt;
@@ -1260,6 +1263,7 @@ pub fn client_items(
 /// A saucer that chases the leader, then drops a gigantic cow on them (guided all the way down).
 #[derive(Component)]
 pub struct UfoStrike {
+    id: u32,
     owner: Entity,
     owner_name: String,
     target: Entity,
@@ -1283,9 +1287,30 @@ const UFO_ARRIVE: f32 = 2.4;
 const COW_SCALE: f32 = 3.6;
 const SQUASH_R: f32 = 8.5;
 
+impl UfoStrike {
+    /// For the network snapshot: id, saucer position, falling cow, time since it landed.
+    pub fn snap(&self) -> (u32, [f32; 3], Option<[f32; 3]>, f32) {
+        let cow = self.cow.map(|_| [self.aim.x, self.cow_y, self.aim.y]);
+        (self.id, self.pos.to_array(), cow, self.landed)
+    }
+}
+
+/// Client-side copy of a host UFO (visual only).
+#[derive(Component)]
+pub struct UfoGhost {
+    id: u32,
+    cow: Option<Entity>,
+    seen: bool,
+}
+
 fn spawn_ufo(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, s: UfoStrike) {
     let at = s.pos;
-    commands.spawn((Transform::from_translation(at), Visibility::default(), s, DespawnOnExit(GameState::Race))).with_children(|c| {
+    let e = commands.spawn((Transform::from_translation(at), Visibility::default(), s, DespawnOnExit(GameState::Race))).id();
+    ufo_body(commands, e, ma, im);
+}
+
+fn ufo_body(commands: &mut Commands, e: Entity, ma: &ModelAssets, im: &ItemMats) {
+    commands.entity(e).with_children(|c| {
         let sh = |c: &mut ChildSpawnerCommands, m: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
             c.spawn((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), t));
         };
@@ -1447,5 +1472,69 @@ fn ufo_strikes(
         }
         tr.translation = u.pos;
         tr.rotation = Quat::from_rotation_y(t * 4.0) * Quat::from_rotation_z((t * 3.0).sin() * 0.15) * Quat::from_rotation_x((t * 2.3).cos() * 0.1);
+    }
+}
+/// Client: mirror the host's UFOs (saucer, falling cow, squash) from the snapshot.
+#[allow(clippy::type_complexity)]
+fn client_ufos(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut net: ResMut<Net>,
+    ma: Res<ModelAssets>,
+    im: Res<ItemMats>,
+    mut ghosts: Query<(Entity, &mut UfoGhost, &mut Transform), Without<UfoCow>>,
+    mut cows: Query<&mut Transform, (With<UfoCow>, Without<UfoGhost>)>,
+) {
+    if !net.is_client() {
+        return;
+    }
+    let t = time.elapsed_secs();
+    let Some(list) = net.ufo_snap.take() else { return };
+    for (_, mut g, _) in &mut ghosts {
+        g.seen = false;
+    }
+    for (id, pos, cow, landed) in list {
+        let pos = Vec3::from_array(pos);
+        let found = ghosts.iter_mut().find(|(_, g, _)| g.id == id).map(|(e, _, _)| e);
+        let e = match found {
+            Some(e) => e,
+            None => {
+                let e = commands.spawn((Transform::from_translation(pos), Visibility::default(), UfoGhost { id, cow: None, seen: true }, DespawnOnExit(GameState::Race))).id();
+                ufo_body(&mut commands, e, &ma, &im);
+                continue;
+            }
+        };
+        let Ok((_, mut g, mut tr)) = ghosts.get_mut(e) else { continue };
+        g.seen = true;
+        tr.translation = pos;
+        tr.rotation = Quat::from_rotation_y(t * 4.0) * Quat::from_rotation_z((t * 3.0).sin() * 0.15);
+        if let Some(c) = cow {
+            let c = Vec3::from_array(c);
+            let ce = match g.cow {
+                Some(ce) => ce,
+                None => {
+                    let ce = spawn_cow(&mut commands, &ma, &im, c);
+                    g.cow = Some(ce);
+                    ce
+                }
+            };
+            if let Ok(mut ct) = cows.get_mut(ce) {
+                ct.translation = c.max(Vec3::new(f32::MIN, gv3(Vec2::new(c.x, c.z), 1.2 * COW_SCALE * 0.6).y, f32::MIN));
+                if landed >= 0.0 {
+                    let squash = 1.0 - 0.35 * (landed * 6.0).min(1.0);
+                    ct.scale = Vec3::new(COW_SCALE * (2.0 - squash), COW_SCALE * squash, COW_SCALE * (2.0 - squash));
+                } else {
+                    ct.rotate_y(0.08);
+                }
+            }
+        }
+    }
+    for (e, g, _) in &ghosts {
+        if !g.seen {
+            if let Some(ce) = g.cow {
+                commands.entity(ce).despawn();
+            }
+            commands.entity(e).despawn();
+        }
     }
 }

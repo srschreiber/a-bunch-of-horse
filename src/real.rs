@@ -32,11 +32,21 @@ pub enum Species {
     Seahorse,
     /// Moose form: the stag, bigger and darker, with pale antlers.
     Moose,
+    /// Quaternius dinosaurs and animals (CC0, poly.pizza): T-Rex form, and the Horse (raptor),
+    /// Tricera-Hoss, Alpaca and Good Boy (Shiba Inu) breeds.
+    TRex,
+    Raptor,
+    Triceratops,
+    Alpaca,
+    Shiba,
 }
 
-const N_SPECIES: usize = 7;
+const N_SPECIES: usize = 12;
 
-const FILES: [&str; N_SPECIES] = ["models/horse.glb", "models/donkey.glb", "models/stag.glb", "models/bull.glb", "models/cow.glb", "models/seahorse.glb", "models/stag.glb"];
+const FILES: [&str; N_SPECIES] = [
+    "models/horse.glb", "models/donkey.glb", "models/stag.glb", "models/bull.glb", "models/cow.glb", "models/seahorse.glb", "models/stag.glb",
+    "models/trex.glb", "models/raptor.glb", "models/triceratops.glb", "models/alpaca.glb", "models/shiba.glb",
+];
 /// Clip order in each animation graph.
 const CLIPS: [&str; 7] = ["Idle", "Walk", "Gallop", "Gallop_Jump", "Attack_Kick", "Death", "Eating"];
 const EATING: usize = 6;
@@ -56,6 +66,10 @@ fn species_for(b: Breed) -> Species {
         Breed::Donkey => Species::Donkey,
         Breed::Deer => Species::Stag,
         Breed::Seahorse => Species::Seahorse,
+        Breed::Raptor => Species::Raptor,
+        Breed::Triceratops => Species::Triceratops,
+        Breed::Alpaca => Species::Alpaca,
+        Breed::Shiba => Species::Shiba,
         _ => Species::Horse,
     }
 }
@@ -68,6 +82,10 @@ pub struct RealModels {
     rider_gltf: Handle<Gltf>,
     rider_scene: Handle<WorldAsset>,
     rider_graph: Option<(Handle<AnimationGraph>, AnimationNodeIndex)>,
+    /// Cowgirl: Quaternius' "Woman" (CC0, poly.pizza), same rig as the Man.
+    rider_f_gltf: Handle<Gltf>,
+    rider_f_scene: Handle<WorldAsset>,
+    rider_f_graph: Option<(Handle<AnimationGraph>, AnimationNodeIndex)>,
     torus: Handle<Mesh>,
 }
 
@@ -82,6 +100,9 @@ impl FromWorld for RealModels {
             rider_gltf: server.load(RIDER_FILE),
             rider_scene: server.load(GltfAssetLabel::Scene(0).from_asset(RIDER_FILE)),
             rider_graph: None,
+            rider_f_gltf: server.load(RIDER_F_FILE),
+            rider_f_scene: server.load(GltfAssetLabel::Scene(0).from_asset(RIDER_F_FILE)),
+            rider_f_graph: None,
             torus,
         }
     }
@@ -136,7 +157,17 @@ fn build_graphs(mut rm: ResMut<RealModels>, gltfs: Res<Assets<Gltf>>, mut graphs
         let Some(g) = gltfs.get(&rm.gltf[i]) else { continue };
         let clips: Vec<Handle<AnimationClip>> = CLIPS
             .iter()
-            .map(|n| g.named_animations.get(*n).cloned().or_else(|| g.named_animations.get(format!("AnimalArmature|{n}").as_str()).cloned()).unwrap_or_default())
+            .map(|n| {
+                    // the animal pack uses our names; the dinosaurs are "Armature|TRex_Run" etc.
+                    let alias = match *n { "Gallop" => "Run", "Gallop_Jump" => "Jump", "Attack_Kick" => "Attack", "Eating" => "Idle", other => other };
+                    g.named_animations
+                        .get(*n)
+                        .cloned()
+                        .or_else(|| g.named_animations.get(format!("AnimalArmature|{n}").as_str()).cloned())
+                        .or_else(|| (*n == "Attack_Kick").then(|| g.named_animations.get("Attack").cloned()).flatten())
+                        .or_else(|| g.named_animations.iter().find(|(k, _)| k.ends_with(&format!("_{alias}"))).map(|(_, h)| h.clone()))
+                        .unwrap_or_default()
+                })
             .collect();
         let (graph, nodes) = AnimationGraph::from_clips(clips);
         rm.graphs[i] = Some((graphs.add(graph), nodes));
@@ -146,6 +177,13 @@ fn build_graphs(mut rm: ResMut<RealModels>, gltfs: Res<Assets<Gltf>>, mut graphs
             let clip = g.named_animations.get(RIDER_CLIP).cloned().unwrap_or_default();
             let (graph, node) = AnimationGraph::from_clip(clip);
             rm.rider_graph = Some((graphs.add(graph), node));
+        }
+    }
+    if rm.rider_f_graph.is_none() {
+        if let Some(g) = gltfs.get(&rm.rider_f_gltf) {
+            let clip = g.named_animations.get(RIDER_F_CLIP).cloned().unwrap_or_default();
+            let (graph, node) = AnimationGraph::from_clip(clip);
+            rm.rider_f_graph = Some((graphs.add(graph), node));
         }
     }
 }
@@ -169,6 +207,11 @@ fn attach_real(
                 Species::Bull => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::splat(0.95)),
                 Species::Cow => Transform::from_scale(Vec3::splat(0.8)),
                 // a moose is a stag that ate the other stags
+                // the new animals, fitted so they stand about horse-sized under the rider
+                Species::Triceratops => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE * 0.38)),
+                Species::TRex => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE * 0.3)),
+                Species::Raptor => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE * 0.75)),
+                Species::Shiba => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE * 1.3)),
                 Species::Moose => Transform::from_translation(FIT_OFFSET * 1.2).with_scale(Vec3::new(FIT_SCALE * 1.15, FIT_SCALE * 1.3, FIT_SCALE * 1.2)),
                 Species::Seahorse => seahorse_fit(),
                 _ => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE)),
@@ -282,10 +325,10 @@ fn hook_players(
             }
         }
         if let Some(r) = find_up(p, &parents, &riders) {
-            let Some((graph, node)) = &rm.rider_graph else { continue };
+            let rg = if r.look.body == 1 { &rm.rider_f_graph } else { &rm.rider_graph };
+            let Some((graph, node)) = rg else { continue };
             let mut player = AnimationPlayer::default();
             player.play(*node).repeat();
-            let _ = r;
             if let Ok(mut ec) = commands.get_entity(p) {
                 ec.try_insert((AnimationGraphHandle(graph.clone()), player));
             }
@@ -352,8 +395,10 @@ fn recolor(
                     new.perceptual_roughness = 0.55;
                 }
                 "Pants" => new.base_color = l.pants_c(),
-                "Hair" => new.base_color = l.hair_c(),
-                "Socks" => new.base_color = Color::srgb(0.22, 0.13, 0.07), // riding boots
+                "Hair" | "HairBase" | "Eyebrows" => new.base_color = l.hair_c(),
+                "Socks" | "Shoes" => new.base_color = Color::srgb(0.22, 0.13, 0.07), // riding boots
+                // the cowgirl's jacket follows the shirt colour, a shade darker
+                "Jacket" | "LightJacket" => new.base_color = l.shirt_c().mix(&Color::BLACK, 0.25),
                 "Eyes" => new.perceptual_roughness = 0.15,
                 _ => {}
             }
@@ -416,6 +461,14 @@ fn recolor(
                 "Main_Light" => new.base_color = Color::srgb(0.16, 0.13, 0.11),
                 "Muzzle" => new.base_color = Color::srgb(0.05, 0.045, 0.04),
                 "Horns" => new.base_color = Color::srgb(0.42, 0.38, 0.32),
+                _ => {}
+            }
+        }
+        if body.species == Species::Raptor {
+            // a warmer, lighter brown than the model ships with (reads as an animal, not a silhouette)
+            match name.0.as_str() {
+                "Brown" => new.base_color = Color::srgb(0.5, 0.36, 0.22),
+                "LightBrown" => new.base_color = Color::srgb(0.78, 0.62, 0.42),
                 _ => {}
             }
         }
@@ -497,6 +550,8 @@ fn drive_anims(
 
 const RIDER_FILE: &str = "models/rider.glb";
 const RIDER_CLIP: &str = "HumanArmature|Man_Sitting";
+const RIDER_F_FILE: &str = "models/rider_female.glb";
+const RIDER_F_CLIP: &str = "HumanArmature|Female_Sitting";
 /// Fit of the Man model onto the Rider pivot (tuned by eye against the saddle).
 const RIDER_SCALE: f32 = 0.5;
 /// Where the rider's hips go, relative to the Rider pivot (the saddle).
@@ -571,8 +626,8 @@ fn find_up_entity<T: Component>(mut e: Entity, parents: &Query<&ChildOf>, q: &Qu
 }
 
 fn attach_rider(mut commands: Commands, rm: Res<RealModels>, wants: Query<(Entity, &WantsRider, &Part, &Children)>) {
-    if rm.rider_graph.is_none() {
-        return; // keep the procedural rider until the model has loaded
+    if rm.rider_graph.is_none() || rm.rider_f_graph.is_none() {
+        return; // keep the procedural rider until the models have loaded
     }
     for (e, w, part, kids) in &wants {
         let _ = kids; // the procedural body stays visible until the real scene is in (hook_players)
@@ -581,7 +636,7 @@ fn attach_rider(mut commands: Commands, rm: Res<RealModels>, wants: Query<(Entit
         let Ok(mut ec) = commands.get_entity(e) else { continue };
         ec.remove::<WantsRider>().with_children(|c| {
             c.spawn((
-                WorldAssetRoot(rm.rider_scene.clone()),
+                WorldAssetRoot(if w.look.body == 1 { rm.rider_f_scene.clone() } else { rm.rider_scene.clone() }),
                 Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::new(RIDER_SCALE * girth, RIDER_SCALE, RIDER_SCALE * (1.0 + 0.5 * (girth - 1.0)))),
                 RiderBody { root: part.root, look: w.look, spur: w.spur },
             ));

@@ -17,7 +17,7 @@ pub struct PropsPlugin;
 
 impl Plugin for PropsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (spin, drive_tractors, stuck_trucks, drift_balloons, crows, flap, blobs, bob, sign_hits).run_if(in_state(GameState::Race)));
+        app.add_systems(Update, (spin, drive_tractors, stuck_trucks, drift_balloons, crows, flap, blobs, bob, sign_hits, bigfoot_hunts, strides, client_bigfoots, tumbleweeds).run_if(in_state(GameState::Race)));
         if std::env::var("HORSE_PROPCAM").is_ok() {
             app.add_systems(PostUpdate, prop_cam.before(bevy::transform::TransformSystems::Propagate).run_if(in_state(GameState::Race)));
         }
@@ -215,6 +215,14 @@ pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
         smoke: mats.add(StandardMaterial { base_color: Color::srgba(0.22, 0.22, 0.24, 0.55), alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, ..default() }),
         dust: mats.add(StandardMaterial { base_color: Color::srgba(0.55, 0.42, 0.28, 0.45), alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, ..default() }),
     });
+    commands.insert_resource(BigfootKit {
+        cube: k.cube.clone(),
+        ball: k.ball.clone(),
+        fur: col(mats, Color::srgb(0.32, 0.22, 0.14), 1.0),
+        face: col(mats, Color::srgb(0.55, 0.42, 0.32), 0.9),
+        dark: k.black.clone(),
+        white: k.white.clone(),
+    });
     if cloud {
         cloud_banks(commands, mats, &k, track, &mut rng);
         for br in track.branches.iter().filter(|b| b.kind == crate::track::Shortcut::SkyRoad) {
@@ -225,6 +233,7 @@ pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mu
         }
         return;
     }
+    spawn_spooks(commands, mats, &k, track);
     let wind = Vec2::from_angle(rng.gen_range(0.0..TAU));
     let mut used: Vec<(Vec2, f32)> = vec![];
     let tractor_cols = [Color::srgb(0.12, 0.45, 0.15), Color::srgb(0.75, 0.12, 0.08), Color::srgb(0.9, 0.55, 0.1)];
@@ -353,6 +362,12 @@ fn sign_hits(
             }
             s.down = true;
             let crash = h.speed.abs() > 8.0;
+            // shoved into it? the crash (and its points) belong to whoever shoved
+            let pusher = h.bumped_by.filter(|_| h.bumped_t > 0.0);
+            if crash && pusher.is_some() {
+                h.tag_hit(pusher);
+                h.health -= 10.0 * h.stats.armor[1];
+            }
             h.speed *= if h.plowing() { 0.9 } else { 0.5 };
             if crash && !h.plowing() {
                 h.health -= 8.0 * h.stats.armor[1];
@@ -987,5 +1002,289 @@ fn prop_cam(time: Res<Time>, props: Query<(&GlobalTransform, &PropView)>, mut ca
     let a = t * 0.15;
     for mut c in &mut cam {
         *c = Transform::from_translation(p + Vec3::new(a.cos() * d, d * 0.45, a.sin() * d)).looking_at(p + Vec3::Y * 2.0, Vec3::Y);
+    }
+}
+// ============================================================ Bigfoot (eliminator)
+
+#[derive(Resource)]
+pub struct BigfootKit {
+    cube: Handle<Mesh>,
+    ball: Handle<Mesh>,
+    fur: Handle<StandardMaterial>,
+    face: Handle<StandardMaterial>,
+    dark: Handle<StandardMaterial>,
+    white: Handle<StandardMaterial>,
+}
+
+/// Sent out of the woods for whoever's in last place: sprints them down, flattens them, celebrates,
+/// and runs off again.
+#[derive(Component)]
+pub struct Bigfoot {
+    target: Entity,
+    pos: Vec2,
+    t: f32,
+    /// seconds since the catch (-1 = still chasing)
+    caught: f32,
+    dir: Vec2,
+}
+
+#[derive(Component)]
+struct NeedsBody;
+
+/// A swinging bigfoot limb (arm or leg) on its shoulder / hip pivot.
+#[derive(Component)]
+struct Stride {
+    side: f32,
+    arm: bool,
+}
+
+pub fn send_bigfoot(commands: &mut Commands, target: Entity, from: Vec2) {
+    commands.spawn((
+        Transform::from_translation(v3(from, ground(from))).with_scale(Vec3::splat(1.3)),
+        Visibility::default(),
+        Bigfoot { target, pos: from, t: 0.0, caught: -1.0, dir: Vec2::Y },
+        NeedsBody,
+        DespawnOnExit(GameState::Race),
+    ));
+}
+
+fn build_bigfoot(c: &mut ChildSpawnerCommands, k: &BigfootKit) {
+    let sh = |c: &mut ChildSpawnerCommands, m: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
+        c.spawn((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), t));
+    };
+    sh(c, &k.ball, &k.fur, Transform::from_xyz(0.0, 2.6, 0.0).with_scale(Vec3::new(1.7, 2.3, 1.2)));
+    sh(c, &k.ball, &k.face, Transform::from_xyz(0.0, 2.45, 0.38).with_scale(Vec3::new(1.0, 1.3, 0.6)));
+    sh(c, &k.ball, &k.fur, Transform::from_xyz(0.0, 4.0, 0.05).with_scale(Vec3::new(0.95, 1.05, 0.95)));
+    sh(c, &k.ball, &k.face, Transform::from_xyz(0.0, 3.92, 0.38).with_scale(Vec3::new(0.62, 0.62, 0.32)));
+    sh(c, &k.cube, &k.fur, Transform::from_xyz(0.0, 4.2, 0.4).with_scale(Vec3::new(0.75, 0.14, 0.22)));
+    for s in [-1.0f32, 1.0] {
+        // wild eyes, a grimace
+        sh(c, &k.ball, &k.white, Transform::from_xyz(0.17 * s, 4.03, 0.52).with_scale(Vec3::splat(0.18)));
+        sh(c, &k.ball, &k.dark, Transform::from_xyz(0.17 * s, 4.03, 0.6).with_scale(Vec3::splat(0.08)));
+        // long arms (down to the knees)
+        c.spawn((Transform::from_xyz(0.95 * s, 3.4, 0.0), Visibility::default(), Stride { side: s, arm: true })).with_children(|a| {
+            sh(a, &k.ball, &k.fur, Transform::from_xyz(0.0, -1.0, 0.0).with_scale(Vec3::new(0.42, 2.1, 0.42)));
+            sh(a, &k.ball, &k.face, Transform::from_xyz(0.0, -2.05, 0.05).with_scale(Vec3::new(0.38, 0.45, 0.32)));
+        });
+        // stumpy legs, enormous feet
+        c.spawn((Transform::from_xyz(0.45 * s, 1.6, 0.0), Visibility::default(), Stride { side: -s, arm: false })).with_children(|l| {
+            sh(l, &k.ball, &k.fur, Transform::from_xyz(0.0, -0.75, 0.0).with_scale(Vec3::new(0.55, 1.6, 0.55)));
+            sh(l, &k.cube, &k.face, Transform::from_xyz(0.0, -1.5, 0.3).with_scale(Vec3::new(0.62, 0.22, 1.25)));
+        });
+    }
+    sh(c, &k.cube, &k.dark, Transform::from_xyz(0.0, 3.72, 0.55).with_scale(Vec3::new(0.32, 0.06, 0.04)));
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn bigfoot_hunts(
+    time: Res<Time>,
+    mut commands: Commands,
+    kit: Option<Res<BigfootKit>>,
+    mut feet: Query<(Entity, &mut Bigfoot, &mut Transform, Has<NeedsBody>)>,
+    mut horses: Query<(Entity, &mut crate::race::Horse)>,
+    mut race: ResMut<crate::race::RaceState>,
+    mut callout: ResMut<crate::race::Callout>,
+    mut feed: ResMut<crate::race::Feed>,
+    mut shake: ResMut<crate::race::CamShake>,
+    mut sfx: ResMut<crate::audio::SfxQueue>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    for (e, mut b, mut tr, needs) in &mut feet {
+        if needs {
+            let Some(k) = kit.as_deref() else { continue };
+            commands.entity(e).remove::<NeedsBody>().with_children(|c| build_bigfoot(c, k));
+        }
+        b.t += dt;
+        if b.caught < 0.0 {
+            let tgt = horses.get(b.target).ok().map(|(_, h)| (h.pos, h.speed, h.finished.is_some(), h.eliminated.is_some()));
+            match tgt {
+                Some((tp, tsp, finished, gone)) if !finished && !gone => {
+                    let d = tp - b.pos;
+                    let dist = d.length();
+                    b.dir = d / dist.max(0.01);
+                    // always faster than you
+                    let sp = (tsp.abs() * 1.35).max(60.0);
+                    let step = b.dir * (sp * dt).min(dist);
+                    b.pos += step;
+                    if dist < 3.5 {
+                        b.caught = 0.0;
+                        if let Ok((_, mut h)) = horses.get_mut(b.target) {
+                            let h = &mut *h;
+                            if h.human {
+                                shake.add(h.slot, 2.0);
+                                callout.say_to(h.slot, "BIGFOOT GOT YOU. (he's been waiting all race)", RED_C, 3.0);
+                            }
+                            let name = h.name.clone();
+                            crate::race::eliminate(h, &mut race, &mut callout, &mut feed);
+                            feed.push(format!("BIGFOOT flattened {name}"));
+                        }
+                        sfx.0.push((crate::audio::Sfx::Thud, b.pos));
+                        sfx.0.push((crate::audio::Sfx::Boom, b.pos));
+                    }
+                }
+                // they got away (finished) or are already out: give up
+                _ => b.caught = 1.5,
+            }
+            let hop = (b.t * 14.0).sin().abs() * 0.5;
+            tr.translation = v3(b.pos, ground(b.pos) + hop);
+        } else {
+            b.caught += dt;
+            if b.caught < 1.5 {
+                // victory: stomp up and down on the spot
+                tr.translation = v3(b.pos, ground(b.pos) + (b.caught * 12.0).sin().abs() * 1.2);
+            } else {
+                // and off back into the trees
+                let away = Vec2::new(-b.dir.y, b.dir.x);
+                b.pos += away * 55.0 * dt;
+                tr.translation = v3(b.pos, ground(b.pos) + (b.t * 14.0).sin().abs() * 0.5);
+                b.dir = away;
+                if b.caught > 6.0 {
+                    commands.entity(e).despawn();
+                    continue;
+                }
+            }
+        }
+        tr.rotation = Quat::from_rotation_y(heading_of(b.dir));
+    }
+}
+
+const RED_C: Color = Color::srgb(1.0, 0.3, 0.25);
+
+fn strides(time: Res<Time>, mut q: Query<(&Stride, &mut Transform)>) {
+    let t = time.elapsed_secs();
+    for (s, mut tr) in &mut q {
+        let swing = (t * 14.0).sin() * if s.arm { 1.1 } else { 0.8 };
+        tr.rotation = Quat::from_rotation_x(swing * s.side);
+    }
+}
+/// Online clients: the host picks who's doomed; send a Bigfoot after them locally (visual).
+fn client_bigfoots(mut commands: Commands, net: Res<crate::net::Net>, horses: Query<(Entity, &crate::race::Horse)>, feet: Query<&Bigfoot>) {
+    if !net.is_client() {
+        return;
+    }
+    for (e, h) in &horses {
+        if h.doomed && h.eliminated.is_none() && !feet.iter().any(|b| b.target == e) {
+            let f = Vec2::new(h.heading.sin(), h.heading.cos());
+            send_bigfoot(&mut commands, e, h.pos - f * 50.0 + Vec2::new(-f.y, f.x) * 45.0);
+        }
+    }
+}
+// ============================================================ spooks: tumbleweeds and rattlesnakes
+//
+// Laid out from a seed (the track length) and moved by the race clock, so every online peer has
+// them in the same place at the same time without sending anything.
+
+struct SpookLayout {
+    /// tumbleweed crossings: (distance along the lap, cycle seconds, phase, direction)
+    weeds: Vec<(f32, f32, f32, f32)>,
+    /// rattlesnakes coiled on the dirt
+    snakes: Vec<Vec2>,
+}
+
+const WEED_SPEED: f32 = 9.0;
+
+fn spook_layout(track: &Track) -> SpookLayout {
+    use rand::SeedableRng;
+    let mut rng = rand::rngs::StdRng::seed_from_u64((track.len * 13.0) as u64 + 77);
+    let clear = |s: f32| s > 180.0 && s < track.len - 120.0 && track.ramp.map_or(true, |(r0, rl)| s < r0 - 40.0 || s > r0 + rl + 260.0);
+    let mut weeds = vec![];
+    for k in 0..12 {
+        let s = track.len * (k as f32 + 0.5) / 12.0 + rng.gen_range(-40.0..40.0);
+        if clear(s) {
+            weeds.push((s, rng.gen_range(9.0..15.0), rng.gen_range(0.0..15.0), if rng.gen_bool(0.5) { 1.0 } else { -1.0 }));
+        }
+    }
+    let mut snakes = vec![];
+    for k in 0..6 {
+        let s = track.len * (k as f32 + 0.25) / 6.0 + rng.gen_range(-30.0..30.0);
+        if clear(s) {
+            let (p, t) = track.point_at(s);
+            snakes.push(p + normal(t) * rng.gen_range(-0.7..0.7) * track.hw_s(s));
+        }
+    }
+    SpookLayout { weeds, snakes }
+}
+
+fn weed_pos(track: &Track, w: &(f32, f32, f32, f32), time: f32) -> Option<Vec2> {
+    let (s, period, phase, dir) = *w;
+    let half = track.hw_s(s) + 18.0;
+    let cross = 2.0 * half / WEED_SPEED;
+    let u = ((time + phase).rem_euclid(period.max(cross + 1.0))) / cross;
+    if u > 1.0 {
+        return None;
+    }
+    let (p, t) = track.point_at(s);
+    Some(p + normal(t) * dir * (-half + 2.0 * half * u))
+}
+
+/// Where the spooks are right now, with how close a horse has to get to be bothered.
+pub fn spook_spots(track: &Track, time: f32) -> Vec<(Vec2, f32)> {
+    let l = spook_layout(track);
+    let mut v: Vec<(Vec2, f32)> = l.weeds.iter().filter_map(|w| weed_pos(track, w, time)).map(|p| (p, 7.0)).collect();
+    v.extend(l.snakes.iter().map(|p| (*p, 4.5)));
+    v
+}
+
+#[derive(Component)]
+struct Tumbleweed(usize);
+
+fn spawn_spooks(commands: &mut Commands, mats: &mut Assets<StandardMaterial>, k: &Kit, track: &Track) {
+    let l = spook_layout(track);
+    let twig = col(mats, Color::srgb(0.62, 0.5, 0.3), 1.0);
+    let twig2 = col(mats, Color::srgb(0.48, 0.38, 0.22), 1.0);
+    let mut rng = rand::thread_rng();
+    for idx in 0..l.weeds.len() {
+        root(commands, Transform::from_translation(Vec3::new(0.0, -100.0, 0.0))).insert((Tumbleweed(idx), Visibility::Hidden)).with_children(|c| {
+            for j in 0..34 {
+                let dir = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0)).normalize_or(Vec3::Y);
+                let rot = Quat::from_rotation_arc(Vec3::Y, dir) * Quat::from_rotation_y(rng.gen_range(0.0..TAU));
+                put(c, &k.cube, if j % 2 == 0 { &twig } else { &twig2 }, Transform::from_translation(dir * rng.gen_range(0.2..0.6)).with_rotation(rot).with_scale(Vec3::new(0.05, rng.gen_range(0.8..1.5), 0.05)));
+            }
+        });
+    }
+    let scales = col(mats, Color::srgb(0.55, 0.45, 0.28), 0.8);
+    let belly = col(mats, Color::srgb(0.85, 0.75, 0.5), 0.8);
+    for p in &l.snakes {
+        root(commands, Transform::from_translation(v3(*p, ground(*p)))).with_children(|c| {
+            // a coil: two turns of beads, the head raised in the middle
+            for j in 0..18 {
+                let a = j as f32 * 0.7;
+                let r = 0.55 - j as f32 * 0.018;
+                put(c, &k.ball, if j % 3 == 0 { &belly } else { &scales }, Transform::from_xyz(a.cos() * r, 0.12 + j as f32 * 0.012, a.sin() * r).with_scale(Vec3::splat(0.22)));
+            }
+            put(c, &k.ball, &scales, Transform::from_xyz(0.0, 0.55, 0.0).with_scale(Vec3::new(0.2, 0.5, 0.2)));
+            put(c, &k.ball, &scales, Transform::from_xyz(0.0, 0.82, 0.08).with_scale(Vec3::new(0.24, 0.16, 0.32)));
+            put(c, &k.ball, &k.black, Transform::from_xyz(0.08, 0.86, 0.18).with_scale(Vec3::splat(0.05)));
+            put(c, &k.ball, &k.black, Transform::from_xyz(-0.08, 0.86, 0.18).with_scale(Vec3::splat(0.05)));
+            // the rattle, shaking
+            c.spawn((Transform::from_xyz(0.45, 0.35, -0.2), Visibility::default(), Flap { side: 1.0, base: 0.0, amp: 0.5, rate: 40.0, phase: 0.0 })).with_children(|r| {
+                for q in 0..4 {
+                    put(r, &k.ball, &belly, Transform::from_xyz(0.0, q as f32 * 0.08, 0.0).with_scale(Vec3::new(0.12, 0.08, 0.12)));
+                }
+            });
+        });
+    }
+}
+
+fn tumbleweeds(race: Res<crate::race::RaceState>, track: Option<Res<Track>>, mut q: Query<(&Tumbleweed, &mut Transform, &mut Visibility)>, mut layout: Local<Option<(f32, SpookLayout)>>) {
+    let Some(track) = track else { return };
+    if layout.as_ref().map_or(true, |(len, _)| *len != track.len) {
+        *layout = Some((track.len, spook_layout(&track)));
+    }
+    let Some((_, l)) = layout.as_ref() else { return };
+    let t = race.time;
+    for (w, mut tr, mut vis) in &mut q {
+        let Some(weed) = l.weeds.get(w.0) else { continue };
+        match weed_pos(&track, weed, t) {
+            Some(p) => {
+                *vis = Visibility::Inherited;
+                let hop = (t * 5.0 + w.0 as f32).sin().abs() * 0.6;
+                tr.translation = v3(p, ground(p) + 0.9 + hop);
+                // rolling across
+                let (_, tan) = track.point_at(weed.0);
+                tr.rotation = Quat::from_axis_angle(v3(tan, 0.0).normalize_or(Vec3::Z), -weed.3 * t * WEED_SPEED / 1.0);
+            }
+            None => *vis = Visibility::Hidden,
+        }
     }
 }

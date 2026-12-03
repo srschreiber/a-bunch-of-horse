@@ -19,9 +19,15 @@ pub enum Breed {
     Zebra,
     Deer,
     Seahorse,
+    /// "Horse": a velociraptor. It's in the name.
+    Raptor,
+    Triceratops,
+    Alpaca,
+    /// "Good Boy": a Shiba Inu.
+    Shiba,
 }
 
-pub const BREEDS: [Breed; 8] = [
+pub const BREEDS: [Breed; 12] = [
     Breed::Thoroughbred,
     Breed::Mustang,
     Breed::Clydesdale,
@@ -30,6 +36,10 @@ pub const BREEDS: [Breed; 8] = [
     Breed::Zebra,
     Breed::Deer,
     Breed::Seahorse,
+    Breed::Raptor,
+    Breed::Triceratops,
+    Breed::Alpaca,
+    Breed::Shiba,
 ];
 
 pub struct BreedInfo {
@@ -61,7 +71,7 @@ impl Breed {
         match self {
             Breed::Zebra => BreedInfo {
                 name: "Zebra",
-                blurb: "A horse in pajamas. Refuses to be ridden. Is ridden anyway.",
+                blurb: "Black with white stripes. Possibly white with black stripes. It has not said.",
                 top_speed: 29.5,
                 accel: 10.5,
                 handling: 2.4,
@@ -76,7 +86,7 @@ impl Breed {
             },
             Breed::Deer => BreedInfo {
                 name: "Deer",
-                blurb: "Springy, skittish, terrible in headlights.",
+                blurb: "Entered as a horse. Nobody checked.",
                 top_speed: 30.0,
                 accel: 13.0,
                 handling: 2.8,
@@ -91,7 +101,7 @@ impl Breed {
             },
             Breed::Thoroughbred => BreedInfo {
                 name: "Thoroughbred",
-                blurb: "Fast. Fragile. Has a podcast.",
+                blurb: "Has raced before. Mentions it.",
                 top_speed: 31.0,
                 accel: 10.0,
                 handling: 2.2,
@@ -106,7 +116,7 @@ impl Breed {
             },
             Breed::Mustang => BreedInfo {
                 name: "Mustang",
-                blurb: "Wild, free, and slightly sticky.",
+                blurb: "Wild. The paperwork is ongoing.",
                 top_speed: 29.0,
                 accel: 11.0,
                 handling: 2.5,
@@ -121,7 +131,7 @@ impl Breed {
             },
             Breed::Clydesdale => BreedInfo {
                 name: "Clydesdale",
-                blurb: "Enormous. Hairy feet. Holds a LOT of gas.",
+                blurb: "Large.",
                 top_speed: 27.5,
                 accel: 7.5,
                 handling: 1.9,
@@ -136,7 +146,7 @@ impl Breed {
             },
             Breed::MiniHorse => BreedInfo {
                 name: "Mini Horse",
-                blurb: "Knee-high. Carries a full-size man. Corners like a shopping cart.",
+                blurb: "Smaller than the others. Aware of it.",
                 top_speed: 26.0,
                 accel: 15.0,
                 handling: 3.1,
@@ -151,7 +161,7 @@ impl Breed {
             },
             Breed::Donkey => BreedInfo {
                 name: "Donkey",
-                blurb: "Technically not a horse. Legally a gas giant.",
+                blurb: "Technically eligible.",
                 top_speed: 25.5,
                 accel: 9.0,
                 handling: 2.3,
@@ -166,7 +176,7 @@ impl Breed {
             },
             Breed::Seahorse => BreedInfo {
                 name: "Seahorse",
-                blurb: "Technically a fish. Hops the whole race on its tail. Has never seen dry land before today.",
+                blurb: "Should be back in the water after about three laps.",
                 top_speed: 27.0,
                 accel: 12.5,
                 handling: 3.3,
@@ -175,6 +185,46 @@ impl Breed {
                 scale: 0.95,
                 coat: Color::srgb(0.95, 0.45, 0.12),
                 mane: Color::srgb(0.95, 0.75, 0.3),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Raptor => BreedInfo {
+                name: "Horse",
+                blurb: "Horse.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.0,
+                coat: Color::srgb(0.55, 0.4, 0.25),
+                mane: Color::srgb(0.3, 0.2, 0.12),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Triceratops => BreedInfo {
+                name: "Tricera-Hoss",
+                blurb: "Has been doing this for some time.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.1,
+                coat: Color::srgb(0.55, 0.42, 0.3),
+                mane: Color::srgb(0.5, 0.3, 0.6),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Alpaca => BreedInfo {
+                name: "Alpaca",
+                blurb: "Prefers not to be compared to the llama.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 0.95,
+                coat: Color::srgb(0.92, 0.85, 0.72),
+                mane: Color::srgb(0.85, 0.75, 0.6),
+                big_ears: true,
+                stripes,
+                antlers,
+            },
+            Breed::Shiba => BreedInfo {
+                name: "Good Boy",
+                blurb: "Thinks this is a walk.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 0.9,
+                coat: Color::srgb(0.85, 0.5, 0.2),
+                mane: Color::srgb(0.95, 0.9, 0.8),
                 big_ears: false,
                 stripes,
                 antlers,
@@ -241,6 +291,12 @@ pub struct HorseStats {
     /// Saddle Bags: carry a second item.
     #[serde(default)]
     pub bags: bool,
+    /// Jousting Pole level: your bumps shove harder.
+    #[serde(default)]
+    pub joust: u8,
+    /// Nerves (Blinders): 0 = jumpy, up to 0.75 = barely notices a tumbleweed.
+    #[serde(default)]
+    pub calm: f32,
 }
 
 pub const FORM_NONE: u8 = 0;
@@ -277,7 +333,8 @@ impl HorseStats {
             gut: i.gut,
             rocket_time: 3.0,
             fart_scale: 1.0,
-            scale: i.scale,
+            // every breed the same size, same hitbox
+            scale: 1.0,
             rider_weight: 1.6,
             buffalo_time: 4.0,
             buffalo_recharge: 30.0,
@@ -296,6 +353,8 @@ impl HorseStats {
             drift_grip: 0.0,
             drift_charge: 1.0,
             bags: false,
+            joust: 0,
+            calm: 0.0,
         }
     }
 }
@@ -334,16 +393,22 @@ pub struct RiderLook {
     pub stache: u8,
     /// 0 = no bandana, otherwise CLOTH index + 1.
     pub bandana: u8,
+    /// 0 = cowboy, 1 = cowgirl (which rider model).
+    #[serde(default)]
+    pub body: u8,
 }
+
+pub const BODIES: [&str; 2] = ["Cowboy", "Cowgirl"];
 
 impl Default for RiderLook {
     fn default() -> Self {
-        RiderLook { skin: 1, shirt: 0, pants: 9, hair: 1, hat: 0, hat_color: 0, stache: 1, bandana: 1 }
+        RiderLook { skin: 1, shirt: 0, pants: 9, hair: 1, hat: 0, hat_color: 0, stache: 1, bandana: 1, body: 0 }
     }
 }
 
 /// The customisation menu's rows: (label, number of choices).
-pub const LOOK_ROWS: [(&str, usize); 8] = [
+pub const LOOK_ROWS: [(&str, usize); 9] = [
+    ("Body", BODIES.len()),
     ("Skin", SKIN_TONES.len()),
     ("Shirt", CLOTH.len()),
     ("Trousers", CLOTH.len()),
@@ -360,21 +425,22 @@ fn rgb(c: [f32; 3]) -> Color {
 
 impl RiderLook {
     pub fn get(&self, row: usize) -> u8 {
-        [self.skin, self.shirt, self.pants, self.hair, self.hat, self.hat_color, self.stache, self.bandana][row]
+        [self.body, self.skin, self.shirt, self.pants, self.hair, self.hat, self.hat_color, self.stache, self.bandana][row]
     }
     pub fn set(&mut self, row: usize, v: u8) {
-        let f = [&mut self.skin, &mut self.shirt, &mut self.pants, &mut self.hair, &mut self.hat, &mut self.hat_color, &mut self.stache, &mut self.bandana];
+        let f = [&mut self.body, &mut self.skin, &mut self.shirt, &mut self.pants, &mut self.hair, &mut self.hat, &mut self.hat_color, &mut self.stache, &mut self.bandana];
         *f.into_iter().nth(row).unwrap() = v;
     }
     pub fn value_name(&self, row: usize) -> String {
         let v = self.get(row) as usize;
         match row {
-            0 => SKIN_NAMES[v].into(),
-            1 | 2 => CLOTH_NAMES[v].into(),
-            3 => HAIR_NAMES[v].into(),
-            4 => HATS[v].into(),
-            5 => HAT_COLOR_NAMES[v].into(),
-            6 => STACHES[v].into(),
+            0 => BODIES[v].into(),
+            1 => SKIN_NAMES[v].into(),
+            2 | 3 => CLOTH_NAMES[v].into(),
+            4 => HAIR_NAMES[v].into(),
+            5 => HATS[v].into(),
+            6 => HAT_COLOR_NAMES[v].into(),
+            7 => STACHES[v].into(),
             _ => if v == 0 { "None".into() } else { CLOTH_NAMES[v - 1].into() },
         }
     }
@@ -397,6 +463,10 @@ impl RiderLook {
         }
         if l.hair == 6 && rng.gen_bool(0.6) {
             l.hair = rng.gen_range(0..6);
+        }
+        // cowgirls mostly skip the handlebar moustache
+        if l.body == 1 && rng.gen_bool(0.85) {
+            l.stache = 0;
         }
         l
     }
@@ -458,7 +528,8 @@ pub struct UpgradeDef {
     pub max: u8,
 }
 
-pub const NUM_UPGRADES: usize = 18;
+pub const NUM_UPGRADES: usize = 19;
+pub const UP_JOUST: usize = 18;
 /// Where every skill stat starts (out of 15).
 pub const BASE_LEVEL: u8 = 3;
 pub const UP_BLINDERS: usize = 17;
@@ -516,9 +587,16 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     },
     UpgradeDef {
         name: "Blinders",
-        desc: "The horse can't see what's coming, so it doesn't flinch. +12 max health per level.",
+        desc: "The horse can't see what's coming, so it doesn't flinch: calmer around tumbleweeds and snakes, +12 max health per level.",
         currency: Currency::Money,
         base_cost: 180,
+        max: 5,
+    },
+    UpgradeDef {
+        name: "Jousting Pole",
+        desc: "A lance. Bumps shove much harder (+30% per level). Longer every level.",
+        currency: Currency::Money,
+        base_cost: 220,
         max: 5,
     },
 ];
@@ -862,7 +940,9 @@ impl Run {
         s.drift_grip = 0.12 * l(UP_SADDLE);
         s.drift_charge = 1.0 + 0.18 * l(UP_SNEAKERS);
         s.max_health += 12.0 * l(UP_BLINDERS);
+        s.calm = 0.15 * l(UP_BLINDERS);
         s.bags = self.owned[GEAR_BAGS];
+        s.joust = self.levels[UP_JOUST];
         // Debug / test runs: HORSE_FORM=1 (buffalo) or 2 (pegasus) without buying it.
         if let Some(f) = std::env::var("HORSE_FORM").ok().and_then(|v| v.parse::<u8>().ok()) {
             s.form = f.min(FORM_MOOSE);

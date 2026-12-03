@@ -72,6 +72,8 @@ pub struct HorseAnim {
     pub wings: f32,
     /// Which creature [Q] turns this horse into (FORM_*): buffalo, rhino, T-rex, moose.
     pub form: u8,
+    /// Jousting Pole level (0 = none): the lance gets longer each level.
+    pub lance: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -103,6 +105,8 @@ pub enum PartKind {
     Fat(bool),
     /// Pegasus wing on this side (+1 left, -1 right): grows out and flaps while flying.
     Wing(f32),
+    /// The jousting lance, couched under the rider's right arm.
+    Lance,
 }
 
 #[derive(Component)]
@@ -152,6 +156,30 @@ impl Builder<'_> {
     }
 }
 
+/// A per-horse coat: the breed's colour, nudged in hue, saturation and brightness. Plain horse breeds
+/// sometimes get a different natural coat entirely (bay, chestnut, black, grey, palomino, dun, cream).
+fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
+    use rand::Rng;
+    let mut rng = rand::thread_rng();
+    let plain = matches!(breed, Breed::Thoroughbred | Breed::Mustang | Breed::Clydesdale | Breed::MiniHorse);
+    if plain && rng.gen_bool(0.45) {
+        let coats = [
+            (Color::srgb(0.42, 0.24, 0.12), Color::srgb(0.08, 0.06, 0.05)), // bay
+            (Color::srgb(0.6, 0.3, 0.13), Color::srgb(0.5, 0.25, 0.1)),    // chestnut
+            (Color::srgb(0.1, 0.09, 0.08), Color::srgb(0.05, 0.05, 0.05)), // black
+            (Color::srgb(0.62, 0.62, 0.6), Color::srgb(0.85, 0.85, 0.83)), // grey
+            (Color::srgb(0.85, 0.68, 0.38), Color::srgb(0.96, 0.92, 0.8)), // palomino
+            (Color::srgb(0.66, 0.54, 0.36), Color::srgb(0.15, 0.12, 0.09)), // dun
+            (Color::srgb(0.92, 0.88, 0.78), Color::srgb(0.95, 0.93, 0.88)), // cream
+        ];
+        return coats[rng.gen_range(0..coats.len())];
+    }
+    let h = Hsla::from(coat);
+    let jitter = |c: Hsla, rng: &mut rand::rngs::ThreadRng| Hsla::new((c.hue + rng.gen_range(-14.0..14.0)).rem_euclid(360.0), (c.saturation * rng.gen_range(0.75..1.25)).clamp(0.0, 1.0), (c.lightness * rng.gen_range(0.72..1.28)).clamp(0.03, 0.95), 1.0);
+    let mh = Hsla::from(mane);
+    (Color::from(jitter(h, &mut rng)), Color::from(jitter(mh, &mut rng)))
+}
+
 /// Spawns the model as children of `root`. `weight` is the rider's girth (1.0 = normal, 1.6 = large).
 pub fn spawn_horse_model(
     commands: &mut Commands,
@@ -164,11 +192,13 @@ pub fn spawn_horse_model(
     spur_size: f32,
 ) {
     let info = breed.info();
-    let coat = mat(mats, info.coat);
-    let mane = mat(mats, info.mane);
+    // every horse its own shade (and some plain horses a different coat altogether)
+    let (coat_c, mane_c) = vary_coat(breed, info.coat, info.mane);
+    let coat = mat(mats, coat_c);
+    let mane = mat(mats, mane_c);
     let dark = mat(mats, Color::srgb(0.08, 0.06, 0.05));
     let white = mat(mats, Color::srgb(1.0, 1.0, 1.0));
-    let cs = info.coat.to_srgba();
+    let cs = coat_c.to_srgba();
     let muzzle = mat(mats, Color::srgb(cs.red * 0.72, cs.green * 0.72, cs.blue * 0.72));
     let shirt_m = mat(mats, look.shirt_c());
     let skin = mat(mats, look.skin_c());
@@ -185,7 +215,7 @@ pub fn spawn_horse_model(
         b.pivot(c, PartKind::Model, Transform::IDENTITY).with_children(|m| {
             // ---------------- horse body
             b.pivot(m, PartKind::HorseGroup, Transform::IDENTITY)
-                .insert(crate::real::WantsReal { breed, coat: info.coat, mane: info.mane, species: None })
+                .insert(crate::real::WantsReal { breed, coat: coat_c, mane: mane_c, species: None })
                 .with_children(|h| {
                 b.pivot(h, PartKind::Fat(false), tf(0.0, 1.65, 0.0, 1.0, 0.95, 2.3)).with_children(|f| {
                     f.spawn((Mesh3d(a.sphere.clone()), MeshMaterial3d(coat.clone()), Transform::from_scale(Vec3::new(1.12, 1.15, 1.1))));
@@ -295,7 +325,9 @@ pub fn spawn_horse_model(
             {
                 let scales = mat(mats, Color::srgb(0.3, 0.5, 0.22));
                 let belly = mat(mats, Color::srgb(0.75, 0.72, 0.45));
-                b.pivot(m, PartKind::FormGroup(3), Transform::IDENTITY).insert(Visibility::Hidden).with_children(|h| {
+                b.pivot(m, PartKind::FormGroup(3), Transform::IDENTITY)
+                    .insert((Visibility::Hidden, crate::real::WantsReal { breed, coat: Color::srgb(0.3, 0.5, 0.22), mane: Color::srgb(0.2, 0.3, 0.15), species: Some(crate::real::Species::TRex) }))
+                    .with_children(|h| {
                     b.ball(h, &scales, tf(0.0, 2.6, 0.0, 1.6, 1.8, 3.0).with_rotation(Quat::from_rotation_x(-0.25)));
                     b.ball(h, &belly, tf(0.0, 2.35, 0.25, 1.3, 1.3, 2.3).with_rotation(Quat::from_rotation_x(-0.25)));
                     b.cube(h, &scales, tf(0.0, 3.75, 2.05, 1.0, 0.85, 1.8));
@@ -342,6 +374,26 @@ pub fn spawn_horse_model(
                             b.cap(l, &fur, 0.0, -0.8, 0.0, 0.2, 1.75);
                         });
                     }
+                });
+            }
+
+            // ---------------- jousting lance: striped shaft, steel tip, a round guard
+            {
+                let red = mats.add(StandardMaterial { base_color: Color::srgb(0.8, 0.1, 0.08), perceptual_roughness: 0.4, ..default() });
+                let ivory = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.92, 0.84), perceptual_roughness: 0.4, ..default() });
+                let steel = mats.add(StandardMaterial { base_color: Color::srgb(0.8, 0.82, 0.86), metallic: 0.9, perceptual_roughness: 0.25, ..default() });
+                let gold = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.78, 0.25), metallic: 1.0, perceptual_roughness: 0.3, ..default() });
+                b.pivot(m, PartKind::Lance, Transform::from_xyz(-0.75, 2.9, 0.2)).insert(Visibility::Hidden).with_children(|l| {
+                    // shaft along +Z, tapering, in alternating stripes
+                    for k in 0..8 {
+                        let z = 0.3 + k as f32 * 0.5;
+                        let r = 0.13 - 0.011 * k as f32;
+                        l.spawn((Mesh3d(a.cyl.clone()), MeshMaterial3d(if k % 2 == 0 { red.clone() } else { ivory.clone() }), Transform::from_xyz(0.0, 0.0, z).with_rotation(Quat::from_rotation_x(PI / 2.0)).with_scale(Vec3::new(r * 2.0, 0.5, r * 2.0))));
+                    }
+                    l.spawn((Mesh3d(a.cone.clone()), MeshMaterial3d(steel.clone()), Transform::from_xyz(0.0, 0.0, 4.35).with_rotation(Quat::from_rotation_x(PI / 2.0)).with_scale(Vec3::new(0.16, 0.5, 0.16))));
+                    // the vamplate (hand guard)
+                    l.spawn((Mesh3d(a.cone.clone()), MeshMaterial3d(gold.clone()), Transform::from_xyz(0.0, 0.0, 0.25).with_rotation(Quat::from_rotation_x(-PI / 2.0)).with_scale(Vec3::new(0.6, 0.35, 0.6))));
+                    l.spawn((Mesh3d(a.cyl.clone()), MeshMaterial3d(ivory.clone()), Transform::from_xyz(0.0, 0.0, -0.4).with_rotation(Quat::from_rotation_x(PI / 2.0)).with_scale(Vec3::new(0.12, 0.9, 0.12))));
                 });
             }
 
@@ -527,6 +579,13 @@ pub fn animate_parts(
             }
             PartKind::FormGroup(f) => {
                 *vis = if a.buffalo >= 0.5 && a.form == f { Visibility::Inherited } else { Visibility::Hidden };
+            }
+            PartKind::Lance => {
+                *vis = if a.lance > 0 && a.fall < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
+                // longer every level; dips and bobs with the gallop
+                let len = 0.8 + 0.12 * a.lance as f32;
+                tr.scale = Vec3::new(1.0, 1.0, len);
+                tr.rotation = Quat::from_rotation_x(0.06 + (a.phase).sin() * 0.03) * Quat::from_rotation_y(0.08);
             }
             PartKind::Wing(s) => {
                 *vis = if a.wings > 0.02 { Visibility::Inherited } else { Visibility::Hidden };

@@ -293,7 +293,8 @@ fn spawn_show_horse(
     scope: DespawnOnExit<GameState>,
     spur: f32,
 ) {
-    let s = breed.info().scale;
+    // every breed is the same size now
+    let s = HorseStats::base(breed).scale;
     let root = commands
         .spawn((
             Transform::from_xyz(3.6, 0.0, 0.0).with_scale(Vec3::splat(s)),
@@ -542,7 +543,6 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
                 ))
                 .with_children(|c| {
                     c.spawn(ft(&f.display, b.info().name.to_uppercase(), 28.0, Color::WHITE));
-                    c.spawn(ft(&f.display, breed_role(*b), 15.0, MUTED));
                 });
             }
         });
