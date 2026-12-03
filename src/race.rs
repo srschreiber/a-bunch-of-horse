@@ -5191,7 +5191,7 @@ fn hurdle_hits(
             }
             if h.human {
                 shake.add(h.slot, 0.7);
-                callout.say_to(h.slot, pick(&["HURDLE: DEMOLISHED. (press SPACE to jump)", "you were supposed to jump that", "*clatter* OW", "that was a hurdle, not a suggestion"]), RED, 1.4);
+                callout.say_to(h.slot, pick(&["HURDLE: DEMOLISHED. (jump with [SPACE])", "you were supposed to jump that", "*clatter* OW", "that was a hurdle, not a suggestion"]), RED, 1.4);
             }
             if auto_log() {
                 println!("[horse] hurdle knocked: {} air={:.2}", h.name, h.air());

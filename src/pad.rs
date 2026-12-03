@@ -76,9 +76,9 @@ pub struct PadRace {
     pub dance: bool,
 }
 
-/// Layout (Xbox names):
-/// RT gallop, LT brake, left stick steer, right stick look around, RB drift (hold), LB carrot boost (hold),
-/// A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad left taunt (catchphrase), D-pad right dance, View reset.
+/// Layout (PlayStation names, see `KEYS` for what to call them):
+/// R2 gallop, L2 brake, left stick steer, right stick look around, Square drift (hold), X carrot boost (hold),
+/// Circle jump, Triangle shoot, L1 item, R1 spur, D-pad up buffalo, D-pad down mule kick, D-pad left taunt (catchphrase), D-pad right dance, Create reset.
 pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
     let g = pads.iter().next()?;
     let rt = g.get(GamepadButton::RightTrigger2).unwrap_or(0.0);
@@ -86,16 +86,17 @@ pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
     let mut steer = g.left_stick().x;
     // dead zone, then rescale so small stick moves still steer gently
     steer = if steer.abs() < 0.15 { 0.0 } else { steer.signum() * (steer.abs() - 0.15) / 0.85 };
-    let throttle = if rt > 0.1 { rt.max(0.6) } else if lt > 0.1 { -lt } else { 0.0 };
+    // (the brake wins if you're on both)
+    let throttle = if lt > 0.1 { -lt } else if rt > 0.1 { rt.max(0.6) } else { 0.0 };
     Some(PadRace {
         throttle,
         steer,
-        drift: g.pressed(GamepadButton::RightTrigger),
-        carrot: g.pressed(GamepadButton::LeftTrigger),
-        jump: g.just_pressed(GamepadButton::South),
-        spur: g.just_pressed(GamepadButton::East),
-        shoot: g.just_pressed(GamepadButton::West),
-        item: g.just_pressed(GamepadButton::North),
+        drift: g.pressed(GamepadButton::West),
+        carrot: g.pressed(GamepadButton::South),
+        jump: g.just_pressed(GamepadButton::East),
+        spur: g.just_pressed(GamepadButton::RightTrigger),
+        shoot: g.just_pressed(GamepadButton::North),
+        item: g.just_pressed(GamepadButton::LeftTrigger),
         buffalo: g.just_pressed(GamepadButton::DPadUp),
         kick: g.just_pressed(GamepadButton::DPadDown),
         reset: g.just_pressed(GamepadButton::Select),
@@ -177,30 +178,100 @@ fn menu_keys(pads: Query<&Gamepad>, state: Res<State<GameState>>, time: Res<Time
     }
 }
 
-/// A key's name on screen, and what it says with a controller plugged in.
-#[derive(Component)]
-struct Label {
-    key: &'static str,
-    pad: &'static str,
+/// What's plugged in, so the prompts can use the names printed on it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Keys,
+    Xbox,
+    PlayStation,
 }
 
-const RACE_LABELS: [(&str, &str); 7] =
-    [("Q", "UP"), ("C", "DOWN"), ("F", "X"), ("ITEM  [E]", "ITEM  [Y]"), ("SPURS  [V]", "SPURS  [B]"), ("WHIP  [V]", "WHIP  [B]"), ("CARROT [SHIFT]", "CARROT [LB]")];
-const MENU_LABELS: [(&str, &str); 7] = [("ENTER", "A"), ("H", "Y"), ("J", "VIEW"), ("C", "X"), ("R", "LB"), ("X", "RB"), ("V", "RT")];
+pub fn kind(pads: &Query<&Gamepad>) -> Kind {
+    match pads.iter().next() {
+        None => Kind::Keys,
+        Some(g) if g.vendor_id() == Some(0x054c) => Kind::PlayStation,
+        Some(_) => Kind::Xbox,
+    }
+}
 
-/// Buttons instead of keys while there's a controller.
-fn labels(mut commands: Commands, pads: Query<(), With<Gamepad>>, state: Res<State<GameState>>, fresh: Query<(Entity, &Text), (Added<Text>, Without<Label>)>, mut all: Query<(&Label, &mut Text)>) {
-    let table = if *state.get() == GameState::Race { &RACE_LABELS } else { &MENU_LABELS };
-    for (e, t) in &fresh {
-        if let Some((key, pad)) = table.iter().find(|(k, _)| *k == t.0) {
-            commands.entity(e).try_insert(Label { key, pad });
+/// Keys in a race: what the button is called on an Xbox pad, and on a PlayStation one.
+const KEYS: [(&str, &str, &str); 14] = [
+    ("W/S", "RT/LT", "R2/L2"),
+    ("A/D", "STICK", "STICK"),
+    ("CTRL/RMB", "X", "SQUARE"),
+    ("SPACE", "B", "CIRCLE"),
+    ("SHIFT", "A", "X"),
+    ("V", "RB", "R1"),
+    ("F/LMB", "Y", "TRIANGLE"),
+    ("F", "Y", "TRIANGLE"),
+    ("E", "LB", "L1"),
+    ("Q", "UP", "UP"),
+    ("C", "DOWN", "DOWN"),
+    ("G", "RIGHT", "RIGHT"),
+    ("R", "VIEW", "CREATE"),
+    ("T", "LEFT", "LEFT"),
+];
+/// The same for the menus (see `MENU`).
+const MENU_KEYS: [(&str, &str, &str); 7] =
+    [("ENTER", "A", "X"), ("H", "Y", "TRIANGLE"), ("J", "VIEW", "CREATE"), ("C", "X", "SQUARE"), ("R", "LB", "L1"), ("X", "RB", "R1"), ("V", "RT", "R2")];
+
+fn look_up(table: &[(&'static str, &'static str, &'static str)], kind: Kind, key: &str) -> Option<&'static str> {
+    table.iter().find(|k| k.0 == key).map(|k| match kind {
+        Kind::Keys => k.0,
+        Kind::Xbox => k.1,
+        Kind::PlayStation => k.2,
+    })
+}
+
+/// What to press instead of this key, in a race.
+pub fn button(kind: Kind, key: &'static str) -> &'static str {
+    look_up(&KEYS, kind, key).unwrap_or(key)
+}
+
+/// Any "[KEY]" in a line becomes the button.
+pub fn say(kind: Kind, line: &str) -> String {
+    let mut s = String::new();
+    for (i, part) in line.split('[').enumerate() {
+        match part.split_once(']') {
+            Some((key, rest)) if i > 0 => s += &format!("[{}]{rest}", look_up(&KEYS, kind, key).unwrap_or(key)),
+            _ => s += part,
         }
     }
-    let on = !pads.is_empty();
-    for (l, mut t) in &mut all {
-        let want = if on { l.pad } else { l.key };
-        if t.0 != want && (t.0 == l.key || t.0 == l.pad) {
-            t.0 = want.into();
+    s
+}
+
+/// The row of controls along the bottom: "KEY WHAT IT DOES   KEY WHAT IT DOES".
+fn row(kind: Kind, line: &str) -> String {
+    let one = |p: &str| p.split_once(' ').map_or(p.into(), |(key, what)| format!("{} {what}", look_up(&KEYS, kind, key).unwrap_or(key)));
+    line.split("   ").map(one).collect::<Vec<_>>().join("   ")
+}
+
+/// Text that names a key: as written, and as it reads now.
+#[derive(Component)]
+struct Label {
+    key: String,
+    now: String,
+}
+
+/// Buttons instead of keys while there's a controller.
+fn labels(mut commands: Commands, pads: Query<&Gamepad>, state: Res<State<GameState>>, fresh: Query<(Entity, &Text), (Added<Text>, Without<Label>)>, mut all: Query<(&mut Label, &mut Text)>) {
+    let racing = *state.get() == GameState::Race;
+    let table: &[_] = if racing { &KEYS } else { &MENU_KEYS };
+    for (e, t) in &fresh {
+        if table.iter().any(|k| k.0 == t.0) || racing && (t.0.contains('[') || t.0.starts_with("W/S ")) {
+            commands.entity(e).try_insert(Label { key: t.0.clone(), now: t.0.clone() });
+        }
+    }
+    let kind = kind(&pads);
+    for (mut l, mut t) in &mut all {
+        let want = match look_up(table, kind, &l.key) {
+            Some(b) => b.into(),
+            None if l.key.contains('[') => say(kind, &l.key),
+            None => row(kind, &l.key),
+        };
+        if want != l.now && t.0 == l.now {
+            t.0 = want.clone();
+            l.now = want;
         }
     }
 }
@@ -210,7 +281,7 @@ fn ghost_pad(time: Res<Time>, state: Res<State<GameState>>, mut pad: Local<Optio
     use bevy::input::gamepad::*;
     let e = *pad.get_or_insert_with(|| {
         let e = commands.spawn_empty().id();
-        plug.write(GamepadConnectionEvent::new(e, GamepadConnection::Connected { name: "ghost".into(), vendor_id: None, product_id: None }));
+        plug.write(GamepadConnectionEvent::new(e, GamepadConnection::Connected { name: "ghost".into(), vendor_id: std::env::var("HORSE_PAD").is_ok_and(|v| v == "ps").then_some(0x054c), product_id: None }));
         e
     });
     let mut press = |b: GamepadButton, v: f32| {

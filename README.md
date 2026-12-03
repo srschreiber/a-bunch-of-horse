@@ -40,7 +40,7 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | R | back to the last bit of road you were on (shortcuts and the Sky Road included) |
 | ESC | back to the title screen (leaves an online game); on the title screen, quit |
 
-**Controller** (Xbox layout, any XInput / SDL pad): RT gallop, LT brake, left stick steer, right stick look, RB drift (hold), LB carrot boost (hold), A jump, B spur, X shoot, Y item, D-pad up buffalo, D-pad down mule kick, D-pad left catchphrase, D-pad right dance, View reset, hold Start to leave. The on-screen prompts switch to button names. In menus: D-pad or stick to move, A to confirm, B back, X your cowboy, Y host online.
+**Controller** (PlayStation names; the same buttons on any pad): R2 gallop, L2 brake, left stick steer, right stick look, X carrot boost (hold), Square drift (hold), Circle jump, Triangle shoot, L1 item, R1 spur, D-pad up buffalo, D-pad down mule kick, D-pad left catchphrase, D-pad right dance, Create reset, hold Options to leave. The on-screen prompts use the names on your controller. In menus: D-pad or stick to move, X to confirm, Circle back, Square your cowboy, Triangle host online.
 
 Menus: W/S or mouse to pick, ENTER or click to confirm. Title screen: **H** host online, **J** join online, **C** customise your cowboy, **V** change your transformation.
 
@@ -157,7 +157,7 @@ $1 (src/props.rs):** farmsteads (barn, silo, hay), farm windmills and wind turbi
 - `HORSE_AUTOPLAY=1`: the AI drives your horse and the menus click through by themselves, buying upgrades along the way. Autoplay starts muted (so does `HORSE_MUTE=1`).
 - `HORSE_PHRASE=<text>`: use this catchphrase for this run without saving it. With autoplay, it shouts every ~8 s (for testing online shouts).
 - `HORSE_HOST=<n>` / `HORSE_JOIN=<addr>`: with autoplay, host a lobby and start once n riders are in, or join one automatically. `HORSE_NAME` sets your online name.
-- `HORSE_SNDLOG=1`: logs every sound event, to check that everyone online hears the same race. `HORSE_PAD=1`: an imaginary controller tries every button. `HORSE_PROPCAM=gags` tours the roadside scenes.
+- `HORSE_SNDLOG=1`: logs every sound event, to check that everyone online hears the same race. `HORSE_PAD=1`: an imaginary controller tries every button (`HORSE_PAD=ps` for a PlayStation one). `HORSE_PROPCAM=gags` tours the roadside scenes.
 - `HORSE_ICONS=1`: shows every item icon on the race screen.
 - `HORSE_ITEM_CYCLE=1`: item boxes hand out the new items in turn, for testing.
 - `HORSE_BREED=<index>`: start on that breed (7 = Seahorse). With autoplay, it races that breed.

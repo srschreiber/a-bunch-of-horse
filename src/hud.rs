@@ -344,9 +344,9 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                     });
                 });
 
-            // ---------------- far right: health and carrot, big enough to read without looking
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(22.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 74.0), ..default() }).with_children(|c| {
-                for (label, kind, col_b) in [("HEALTH", BarFill::Health, Color::srgb(1.0, 0.5, 0.4)), ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.8, 0.4))] {
+            // ---------------- bottom-right corner: health and carrot, big enough to read without looking
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(16.0), bottom: Val::Px(20.0), ..default() }).with_children(|c| {
+                for (label, kind, col_b) in [("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.8, 0.4)), ("HEALTH", BarFill::Health, Color::srgb(1.0, 0.5, 0.4))] {
                     c.spawn(Node { width: Val::Px(86.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(6.0), ..default() }).with_children(|m| {
                         m.spawn((
                             Node { width: Val::Px(46.0), height: Val::Px(232.0), border: UiRect::all(Val::Px(3.0)), padding: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::ColumnReverse, border_radius: BorderRadius::all(Val::Px(12.0)), ..default() },
@@ -363,7 +363,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
             });
 
             // and over the carrot, when it's ready: which button
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(18.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 10.0), ..default() }).with_children(|c| {
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(0.0), width: Val::Px(290.0), bottom: Val::Px(292.0), justify_content: JustifyContent::Center, ..default() }).with_children(|c| {
                 shout(c, d, Shout::Carrot);
             });
 
@@ -378,8 +378,8 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                 c.spawn((tx(d, if chariot { "WHIP  [V]" } else { "SPURS  [V]" }, 24.0, Color::WHITE), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
             });
 
-            // ---------------- bottom-right: tachometer + speed
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(36.0), bottom: Val::Px(26.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, ..default() })
+            // ---------------- beside them: tachometer + speed
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(212.0), bottom: Val::Px(26.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, ..default() })
                 .with_children(|c| {
                     shadowed(c, d, HudText::BoostTag, "", 30.0, GOLD, Justify::Right);
                     for (label, kind, col_a, col_b) in [
@@ -541,19 +541,19 @@ fn shout(c: &mut ChildSpawnerCommands, font: &Handle<Font>, what: Shout) {
     ));
 }
 
-/// PRESS LB (or SHIFT), PRESS B (or V), rattling about until you do.
-fn shouts(time: Res<Time>, race: Res<RaceState>, horses: Query<&Horse>, pads: Query<(), With<Gamepad>>, mut q: Query<(&Shout, &mut Text, &mut TextColor, &mut UiTransform)>) {
+/// PRESS SHIFT, PRESS V (or whatever button it is), rattling about until you do.
+fn shouts(time: Res<Time>, race: Res<RaceState>, horses: Query<&Horse>, pads: Query<&Gamepad>, mut q: Query<(&Shout, &mut Text, &mut TextColor, &mut UiTransform)>) {
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
     let riding = race.started && h.fall_t <= 0.0 && h.finished.is_none() && h.eliminated.is_none();
-    let pad = !pads.is_empty();
+    let kind = crate::pad::kind(&pads);
     for (what, mut text, mut color, mut tf) in &mut q {
-        let (full, words) = match what {
-            Shout::Carrot => (h.energy >= h.stats.max_energy && !h.nitrous_on, if pad { "PRESS LB" } else { "PRESS SHIFT" }),
-            Shout::Spurs => (h.spur_n >= h.stats.spur_max, if pad { "PRESS B" } else { "PRESS V" }),
+        let (full, key) = match what {
+            Shout::Carrot => (h.energy >= h.stats.max_energy && !h.nitrous_on, "SHIFT"),
+            Shout::Spurs => (h.spur_n >= h.stats.spur_max, "V"),
         };
-        let want = if riding && full { words } else { "" };
+        let want = if riding && full { format!("PRESS {}", crate::pad::button(kind, key)) } else { String::new() };
         if text.0 != want {
-            text.0 = want.into();
+            text.0 = want.clone();
         }
         if !want.is_empty() {
             let t = time.elapsed_secs() + if *what == Shout::Spurs { 1.7 } else { 0.0 };
@@ -658,7 +658,7 @@ fn update_hud(
     mut blind: Query<&mut bevy::ui::BackgroundGradient, With<BlindOverlay>>,
     mut blind_text: Query<&mut TextColor, (With<BlindText>, Without<HudText>, Without<HintText>)>,
     mut roulette: Local<(bool, f32)>,
-    pads: Query<(), With<Gamepad>>,
+    pads: Query<&Gamepad>,
 ) {
     callout.t -= time.delta_secs();
     if callout.t <= 0.3 {
@@ -813,7 +813,7 @@ fn update_hud(
                         color.0 = callout.color.with_alpha(a);
                     }
                     let s = callout.text.to_uppercase();
-                    if pads.is_empty() { s } else { s.replace("[SHIFT]", "[LB]").replace("[V]", "[B]").replace("PRESS SPACE", "PRESS A") }
+                    crate::pad::say(crate::pad::kind(&pads), &s)
                 } else {
                     String::new()
                 }
