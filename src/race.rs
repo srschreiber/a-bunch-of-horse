@@ -1517,7 +1517,7 @@ pub(crate) fn debris_burst(commands: &mut Commands, fx: &FxAssets, ma: &ModelAss
 // ============================================================ sim
 
 pub(crate) fn auto_log() -> bool {
-    std::env::var("HORSE_AUTOPLAY").is_ok()
+    std::env::var("HORSE_AUTOPLAY").is_ok() || std::env::var("HORSE_WATCH").is_ok()
 }
 
 /// Points per point of damage dealt to a rival, and for knocking one off their horse.
