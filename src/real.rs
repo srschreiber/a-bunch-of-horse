@@ -19,7 +19,7 @@ use bevy::prelude::*;
 use crate::data::{Breed, RiderLook};
 use crate::model::{HorseAnim, ModelAssets, Part};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Species {
     Horse,
     Donkey,
@@ -41,13 +41,25 @@ pub enum Species {
     Shiba,
     /// Rhino form: the bull, grey and squat, with nose horns instead.
     Rhino,
+    /// The horse, with more neck (hair.rs).
+    Giraffe,
+    /// The horse, with more horse.
+    Long,
 }
 
-const N_SPECIES: usize = 13;
+impl Species {
+    /// Cut from the horse model: breed colours, markings and hair.
+    pub fn horsey(self) -> bool {
+        matches!(self, Species::Horse | Species::Giraffe | Species::Long)
+    }
+}
+
+const N_SPECIES: usize = 15;
 
 const FILES: [&str; N_SPECIES] = [
     "models/horse.glb", "models/donkey.glb", "models/stag.glb", "models/bull.glb", "models/cow.glb", "models/seahorse.glb", "models/stag.glb",
     "models/trex.glb", "models/raptor.glb", "models/triceratops.glb", "models/alpaca.glb", "models/shiba.glb", "models/bull.glb",
+    "models/horse.glb", "models/horse.glb",
 ];
 /// Clip order in each animation graph.
 const CLIPS: [&str; 7] = ["Idle", "Walk", "Gallop", "Gallop_Jump", "Attack_Kick", "Death", "Eating"];
@@ -72,6 +84,8 @@ fn species_for(b: Breed) -> Species {
         Breed::Triceratops => Species::Triceratops,
         Breed::Alpaca => Species::Alpaca,
         Breed::Shiba => Species::Shiba,
+        Breed::Giraffe => Species::Giraffe,
+        Breed::Long => Species::Long,
         _ => Species::Horse,
     }
 }
@@ -122,10 +136,10 @@ pub struct WantsReal {
 
 /// On the spawned scene root.
 #[derive(Component)]
-struct RealBody {
-    root: Entity,
-    breed: Breed,
-    species: Species,
+pub struct RealBody {
+    pub root: Entity,
+    pub breed: Breed,
+    pub species: Species,
     coat: Color,
     mane: Color,
 }
@@ -218,6 +232,8 @@ fn attach_real(
                 Species::Shiba => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE * 1.3)),
                 Species::Moose => Transform::from_translation(FIT_OFFSET * 1.2).with_scale(Vec3::new(FIT_SCALE * 1.15, FIT_SCALE * 1.3, FIT_SCALE * 1.2)),
                 Species::Seahorse => seahorse_fit(),
+                // the extra goes out the back
+                Species::Long => Transform::from_translation(FIT_OFFSET - Vec3::Z * crate::hair::LONG).with_scale(Vec3::splat(FIT_SCALE)),
                 _ => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE)),
             };
             let mut body = c.spawn((WorldAssetRoot(rm.scenes[i].clone()), tf, RealBody { root: part.root, breed: w.breed, species: sp, coat: w.coat, mane: w.mane }));
@@ -297,7 +313,7 @@ fn hop_seahorses(time: Res<Time>, roots: Query<&HorseAnim>, mut q: Query<(&RealB
     }
 }
 
-fn find_body<'a>(mut e: Entity, parents: &Query<&ChildOf>, bodies: &'a Query<&RealBody>) -> Option<&'a RealBody> {
+pub fn find_body<'a>(mut e: Entity, parents: &Query<&ChildOf>, bodies: &'a Query<&RealBody>) -> Option<&'a RealBody> {
     for _ in 0..32 {
         if let Ok(b) = bodies.get(e) {
             return Some(b);
@@ -361,18 +377,19 @@ fn recolor(
     mut cache: Local<std::collections::HashMap<(AssetId<Mesh>, String), Handle<Mesh>>>,
 ) {
     // Swap the low-poly mesh for a smoothed, subdivided copy (computed once per source mesh).
-    let mut hi_res = |commands: &mut Commands, e: Entity, mesh: Option<&Mesh3d>, levels: u32, dapple: f32, paint: Option<crate::smooth::Paint>| {
+    let mut hi_res = |commands: &mut Commands, e: Entity, mesh: Option<&Mesh3d>, levels: u32, dapple: f32, paint: Option<crate::smooth::Paint>, sp: Species| {
         let Some(mesh) = mesh else { return };
         if std::env::var("HORSE_LOWPOLY").is_ok() {
             return;
         }
-        let key = (mesh.0.id(), format!("{levels} {dapple} {paint:?}"));
+        let key = (mesh.0.id(), format!("{levels} {dapple} {paint:?} {sp:?}"));
         let h = match cache.get(&key) {
             Some(h) => h.clone(),
             None => {
                 let Some(src) = mesh_assets.get(&mesh.0) else { return };
                 let before = src.indices().map_or(0, |i| i.len() / 3);
-                let Some(out) = crate::smooth::refine(src, levels, dapple, paint) else { return };
+                let Some(mut out) = crate::smooth::refine(src, levels, dapple, paint) else { return };
+                crate::hair::tailor(&mut out, sp);
                 let after = out.indices().map_or(0, |i| i.len() / 3);
                 info!("[horse] refined mesh: {before} -> {after} tris");
                 let h = mesh_assets.add(out);
@@ -386,7 +403,7 @@ fn recolor(
     };
     for (e, name, m, mesh) in &meshes {
         if let Some(r) = find_up(e, &parents, &riders) {
-            hi_res(&mut commands, e, mesh, 2, 0.0, None);
+            hi_res(&mut commands, e, mesh, 2, 0.0, None, Species::Horse);
             let Some(orig) = mats.get(&m.0).cloned() else { continue };
             let mut new = orig.clone();
             new.perceptual_roughness = 0.8;
@@ -417,7 +434,7 @@ fn recolor(
         let coat_part = matches!(name.0.as_str(), "Main" | "Main_Light" | "Main_Dark");
         let levels = if body.species == Species::Seahorse { 1 } else { 2 };
         // Horse coats: breed markings painted into vertex colours over a white material.
-        let paint = (body.species == Species::Horse && coat_part).then(|| {
+        let paint = (body.species.horsey() && coat_part).then(|| {
             use crate::smooth::{Paint, Pattern};
             let c = body.coat.to_linear();
             let k = match name.0.as_str() { "Main_Light" => 1.35, "Main_Dark" => 0.6, _ => 1.0 };
@@ -429,11 +446,16 @@ fn recolor(
                 Breed::Clydesdale => (Pattern::Socks { tall: true, blaze: true, hind_only: false }, white),
                 Breed::Thoroughbred => (Pattern::Socks { tall: false, blaze: false, hind_only: true }, white),
                 Breed::MiniHorse => (Pattern::Dapple, base * 1.5),
+                Breed::Giraffe => (Pattern::Giraffe, Vec3::new(0.72, 0.5, 0.25)),
+                Breed::Long => (Pattern::Socks { tall: false, blaze: true, hind_only: false }, white),
                 _ => (Pattern::Plain, base),
             };
             Paint { base, mark, pattern }
         });
-        hi_res(&mut commands, e, mesh, levels, if coat_part { 0.08 } else { 0.0 }, paint);
+        // (hair.rs does the hair)
+        if !(body.species.horsey() && name.0 == "Hair") {
+            hi_res(&mut commands, e, mesh, levels, if coat_part { 0.08 } else { 0.0 }, paint, body.species);
+        }
         let mut new = orig.clone();
         // Fur, not plastic: rough, with a faint groomed sheen on the coat.
         new.perceptual_roughness = 0.62;
@@ -442,7 +464,7 @@ fn recolor(
             new.clearcoat = 0.12;
             new.clearcoat_perceptual_roughness = 0.45;
         }
-        if body.species == Species::Horse {
+        if body.species.horsey() {
             let c = body.coat.to_linear();
             let shade = |k: f32| Color::LinearRgba(LinearRgba::rgb(c.red * k, c.green * k, c.blue * k));
             match name.0.as_str() {
@@ -450,7 +472,11 @@ fn recolor(
                 "Main_Light" => new.base_color = shade(1.35),
                 "Main_Dark" => new.base_color = shade(0.6),
                 "Muzzle" => new.base_color = shade(0.45),
-                "Hair" => new.base_color = body.mane,
+                "Hair" => {
+                    new.base_color = body.mane;
+                    new.perceptual_roughness = 0.45;
+                    new.cull_mode = None;
+                }
                 _ => {}
             }
             if paint.is_some() {
@@ -584,6 +610,8 @@ pub struct WantsRider {
     pub look: RiderLook,
     /// Spur size: 1.0 = stock (huge, jagged); upgrades shrink them toward dainty.
     pub spur: f32,
+    /// Along for the ride: both hands in the air.
+    pub passenger: bool,
 }
 
 /// On the rider's scene root.
@@ -592,6 +620,7 @@ struct RiderBody {
     root: Entity,
     look: RiderLook,
     spur: f32,
+    passenger: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -612,6 +641,7 @@ struct RiderBone {
     root: Entity,
     scene: Entity,
     kind: BoneKind,
+    passenger: bool,
     /// The clip's (static) rotation for this bone, captured once; poses are applied on top of it.
     base: Option<Quat>,
     seen: u8,
@@ -651,7 +681,7 @@ fn attach_rider(mut commands: Commands, rm: Res<RealModels>, wants: Query<(Entit
             c.spawn((
                 WorldAssetRoot(if w.look.body == 1 { rm.rider_f_scene.clone() } else { rm.rider_scene.clone() }),
                 Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::splat(RIDER_SCALE)),
-                RiderBody { root: part.root, look: w.look, spur: w.spur },
+                RiderBody { root: part.root, look: w.look, spur: w.spur, passenger: w.passenger },
             ));
         });
     }
@@ -684,7 +714,7 @@ fn tag_bones(
         let Some(scene) = find_up_entity(e, &parents, &riders) else { continue };
         let Ok(body) = riders.get(scene) else { continue };
         if let Ok(mut ec) = commands.get_entity(e) {
-            ec.try_insert(RiderBone { root: body.root, scene, kind, base: None, seen: 0 });
+            ec.try_insert(RiderBone { root: body.root, scene, kind, passenger: body.passenger, base: None, seen: 0 });
         }
     }
 }
@@ -916,7 +946,12 @@ fn pose_rider(
         if b.kind == BoneKind::Head && std::env::var("HORSE_RIDER_DEBUG").is_ok() && (t * 2.0).fract() < 0.02 {
             println!("[horse] head world {:?} scene world {:?} root {:?}", gts.get(e).map(|g| g.0.translation()), gts.get(b.scene).map(|g| (g.0.translation(), g.1.map(|v| v.get()))), gts.get(b.root).map(|g| g.0.translation()));
         }
+        let wave = (t * 9.0).sin() * 0.16 * run;
         let r = match b.kind {
+            // the passenger is having the time of their life
+            BoneKind::UpperArm(s) if b.passenger => Quat::from_rotation_z(s * (0.35 + wave)) * Quat::from_rotation_x(-0.6 - 1.7 * run),
+            BoneKind::LowerArm(_) if b.passenger => Quat::from_rotation_x(-0.25 * (1.0 - run)),
+            BoneKind::Head if b.passenger => Quat::from_rotation_y((t * 0.9).sin() * 0.7) * Quat::from_rotation_x(-0.15 * run),
             // Spurring: heels swing out, then jab in (a.spur: 1 at the kick, decaying).
             BoneKind::UpperLeg(s) => {
                 let ph = 1.0 - a.spur;
@@ -1016,7 +1051,7 @@ struct Laced;
 /// Where the feet are in each model's own (Z up, -Y forward) space: front x, front y, back x, back y, shoe size.
 fn feet(sp: Species) -> Option<(f32, f32, f32, f32, f32)> {
     Some(match sp {
-        Species::Horse => (0.004, -0.015, 0.004, 0.0165, 1.0),
+        Species::Horse | Species::Giraffe | Species::Long => (0.004, -0.015, 0.004, 0.0165, 1.0),
         Species::Donkey => (0.0035, -0.0115, 0.0035, 0.014, 0.8),
         Species::Stag => (0.004, -0.0125, 0.004, 0.0145, 0.85),
         Species::Alpaca => (0.0035, -0.0115, 0.004, 0.0135, 0.8),
@@ -1079,11 +1114,15 @@ fn lace_up(
         commands.entity(e).try_insert(Laced);
         let Some(body) = find_body(e, &parents, &bodies) else { continue };
         // head parts for the transformations
-        if matches!(body.species, Species::Moose | Species::Rhino) {
+        if matches!(body.species, Species::Moose | Species::Rhino | Species::Giraffe) {
             for (j, m) in sk.joints.iter().zip(ib.iter()) {
                 if names.get(*j).is_ok_and(|n| n.as_str() == "Head") && !shod.contains(*j) && !done.contains(j) {
                     done.push(*j);
-                    let (mesh, c) = if body.species == Species::Moose { (palmate_antlers(), Color::srgb(0.72, 0.62, 0.45)) } else { (rhino_horns(), Color::srgb(0.62, 0.57, 0.5)) };
+                    let (mesh, c) = match body.species {
+                        Species::Moose => (palmate_antlers(), Color::srgb(0.72, 0.62, 0.45)),
+                        Species::Giraffe => (ossicones(), Color::srgb(0.3, 0.17, 0.08)),
+                        _ => (rhino_horns(), Color::srgb(0.62, 0.57, 0.5)),
+                    };
                     commands.entity(*j).try_insert(Laced).with_child((
                         Mesh3d(meshes.add(mesh)),
                         MeshMaterial3d(mats.add(StandardMaterial { base_color: c, perceptual_roughness: 0.7, ..default() })),
@@ -1091,7 +1130,9 @@ fn lace_up(
                     ));
                 }
             }
-            continue;
+            if body.species != Species::Giraffe {
+                continue;
+            }
         }
         let Some((fx, fy, bx, by, size)) = feet(body.species) else { continue };
         let (mesh, mat) = kit
@@ -1146,6 +1187,18 @@ fn join(parts: Vec<Mesh>) -> Mesh {
 fn spike(base: Vec3, dir: Vec3, h: f32, r: f32) -> Mesh {
     let d = dir.normalize();
     Mesh::from(Cone { radius: r, height: h }).rotated_by(Quat::from_rotation_arc(Vec3::Y, d)).translated_by(base + d * h * 0.5)
+}
+
+/// A giraffe's two knobbly horns.
+fn ossicones() -> Mesh {
+    let mut v = vec![];
+    for s in [-1.0f32, 1.0] {
+        let at = Vec3::new(1.1 * s, -27.2, 45.0);
+        let tip = Vec3::new(1.5 * s, -26.4, 50.6);
+        v.push(Mesh::from(Cylinder::new(0.45, (tip - at).length())).rotated_by(Quat::from_rotation_arc(Vec3::Y, (tip - at).normalize())).translated_by((at + tip) * 0.5));
+        v.push(Mesh::from(Sphere::new(0.85)).translated_by(tip));
+    }
+    join(v).scaled_by(Vec3::splat(0.001))
 }
 
 fn rhino_horns() -> Mesh {

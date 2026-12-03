@@ -259,6 +259,8 @@ pub enum Pattern {
     Socks { tall: bool, blaze: bool, hind_only: bool },
     /// Dappled: light rings over a darker coat.
     Dapple,
+    /// Giraffe: brown patches with pale lines between them, pale shins.
+    Giraffe,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -314,6 +316,24 @@ impl Paint {
                     head * ss(0.04, 0.02, x.abs()) * ss(0.86, 0.9, z) * ss(-0.66, -0.6, y)
                 };
                 sock.max(face)
+            }
+            Pattern::Giraffe => {
+                // the two nearest of a jittered grid of points: close to a tie = the line between two patches
+                let q = crate::hair::unrolled(crate::real::Species::Giraffe, p) / h * 9.5;
+                let cell = q.floor();
+                let (mut a, mut b) = (9.0f32, 9.0f32);
+                for i in 0..27 {
+                    let c = cell + Vec3::new((i % 3 - 1) as f32, (i / 3 % 3 - 1) as f32, (i / 9 - 1) as f32);
+                    let (cx, cy, cz) = (c.x as i32, c.y as i32, c.z as i32);
+                    let at = c + Vec3::new(hash3(cx, cy, cz), hash3(cx + 57, cy, cz), hash3(cx, cy + 91, cz)) * 0.8 + 0.1;
+                    let d = at.distance(q);
+                    if d < a {
+                        (a, b) = (d, a);
+                    } else {
+                        b = b.min(d);
+                    }
+                }
+                ss(0.17, 0.07, b - a).max(ss(0.3, 0.2, z)).max(head * 0.55)
             }
             Pattern::Dapple => {
                 let q = p / h * 14.0;

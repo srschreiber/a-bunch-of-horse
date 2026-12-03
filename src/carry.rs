@@ -297,7 +297,7 @@ fn swing(
         // it dangles, it doesn't orbit
         c.off = rest + (c.off - rest).clamp_length_max(1.4);
         let big = 1.0 + 0.45 * a.buffalo;
-        tr.translation = ht.transform_point(TIE * big + Vec3::Y * (a.air + a.hop));
+        tr.translation = ht.transform_point((TIE - Vec3::Z * a.long * (1.0 - a.buffalo.max(a.mule))) * big + Vec3::Y * (a.air + a.hop));
         tr.rotation = ht.rotation;
         tr.scale = Vec3::splat(h.stats.scale);
 

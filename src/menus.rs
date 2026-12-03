@@ -297,7 +297,7 @@ fn spawn_show_horse(
         .spawn((
             Transform::from_xyz(3.6, 0.0, 0.0).with_scale(Vec3::splat(s)),
             Visibility::default(),
-            HorseAnim { speed: 8.0, pop: -1.0, ..default() },
+            HorseAnim { speed: 8.0, pop: -1.0, long: if breed == Breed::Long { crate::hair::LONG } else { 0.0 }, ..default() },
             ShowHorse,
             scope,
         ))
@@ -366,6 +366,8 @@ fn spin_showroom(preview: Res<FormPreview>, run: Res<Run>, sponsor: Res<ShowSpon
     for (mut tr, mut a) in &mut q {
         tr.rotation = Quat::from_rotation_y(close.unwrap_or(time.elapsed_secs() * 0.6));
         a.phase += time.delta_secs() * 5.0;
+        // the long ones turn about their middle
+        tr.translation = Vec3::X * 3.6 + tr.rotation * Vec3::Z * a.long * 0.5;
         a.sponsor = sponsor.0;
         a.lance = run.levels[UP_JOUST];
         a.sneakers = run.levels[UP_SNEAKERS] > 0;
@@ -571,16 +573,16 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
         p.spawn((ft(&f.display, "A RACING GAME ABOUT HORSE", 22.0, MUTED), Node { margin: UiRect::top(Val::Px(-6.0)), ..default() }));
 
         section(p, f, "CHOOSE YOUR STEED");
-        p.spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(10.0), row_gap: Val::Px(10.0), width: Val::Px(700.0), ..default() }).with_children(|grid| {
+        p.spawn(Node { flex_direction: FlexDirection::Row, flex_wrap: FlexWrap::Wrap, column_gap: Val::Px(10.0), row_gap: Val::Px(10.0), width: Val::Px(704.0), ..default() }).with_children(|grid| {
             for (i, b) in BREEDS.iter().enumerate() {
                 grid.spawn((
                     button(),
                     Node {
-                        width: Val::Px(166.0),
+                        width: Val::Px(132.0),
                         height: Val::Px(64.0),
                         flex_direction: FlexDirection::Column,
                         justify_content: JustifyContent::Center,
-                        padding: UiRect::axes(Val::Px(14.0), Val::Px(6.0)),
+                        padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
                         border: UiRect { left: Val::Px(4.0), ..UiRect::all(Val::Px(1.0)) },
                         border_radius: BorderRadius::all(Val::Px(6.0)),
                         ..default()
@@ -591,7 +593,7 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
                     BreedButton(i),
                 ))
                 .with_children(|c| {
-                    c.spawn(ft(&f.display, b.info().name.to_uppercase(), 28.0, Color::WHITE));
+                    c.spawn(ft(&f.display, b.info().name.to_uppercase(), 23.0, Color::WHITE));
                 });
             }
         });

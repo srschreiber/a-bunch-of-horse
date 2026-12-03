@@ -3775,6 +3775,7 @@ fn sync_anim(time: Res<Time>, auto: Res<AutoPlay>, mut q: Query<(&Horse, &mut Tr
         tr.rotation = Quat::from_rotation_y(h.heading) * Quat::from_rotation_x(-grade.atan());
         tr.scale = Vec3::splat(h.stats.scale);
         a.speed = h.speed.abs();
+        a.long = if h.breed == Breed::Long { crate::hair::LONG } else { 0.0 };
         let rate = if h.plowing() { 0.35 } else { 0.5 };
         a.phase += dt * (h.speed.abs() * rate).min(26.0);
         let fold = if h.rocket_t > 0.0 { 1.0 } else { 0.0 };

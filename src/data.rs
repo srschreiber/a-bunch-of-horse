@@ -25,9 +25,12 @@ pub enum Breed {
     Alpaca,
     /// "Good Boy": a Shiba Inu.
     Shiba,
+    Giraffe,
+    /// Seats two.
+    Long,
 }
 
-pub const BREEDS: [Breed; 12] = [
+pub const BREEDS: [Breed; 14] = [
     Breed::Thoroughbred,
     Breed::Mustang,
     Breed::Clydesdale,
@@ -40,6 +43,8 @@ pub const BREEDS: [Breed; 12] = [
     Breed::Triceratops,
     Breed::Alpaca,
     Breed::Shiba,
+    Breed::Giraffe,
+    Breed::Long,
 ];
 
 pub struct BreedInfo {
@@ -216,6 +221,26 @@ impl Breed {
                 coat: Color::srgb(0.92, 0.85, 0.72),
                 mane: Color::srgb(0.85, 0.75, 0.6),
                 big_ears: true,
+                stripes,
+                antlers,
+            },
+            Breed::Giraffe => BreedInfo {
+                name: "Giraffe",
+                blurb: "A horse, continued.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.0,
+                coat: Color::srgb(0.5, 0.3, 0.14),
+                mane: Color::srgb(0.36, 0.18, 0.08),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
+            Breed::Long => BreedInfo {
+                name: "Long Horse",
+                blurb: "Seats two. Neither is in charge.",
+                top_speed: 28.2, accel: 11.1, handling: 2.55, health: 94.0, gut: 1.0, scale: 1.0,
+                coat: Color::srgb(0.6, 0.32, 0.15),
+                mane: Color::srgb(0.95, 0.88, 0.7),
+                big_ears: false,
                 stripes,
                 antlers,
             },

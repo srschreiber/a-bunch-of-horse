@@ -87,6 +87,8 @@ pub struct HorseAnim {
     pub squash: f32,
     pub squash_v: f32,
     pub speed_avg: f32,
+    /// Extra horse behind the saddle (the Long Horse).
+    pub long: f32,
     pub boosting: bool,
     pub bumped: bool,
 }
@@ -105,6 +107,8 @@ pub enum PartKind {
     Leg { off: f32, front: bool },
     Tail,
     Rider,
+    /// The second rider, on a horse with room for one.
+    Passenger,
     Flame,
     Nitro,
     /// Fishing pole with a carrot (Shift boost), from the rider's left hand.
@@ -177,7 +181,7 @@ impl Builder<'_> {
 fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
     use rand::Rng;
     let mut rng = rand::thread_rng();
-    let plain = matches!(breed, Breed::Thoroughbred | Breed::Mustang | Breed::Clydesdale | Breed::MiniHorse);
+    let plain = matches!(breed, Breed::Thoroughbred | Breed::Mustang | Breed::Clydesdale | Breed::MiniHorse | Breed::Long);
     if plain && rng.gen_bool(0.45) {
         let coats = [
             (Color::srgb(0.42, 0.24, 0.12), Color::srgb(0.08, 0.06, 0.05)), // bay
@@ -189,6 +193,9 @@ fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
             (Color::srgb(0.92, 0.88, 0.78), Color::srgb(0.95, 0.93, 0.88)), // cream
         ];
         return coats[rng.gen_range(0..coats.len())];
+    }
+    if breed == Breed::Giraffe {
+        return (coat.mix(&Color::BLACK, rng.gen_range(0.0..0.35)), mane);
     }
     let h = Hsla::from(coat);
     let jitter = |c: Hsla, rng: &mut rand::rngs::ThreadRng| Hsla::new((c.hue + rng.gen_range(-14.0..14.0)).rem_euclid(360.0), (c.saturation * rng.gen_range(0.75..1.25)).clamp(0.0, 1.0), (c.lightness * rng.gen_range(0.72..1.28)).clamp(0.03, 0.95), 1.0);
@@ -224,6 +231,7 @@ pub fn spawn_horse_model(
     let red_eye = glow(mats, Color::srgb(1.0, 0.1, 0.0), LinearRgba::rgb(8.0, 0.3, 0.0));
     let flame = glow(mats, Color::srgb(1.0, 0.55, 0.1), LinearRgba::rgb(12.0, 4.0, 0.5));
     let nitro = glow(mats, Color::srgb(0.5, 1.0, 0.2), LinearRgba::rgb(2.0, 8.0, 0.5));
+    let long = if breed == Breed::Long { crate::hair::LONG } else { 0.0 };
     let b = Builder { a, root };
 
     commands.entity(root).with_children(|c| {
@@ -498,7 +506,7 @@ pub fn spawn_horse_model(
                 for (pos, rot, lvl) in [
                     (Vec3::new(0.66, 1.78, -0.25), Quat::from_rotation_y(PI / 2.0), 1u8),
                     (Vec3::new(-0.66, 1.78, -0.25), Quat::from_rotation_y(-PI / 2.0), 1),
-                    (Vec3::new(0.0, 1.95, -1.22), Quat::from_rotation_y(PI) * Quat::from_rotation_x(-0.25), 3),
+                    (Vec3::new(0.0, 1.95, -1.22 - long), Quat::from_rotation_y(PI) * Quat::from_rotation_x(-0.25), 3),
                 ] {
                     b.pivot(m, PartKind::Sponsor(lvl), Transform::from_translation(pos).with_rotation(rot)).insert(Visibility::Hidden).with_children(|s| {
                         // local +Z faces out of the horse; the patch lies in local XY
@@ -522,7 +530,7 @@ pub fn spawn_horse_model(
             }
 
             // ---------------- butt rocket + nitrous exhaust
-            b.pivot(m, PartKind::Flame, tf(0.0, 1.55, -2.4, 0.9, 2.5, 0.9).with_rotation(Quat::from_rotation_x(-PI / 2.0)))
+            b.pivot(m, PartKind::Flame, tf(0.0, 1.55, -2.4 - long, 0.9, 2.5, 0.9).with_rotation(Quat::from_rotation_x(-PI / 2.0)))
                 .insert(Visibility::Hidden)
                 .with_children(|f| {
                     f.spawn((Mesh3d(a.cone.clone()), MeshMaterial3d(flame.clone()), Transform::IDENTITY));
@@ -566,7 +574,7 @@ pub fn spawn_horse_model(
             let lgold = glow(mats, Color::srgb(1.0, 0.85, 0.2), LinearRgba::rgb(3.0, 2.2, 0.3));
             let beard = mat(mats, Color::srgb(0.85, 0.35, 0.05));
             let lskin = mat(mats, Color::srgb(1.0, 0.8, 0.65));
-            b.pivot(m, PartKind::Leprechaun, Transform::from_xyz(0.0, 2.45, -0.95)).insert(Visibility::Hidden).with_children(|l| {
+            b.pivot(m, PartKind::Leprechaun, Transform::from_xyz(0.0, 2.45, -0.95 - long)).insert(Visibility::Hidden).with_children(|l| {
                 b.cap(l, &lgreen, 0.0, 0.55, 0.0, 0.22, 0.75);
                 b.ball(l, &lskin, tf(0.0, 1.05, 0.0, 0.34, 0.34, 0.34));
                 b.ball(l, &beard, tf(0.0, 0.92, 0.1, 0.36, 0.32, 0.26));
@@ -582,9 +590,28 @@ pub fn spawn_horse_model(
                 }
             });
 
+            // ---------------- the other rider: whoever they could find
+            if long > 0.0 {
+                let mate = RiderLook {
+                    body: 1 - look.body.min(1),
+                    shirt: look.shirt.wrapping_add(3),
+                    pants: look.pants.wrapping_add(2),
+                    hat: (look.hat + 2) % 5,
+                    hat_color: look.hat_color.wrapping_add(2),
+                    hair: (look.hair + 3) % 6,
+                    ..*look
+                };
+                b.pivot(m, PartKind::Passenger, Transform::from_xyz(0.0, 2.15, -0.15 - long))
+                    .insert(crate::real::WantsRider { look: mate, spur: spur_size, passenger: true })
+                    .with_children(|r| {
+                        b.ball(r, &shirt_m, tf(0.0, 0.8, 0.1, 0.8, 1.2, 0.75));
+                        b.ball(r, &skin, tf(0.0, 1.5, 0.0, 0.48, 0.48, 0.48));
+                    });
+            }
+
             // ---------------- the rider (large, proud)
             let w = 1.0f32;
-            b.pivot(m, PartKind::Rider, Transform::from_xyz(0.0, 2.15, -0.15)).insert(crate::real::WantsRider { look: *look, spur: spur_size }).with_children(|r| {
+            b.pivot(m, PartKind::Rider, Transform::from_xyz(0.0, 2.15, -0.15)).insert(crate::real::WantsRider { look: *look, spur: spur_size, passenger: false }).with_children(|r| {
                 b.shape(r, &a.sphere, &shirt_m, tf(0.0, 0.55, 0.12, 0.8 * w, 0.75 * (0.6 + 0.4 * w), 0.75 * w));
                 b.ball(r, &shirt_m, tf(0.0, 1.0, -0.02, 0.7, 0.6, 0.5));
                 b.shape(r, &a.sphere, &skin, tf(0.0, 1.45, 0.0, 0.48, 0.48, 0.48));
@@ -628,8 +655,8 @@ pub fn animate_parts(
                 tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch - a.surge * (1.0 - a.fall));
                 if a.rear > 0.0 {
                     // rear up around the hind hooves
-                    let pivot = Vec3::new(0.0, 0.0, -1.5);
-                    let r = Quat::from_rotation_x(-0.95 * a.rear);
+                    let pivot = Vec3::new(0.0, 0.0, -1.5 - a.long);
+                    let r = Quat::from_rotation_x(-0.95 * a.rear / (1.0 + 0.3 * a.long));
                     tr.translation += pivot - r * pivot;
                     tr.rotation = r * tr.rotation;
                 }
@@ -689,6 +716,22 @@ pub fn animate_parts(
                     let s = (PI * a.pop).sin();
                     p += Vec3::new(0.0, 9.0 * s, -3.0 * s);
                     r = Quat::from_rotation_x(a.pop * 4.0 * PI) * Quat::from_rotation_z(a.pop * 2.0 * PI);
+                }
+                tr.translation = p;
+                tr.rotation = r;
+            }
+            PartKind::Passenger => {
+                // transformed or cursed, there's less room: they budge up
+                let room = 1.0 - 0.45 * a.buffalo.max(a.mule);
+                let mut p = Vec3::new(b.translation.x, b.translation.y, -0.15 + (b.translation.z + 0.15) * room);
+                p.y += (a.phase - 0.9).sin().abs() * 0.22 * run + 0.9 * a.buffalo;
+                let mut r = Quat::from_rotation_x(-0.45 * a.fold) * Quat::from_rotation_z((a.phase * 0.5).sin() * 0.07 * run);
+                if a.pop >= 0.0 {
+                    // leaves a moment later, and higher
+                    let k = ((a.pop - 0.08) / 0.92).clamp(0.0, 1.0);
+                    let s = (PI * k).sin();
+                    p += Vec3::new(1.2 * s, 11.5 * s, -2.0 * s);
+                    r = Quat::from_rotation_x(k * -4.0 * PI) * Quat::from_rotation_z(k * -2.0 * PI);
                 }
                 tr.translation = p;
                 tr.rotation = r;
