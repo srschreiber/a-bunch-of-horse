@@ -953,6 +953,10 @@ fn pose_rider(
             BoneKind::LowerArm(_) if b.passenger => Quat::from_rotation_x(-0.25 * (1.0 - run)),
             BoneKind::Head if b.passenger => Quat::from_rotation_y((t * 0.9).sin() * 0.7) * Quat::from_rotation_x(-0.15 * run),
             // Spurring: heels swing out, then jab in (a.spur: 1 at the kick, decaying).
+            // driving a chariot: stood up, knees soft, whip hand up and over
+            BoneKind::UpperLeg(s) if a.chariot => Quat::from_rotation_z(s * 0.12) * Quat::from_rotation_x(1.35),
+            BoneKind::LowerLeg(_) if a.chariot => Quat::from_rotation_x(-1.2),
+            BoneKind::UpperArm(s) if s > 0.0 && a.chariot => Quat::from_rotation_x(-0.5 - 1.9 * a.spur.max(0.45 * a.carrot)),
             BoneKind::UpperLeg(s) => {
                 let ph = 1.0 - a.spur;
                 let jab = if a.spur > 0.0 { (ph * std::f32::consts::TAU).sin() * 0.55 } else { 0.0 };

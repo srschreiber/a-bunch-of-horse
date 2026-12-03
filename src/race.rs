@@ -226,6 +226,10 @@ const REAR_PERFECT: f32 = 0.1;
 const REAR_GOOD: f32 = 0.25;
 /// Carrot-on-a-stick boost: speed-cap bonus, energy burned per second, energy needed to start.
 const CARROT_BONUS: f32 = 26.0;
+/// Chariot races: the carrot comes with rockets.
+const ROCKET_BONUS: f32 = 46.0;
+/// How much faster chariot races are than plain ones.
+const CHARIOT_PACE: f32 = 1.6;
 const CARROT_DRAIN: f32 = 38.0;
 const CARROT_MIN: f32 = 15.0;
 /// Leprechaun top-speed bonus (buffalo is +6, butt rocket +48).
@@ -543,6 +547,8 @@ pub struct RaceState {
     pub alive: usize,
     /// Cloud Nine: everyone flies, and fast.
     pub cloud: bool,
+    /// Chariot race (see GameMode::Chariot).
+    pub chariot: bool,
     /// Eliminator: last place is knocked out every ELIM_EVERY seconds.
     pub eliminator: bool,
     pub elim_t: f32,
@@ -906,7 +912,9 @@ fn setup_race(
 ) {
     let mode = run.mode(net.active());
     let dm = mode == GameMode::Deathmatch;
-    let map = if dm { arena_map() } else { map_for(run.race_index) };
+    let chariot = mode == GameMode::Chariot;
+    let mut map = if dm { arena_map() } else { map_for(if run.solo.is_some() { run.seed as usize } else { run.race_index }) };
+    map.chariot = chariot;
     crate::items::set_deathmatch(dm);
     let track = Track::generate(&map);
     spawn_track(&mut commands, &mut meshes, &mut mats, &mut images, &ma, &track, &map);
@@ -915,7 +923,7 @@ fn setup_race(
         m.base_color = map.sky;
     }
     spawn_pickups(&mut commands, &ma, &mut mats, &track, dm);
-    if !dm && !map.cloud {
+    if !dm && !map.cloud && !chariot {
         spawn_hurdles(&mut commands, &ma, &mut mats, &track);
         spawn_cows(&mut commands, &track);
     }
@@ -945,7 +953,7 @@ fn setup_race(
         // rows of three, staggered
         let row = slot / 3;
         let col = slot % 3;
-        let s = 48.0 - row as f32 * 7.5 - col as f32 * 1.5;
+        let s = 48.0 - row as f32 * if chariot { 10.5 } else { 7.5 } - col as f32 * 1.5;
         let lat = [-6.0, 0.0, 6.0][col];
         let (p, t) = track.point_at(s);
         // deathmatch: spread round the arena, facing the middle
@@ -956,7 +964,12 @@ fn setup_race(
             (p + normal(t) * lat, t)
         };
         let is_player = r.human && r.slot == local_slot;
-        let (breed, stats, name, shirt) = (r.breed, r.stats, r.name.clone(), r.look);
+        let (breed, mut stats, name, shirt) = (r.breed, r.stats, r.name.clone(), r.look);
+        if chariot {
+            stats.accel *= 1.8;
+            stats.handling *= 1.4;
+            stats.form = FORM_NONE;
+        }
         let heading = heading_of(t);
         let idx = track.nearest_global(pos);
         let root = commands
@@ -1081,6 +1094,9 @@ fn setup_race(
             ))
             .id();
         spawn_horse_model(&mut commands, root, &ma, &mut mats, breed, &shirt, spur_size(&stats));
+        if chariot {
+            spawn_chariot(&mut commands, root, &ma, &mut mats, breed, &shirt);
+        }
         if is_player {
             player_e = Some(root);
         }
@@ -1093,6 +1109,7 @@ fn setup_race(
         last_count: 99,
         deathmatch: dm,
         cloud: map.cloud,
+        chariot,
         eliminator: mode == GameMode::Eliminator,
         elim_t: ELIM_EVERY,
         alive: NUM_RACERS,
@@ -1100,6 +1117,8 @@ fn setup_race(
     };
     if mode == GameMode::Eliminator {
         callout.say(format!("ELIMINATION ROUND! last place is OUT every {} seconds", ELIM_EVERY as i32), RED, 3.5);
+    } else if chariot {
+        callout.say("CHARIOT RACE! [V] whip  [SHIFT] carrot and rockets", GOLD, 3.5);
     } else if dm {
         callout.say("DEATHMATCH: last one standing wins. grab guns, hurt people.", WHITE, 2.6);
     } else {
@@ -2337,11 +2356,11 @@ fn horse_physics(
                 if h.spur_n < st.spur_max {
                     h.spur_cd = st.spur_cooldown;
                 } else if h.human {
-                    callout.say_to(h.slot, "SPURS 100% CHARGED  [V]", GOLD, 1.1);
+                    callout.say_to(h.slot, if race.chariot { "WHIP ARM 100% RESTED  [V]" } else { "SPURS 100% CHARGED  [V]" }, GOLD, 1.1);
                 }
             }
             if ctl.spur && h.spur_n == 0 && h.human {
-                callout.say_to(h.slot, format!("out of spurs ({:.1}s)", h.spur_cd), WHITE, 0.6);
+                callout.say_to(h.slot, format!("{} ({:.1}s)", if race.chariot { "whip arm is tired" } else { "out of spurs" }, h.spur_cd), WHITE, 0.6);
             }
             // A short gap between kicks so a stack doesn't vanish on one key-mash frame.
             if ctl.spur && h.spur_n > 0 && h.spur_t < 1.15 {
@@ -2351,12 +2370,14 @@ fn horse_physics(
                 }
                 h.spur_n -= 1;
                 h.spur_t = 1.4;
-                h.speed += if chain { 9.5 } else { 8.0 } * st.spur_power * PACE;
+                h.speed += if chain { 9.5 } else { 8.0 } * st.spur_power * PACE * if race.chariot { CHARIOT_PACE } else { 1.0 };
                 spur_fx(&mut commands, &fx, &ma, h.pos, h.heading);
                 if h.human {
                     shake.add(h.slot, if chain { 0.4 } else { 0.25 });
                     callout.say_to(h.slot,
-                        if chain {
+                        if race.chariot {
+                            pick(&["WHAP!", "HYAH!", "MUSH! (wrong animal)", "*whip crack*", "FASTER, BEAUTIFUL HORSE"])
+                        } else if chain {
                             pick(&["DOUBLE SPUR!", "YEEHAW YEEHAW!", "HYAH! HYAH!", "GIDDY UP AGAIN!"])
                         } else {
                             pick(&["YEEHAW!", "GIDDY UP!", "SPUR'D!", "HYAH!", "*jingle jingle*"])
@@ -2370,7 +2391,7 @@ fn horse_physics(
             // ---- abilities
             if ctl.buffalo && st.form == FORM_NONE && h.human && h.out_warn_t <= 0.0 {
                 h.out_warn_t = 2.0;
-                callout.say_to(h.slot, "no transformation yet (the outfitter sells them)", GOLD, 1.6);
+                callout.say_to(h.slot, if race.chariot { "no transforming. you are wearing a chariot" } else { "no transformation yet (the outfitter sells them)" }, GOLD, 1.6);
             }
             if ctl.buffalo && st.form != FORM_NONE && h.buffalo_cd <= 0.0 && h.fall_t <= 0.0 {
                 h.buffalo_t = st.buffalo_time;
@@ -2490,7 +2511,7 @@ fn horse_physics(
             bonus += 11.0 * st.spur_power;
         }
         if h.nitrous_on {
-            bonus += CARROT_BONUS;
+            bonus += if race.chariot { ROCKET_BONUS } else { CARROT_BONUS };
         }
         if h.fart_t > 0.0 {
             bonus += 18.0;
@@ -2531,7 +2552,9 @@ fn horse_physics(
         // grass off the dirt: a real speed tax
         cap *= 1.0 - OFFROAD_SLOW * h.offroad;
         cap *= PACE;
-        if race.cloud {
+        if race.chariot {
+            cap *= CHARIOT_PACE;
+        } else if race.cloud {
             cap *= 1.45;
         }
         // Hit by a trap / kick / shot / poop: slowed hard for a moment, never fully stopped.
@@ -3031,8 +3054,10 @@ fn horse_collisions(
         let rb = 0.8 * b.stats.scale * if b.plowing() || b.lep_t > 0.0 { 1.6 } else { 1.0 };
         let (fa, fb) = (fwd(a.heading) * 0.95 * a.stats.scale, fwd(b.heading) * 0.95 * b.stats.scale);
         let mut best: Option<(Vec2, f32)> = None;
-        for ca in [a.pos + fa, a.pos - fa] {
-            for cb in [b.pos + fb, b.pos - fb] {
+        // (and in a chariot race the chariot is a third one)
+        let tail = if race.chariot { 3.6 } else { 1.0 };
+        for ca in [a.pos + fa, a.pos - fa, a.pos - fa * tail] {
+            for cb in [b.pos + fb, b.pos - fb, b.pos - fb * tail] {
                 let d = cb - ca;
                 let dist = d.length();
                 let ov = ra + rb - dist;
@@ -3794,7 +3819,7 @@ pub(crate) fn spawn_poop(commands: &mut Commands, fx: &FxAssets, ma: &ModelAsset
     }
     ec.id()
 }
-fn sync_anim(time: Res<Time>, auto: Res<AutoPlay>, mut q: Query<(&Horse, &mut Transform, &mut HorseAnim)>) {
+fn sync_anim(time: Res<Time>, race: Res<RaceState>, auto: Res<AutoPlay>, mut q: Query<(&Horse, &mut Transform, &mut HorseAnim)>) {
     let t = time.elapsed_secs();
     let all: Vec<Vec2> = q.iter().map(|(h, ..)| if h.fall_t > 0.0 { Vec2::splat(1.0e6) } else { h.pos }).collect();
     let dt = time.delta_secs();
@@ -3865,6 +3890,16 @@ fn sync_anim(time: Res<Time>, auto: Res<AutoPlay>, mut q: Query<(&Horse, &mut Tr
         a.carrot_len = h.energy / h.stats.max_energy.max(1.0);
         let mule = if h.mule_t > 0.0 { 1.0 } else { 0.0 };
         a.mule += (mule - a.mule) * k(10.0);
+        if race.chariot {
+            // a trailer: the hitch goes where the horse goes, and the chariot turns to follow it
+            if !a.chariot {
+                a.tow_h = h.heading;
+            }
+            a.tow_h += (wrap(h.move_h - a.tow_h).clamp(-1.5, 1.5).sin() * h.speed.abs() / 5.5 * dt).clamp(-0.5, 0.5);
+            a.tow = wrap(a.tow_h - h.heading).clamp(-0.8, 0.8);
+            a.tow_h = h.heading + a.tow;
+        }
+        a.chariot = race.chariot;
         let want = if h.nitrous_on { 1.0 } else { 0.0 };
         a.carrot += (want - a.carrot) * k(if h.nitrous_on { 9.0 } else { 5.0 });
         let bf = if h.plowing() { 1.0 } else { 0.0 };
@@ -3889,7 +3924,7 @@ fn sync_anim(time: Res<Time>, auto: Res<AutoPlay>, mut q: Query<(&Horse, &mut Tr
 #[allow(clippy::too_many_arguments)]
 fn effects(
     mut commands: Commands,
-    track: Res<Track>,
+    (track, race): (Res<Track>, Res<RaceState>),
     time: Res<Time>,
     fx: Res<FxAssets>,
     ma: Res<ModelAssets>,
@@ -3990,6 +4025,15 @@ fn effects(
                     let v = -v3(f, 0.0) * 12.0 + Vec3::new(rng.gen_range(-2.0..2.0), rng.gen_range(0.0..2.0), rng.gen_range(-2.0..2.0));
                     spawn_dust(&mut commands, &ma.sphere, &fx.fire, gv3(back, 1.3), v, 0.35, 0.35, 0.0);
                 }
+            } else if h.nitrous_on && race.chariot {
+                // rocket exhaust: fire out of both tubes, smoke hanging behind
+                h.puff_t = 0.03;
+                let tail = h.pos - f * 5.2 * sc;
+                for s in [-1.0f32, 1.0] {
+                    let v = -v3(f, 0.0) * rng.gen_range(10.0..18.0) + Vec3::new(rng.gen_range(-1.5..1.5), rng.gen_range(-0.5..1.5), rng.gen_range(-1.5..1.5));
+                    spawn_dust(&mut commands, &ma.sphere, &fx.fire, gv3(tail + side * s * 1.0 * sc, 1.3 * sc), v, rng.gen_range(0.25..0.5) * sc, 0.3, 0.0);
+                }
+                spawn_dust(&mut commands, &ma.sphere, &fx.smoke, gv3(tail - f, 1.2), Vec3::Y * 1.5, rng.gen_range(0.7..1.2), 0.8, -0.5);
             } else if h.nitrous_on {
                 // Chasing the carrot: big dust plumes kicked off the back hooves, plus drool. Mostly dust.
                 h.puff_t = 0.09;
@@ -4125,6 +4169,7 @@ fn camera_follow(
     pads: Query<&Gamepad>,
     // (yaw it follows, roll, last horse position)
     mut steady: Local<(f32, f32, Vec2)>,
+    race: Res<RaceState>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
@@ -4171,9 +4216,9 @@ fn camera_follow(
     // At speed the camera drops low and hangs back: the ground rushes by.
     let fast = ((sp - 35.0) / 55.0).clamp(0.0, 1.0);
     let boosting = h.pad_t > 0.0 || h.gold_t > 0.0 || h.flying() || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on;
-    let dist = 8.5 + sp * 0.02 + bf * 3.0 + if boosting { 0.8 } else { 0.0 };
+    let dist = if race.chariot { 11.5 } else { 8.5 } + sp * 0.02 + bf * 3.0 + if boosting { 0.8 } else { 0.0 };
     // High enough to see hurdles and cows coming; dips a little at speed for the rush.
-    let height = 5.4 + bf * 1.5 - fast * 0.8 + look.1 * 6.0;
+    let height = if race.chariot { 6.3 } else { 5.4 } + bf * 1.5 - fast * 0.8 + look.1 * 6.0;
     let t = time.elapsed_secs();
     let side3 = Vec3::new(f3.z, 0.0, -f3.x);
     let drunk = h.drunk_t.min(1.0);
@@ -4299,8 +4344,8 @@ pub fn finish_run(run: &mut Run, race: &RaceState, mut standings: Vec<Standing>,
     let bet_paid: u32 = (0..2).filter(|i| won[*i]).map(|i| (run.bets[i] as f32 * (1.0 + odds[i])) as u32).sum();
     run.bets = [0; 2];
     run.money += bet_paid;
-    // quick deathmatch from the menu is a single match
-    if run.deathmatch {
+    // quick play from the menu is a single race
+    if run.solo.is_some() {
         run.race_index = RACES_PER_RUN;
     }
     let points = me.score + place_pts;

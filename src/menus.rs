@@ -577,7 +577,7 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
                     button(),
                     Node {
                         width: Val::Px(132.0),
-                        height: Val::Px(64.0),
+                        height: Val::Px(46.0),
                         flex_direction: FlexDirection::Column,
                         justify_content: JustifyContent::Center,
                         padding: UiRect::axes(Val::Px(10.0), Val::Px(6.0)),
@@ -631,19 +631,23 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
                 row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "HOST", "H", false, OnlineButton(Intent::Host)));
                 row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "JOIN", "J", false, OnlineButton(Intent::Join)));
                 row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "COWBOY", "C", false, RiderButton));
-                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "DEATHMATCH", "X", false, DeathmatchButton));
             });
-            a.spawn((ft(&f.display, "W / S  OR  CLICK TO PICK A BREED", 16.0, Color::srgba(1.0, 1.0, 1.0, 0.4)), Node { margin: UiRect::top(Val::Px(6.0)), ..default() }));
+            // straight into one race of this kind
+            a.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(10.0), ..default() }).with_children(|row| {
+                for (name, key, mode) in [("CHARIOT RACE", "R", GameMode::Chariot), ("DEATHMATCH", "X", GameMode::Deathmatch)] {
+                    row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, name, key, false, SoloButton(mode)));
+                }
+            });
         });
     });
 }
 
-/// Quick play: one deathmatch in the arena.
+/// Quick play: one race in this mode.
 #[derive(Component)]
-struct DeathmatchButton;
+struct SoloButton(GameMode);
 
 fn breed_input(
-    dm_btn: Query<&Interaction, (Changed<Interaction>, With<DeathmatchButton>)>,
+    solo_btn: Query<(&Interaction, &SoloButton), Changed<Interaction>>,
     keys: Res<ButtonInput<KeyCode>>,
     mut sel: ResMut<MenuSel>,
     breeds: Query<(&Interaction, &BreedButton), Changed<Interaction>>,
@@ -695,13 +699,13 @@ fn breed_input(
         next.set(GameState::Lobby);
         return;
     }
-    // the grid is 4 wide: W/S move a row, A/D move along it
+    // the grid is 5 wide: W/S move a row, A/D move along it
     if keys.any_just_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) {
-        sel.idx = (sel.idx + 4) % n;
+        sel.idx = (sel.idx + 5) % n;
         sel.dirty = true;
     }
     if keys.any_just_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) {
-        sel.idx = (sel.idx + n - 4) % n;
+        sel.idx = (sel.idx + n - 5) % n;
         sel.dirty = true;
     }
     if keys.any_just_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
@@ -718,9 +722,16 @@ fn breed_input(
             sel.dirty = true;
         }
     }
-    if keys.just_pressed(KeyCode::KeyX) || dm_btn.iter().any(|i| *i == Interaction::Pressed) {
+    let solo = if keys.just_pressed(KeyCode::KeyR) {
+        Some(GameMode::Chariot)
+    } else if keys.just_pressed(KeyCode::KeyX) {
+        Some(GameMode::Deathmatch)
+    } else {
+        solo_btn.iter().find(|(i, _)| **i == Interaction::Pressed).map(|(_, b)| b.0)
+    };
+    if solo.is_some() {
         *run = Run::fresh(BREEDS[sel.idx % n]);
-        run.deathmatch = true;
+        run.solo = solo;
         next.set(GameState::Race);
         return;
     }
@@ -788,7 +799,7 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
         table += &format!("{mark} {:<5}{:<19}{:<13}{:<16}{:>6}\n", ordinal(i + 1), s.name, s.breed.info().name, t, s.score);
     }
     let caption = match r.player_place {
-        1 if run.deathmatch => "LAST ONE STANDING. The horse is now feared.",
+        1 if run.solo == Some(GameMode::Deathmatch) => "LAST ONE STANDING. The horse is now feared.",
         1 => "WINNER! The horse demands a statue.",
         2 => "2nd. Close enough to smell the winner (bad).",
         3 => "3rd. Podium! The horse cried a little.",

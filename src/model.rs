@@ -151,6 +151,10 @@ pub struct HorseAnim {
     pub long: f32,
     pub boosting: bool,
     pub bumped: bool,
+    /// Pulling a chariot: which way that points (world), and how far off the horse's line it has swung.
+    pub chariot: bool,
+    pub tow_h: f32,
+    pub tow: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -177,6 +181,8 @@ pub enum PartKind {
     Nitro,
     /// Fishing pole with a carrot (Shift boost), from the rider's left hand.
     Carrot,
+    /// The same, long enough to reach from the chariot.
+    ChariotCarrot,
     /// The line + carrot at the pole tip, swinging.
     CarrotSwing,
     /// The carrot itself, hanging from its leafy top; its length is the boost left.
@@ -189,6 +195,15 @@ pub enum PartKind {
     /// Steam train: a driving wheel, and the rod cranking round between them.
     TrainWheel,
     TrainRod,
+    /// Everything on wheels behind the horse (chariot races), hitched at the rump.
+    Chariot,
+    ChariotWheel,
+    /// Fire out of the chariot's rockets while boosting.
+    RocketFire,
+    /// The driver's whip: only out while it's cracking.
+    Whip,
+    /// One length of the whip, and how far along it is.
+    WhipLash(f32),
     /// The jousting lance, couched under the rider's right arm.
     Lance,
 }
@@ -690,30 +705,7 @@ pub fn spawn_horse_model(
 
             // ---------------- carrot on a stick: a fishing pole out over the horse's head (Shift boost)
             {
-                let wood = mat(mats, Color::srgb(0.42, 0.26, 0.12));
-                let line = mat(mats, Color::srgb(0.9, 0.9, 0.85));
-                let carrot = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.45, 0.05), emissive: LinearRgba::rgb(0.6, 0.15, 0.0), perceptual_roughness: 0.5, ..default() });
-                let leaf = mat(mats, Color::srgb(0.2, 0.65, 0.15));
-                let hand = Vec3::new(0.32, 3.05, 0.85);
-                let tip = Vec3::new(0.12, 4.15, 4.35);
-                let dir = (tip - hand).normalize();
-                let len = (tip - hand).length();
-                b.pivot(m, PartKind::Carrot, Transform::from_translation(hand)).insert(Visibility::Hidden).with_children(|p| {
-                    p.spawn((Mesh3d(a.cyl.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(dir * len * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)).with_scale(Vec3::new(0.06, len, 0.06))));
-                    // reel near the hand
-                    p.spawn((Mesh3d(a.cyl.clone()), MeshMaterial3d(line.clone()), Transform::from_translation(dir * 0.35 + Vec3::X * 0.06).with_rotation(Quat::from_rotation_z(PI / 2.0)).with_scale(Vec3::new(0.18, 0.06, 0.18))));
-                    b.pivot(p, PartKind::CarrotSwing, Transform::from_translation(tip - hand)).with_children(|s| {
-                        s.spawn((Mesh3d(a.cyl.clone()), MeshMaterial3d(line.clone()), Transform::from_xyz(0.0, -0.55, 0.0).with_scale(Vec3::new(0.015, 1.1, 0.015))));
-                        // the carrot, point down, hanging from its leafy top: it gets shorter as you boost
-                        b.pivot(s, PartKind::CarrotBody, Transform::from_xyz(0.0, -1.08, 0.0)).with_children(|cb| {
-                            cb.spawn((Mesh3d(a.cone.clone()), MeshMaterial3d(carrot.clone()), Transform::from_xyz(0.0, -0.5, 0.0).with_rotation(Quat::from_rotation_x(PI)).with_scale(Vec3::new(0.24, 1.0, 0.24))));
-                        });
-                        for k in 0..3 {
-                            let ang = k as f32 * 2.1;
-                            s.spawn((Mesh3d(a.cone.clone()), MeshMaterial3d(leaf.clone()), Transform::from_xyz(ang.cos() * 0.05, -0.98, ang.sin() * 0.05).with_rotation(Quat::from_rotation_z(ang.cos() * 0.35) * Quat::from_rotation_x(ang.sin() * 0.35)).with_scale(Vec3::new(0.07, 0.32, 0.07))));
-                        }
-                    });
-                });
+                fishing_rod(&b, m, mats, PartKind::Carrot, Vec3::new(0.32, 3.05, 0.85), Vec3::new(0.12, 4.15, 4.35));
             }
 
             // ---------------- dancing leprechaun on the rump (catch-up item)
@@ -781,6 +773,163 @@ pub fn spawn_horse_model(
     });
 }
 
+/// Where the horse's whole body is on its root: bobbing, leaning, jumping, rearing.
+fn body_pose(a: &HorseAnim, t: f32) -> Transform {
+    let run = (a.speed / 18.0).clamp(0.0, 1.0);
+    let bob = a.phase.sin().abs() * 0.22 * run * (1.0 - a.fold);
+    let pitch = a.phase.cos() * 0.07 * run * (1.0 - a.fold) - 0.12 * a.fold;
+    let buzz = a.fold * (t * 45.0).sin() * 0.05;
+    let y = bob - 0.75 * a.fold * (1.0 - a.buffalo) + buzz + 2.2 * a.fall + a.air + a.hop;
+    let jump_pitch = if a.air > a.deck && a.wings < 0.5 { -0.25 * ((a.air - a.deck) / 1.9).min(1.0) } else { 0.0 };
+    let mut tr = Transform::from_xyz(0.0, y, 0.0);
+    tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch - a.surge * (1.0 - a.fall));
+    if a.rear > 0.0 {
+        // rear up around the hind hooves
+        let pivot = Vec3::new(0.0, 0.0, -1.5 - a.long);
+        let r = Quat::from_rotation_x(-0.95 * a.rear / (1.0 + 0.3 * a.long));
+        tr.translation += pivot - r * pivot;
+        tr.rotation = r * tr.rotation;
+    }
+    tr.scale = Vec3::new(1.0 + 0.5 * a.squash, 1.0 - a.squash, 1.0 + 0.5 * a.squash) * (1.0 + 0.45 * a.buffalo);
+    tr
+}
+
+/// The chariot, from its hitch: swings out in turns, rattles over the ruts, tips up on one wheel when pushed.
+fn chariot_pose(a: &HorseAnim, t: f32) -> Transform {
+    let rattle = (a.speed / 60.0).min(1.0);
+    let y = a.air + a.hop * 0.6 + 0.05 * rattle * (t * 31.0).sin().abs();
+    let roll = a.tow * 0.35 * rattle + 0.02 * rattle * (t * 23.0).sin();
+    Transform::from_xyz(0.0, y, -1.4 - a.long).with_rotation(Quat::from_rotation_y(a.tow) * Quat::from_rotation_z(roll))
+}
+
+/// Whip stroke, 0 (drawn back) to 1 (landed), from the spur timer (1 at the crack of it, falling to 0).
+fn whip_swing(spur: f32) -> f32 {
+    let u = ((1.0 - spur) / 0.45).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Where the driver stands in the chariot, from the hitch.
+const DRIVER: Vec3 = Vec3::new(0.0, 1.55, -2.75);
+
+/// A chariot for this horse to pull, in its rider's colours: drawbar, tub, two wheels and two rockets.
+pub fn spawn_chariot(commands: &mut Commands, root: Entity, a: &ModelAssets, mats: &mut Assets<StandardMaterial>, breed: Breed, look: &RiderLook) {
+    let long = if breed == Breed::Long { crate::hair::LONG } else { 0.0 };
+    let b = Builder { a, root };
+    let paint = mats.add(StandardMaterial { base_color: look.shirt_c(), perceptual_roughness: 0.35, clearcoat: 0.8, ..default() });
+    let gold = mats.add(StandardMaterial { base_color: Color::srgb(0.95, 0.7, 0.25), metallic: 1.0, perceptual_roughness: 0.28, ..default() });
+    let wood = mat(mats, Color::srgb(0.36, 0.2, 0.1));
+    let steel = mats.add(StandardMaterial { base_color: Color::srgb(0.78, 0.79, 0.83), metallic: 0.8, perceptual_roughness: 0.3, ..default() });
+    let red = mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.06, 0.04), perceptual_roughness: 0.3, ..default() });
+    let fire = glow(mats, Color::srgb(1.0, 0.5, 0.1), LinearRgba::rgb(14.0, 5.0, 0.6));
+    let core = glow(mats, Color::srgb(1.0, 0.95, 0.7), LinearRgba::rgb(16.0, 13.0, 7.0));
+    let along = Quat::from_rotation_x(PI / 2.0);
+    let across = Quat::from_rotation_z(PI / 2.0);
+    commands.entity(root).with_children(|c| {
+        b.pivot(c, PartKind::Chariot, Transform::IDENTITY).with_children(|m| {
+            // shafts either side of the horse, meeting the floor
+            for s in [-1.0f32, 1.0] {
+                b.shape(m, &a.cyl, &wood, tf(0.72 * s, 1.15, 0.0, 0.1, 4.0, 0.1).with_rotation(along));
+                b.ball(m, &gold, tf(0.72 * s, 1.15, 2.0, 0.2, 0.2, 0.2));
+            }
+            // floor, and a curved front rising to a rail
+            b.cube(m, &wood, tf(0.0, 0.95, -2.55, 1.6, 0.12, 1.7));
+            for k in -4..=4 {
+                let ang = k as f32 * 0.39;
+                let (x, z) = (ang.sin() * 0.88, -2.5 + ang.cos() * 0.8);
+                let h = 1.15 - 0.05 * (k * k) as f32 * 0.5;
+                let turn = Quat::from_rotation_y(ang);
+                b.cube(m, &paint, tf(x, 1.0 + h * 0.5, z, 0.37, h, 0.08).with_rotation(turn));
+                b.cube(m, &gold, tf(x, 1.0 + h, z, 0.39, 0.09, 0.14).with_rotation(turn));
+            }
+            for s in [-1.0f32, 1.0] {
+                b.cube(m, &paint, tf(0.86 * s, 1.3, -2.95, 0.08, 0.6, 0.85));
+                b.cube(m, &gold, tf(0.86 * s, 1.62, -2.95, 0.14, 0.08, 0.85));
+            }
+            // a gold horseshoe of studs on the front
+            for k in 0..7 {
+                let ang = (k as f32 - 3.0) * 0.6;
+                b.ball(m, &gold, tf(ang.sin() * 0.26, 1.6 - ang.cos() * 0.26, -1.63, 0.1, 0.1, 0.1));
+            }
+            // axle and spoked wheels
+            b.shape(m, &a.cyl, &steel, tf(0.0, 0.85, -2.6, 0.12, 2.5, 0.12).with_rotation(across));
+            for s in [-1.0f32, 1.0] {
+                b.pivot(m, PartKind::ChariotWheel, Transform::from_xyz(1.15 * s, 0.85, -2.6)).with_children(|w| {
+                    let n = 12;
+                    for k in 0..n {
+                        let ang = k as f32 / n as f32 * 2.0 * PI;
+                        let r = Quat::from_rotation_x(ang);
+                        b.cube(w, &wood, Transform::from_translation(r * Vec3::Y * 0.78).with_rotation(r).with_scale(Vec3::new(0.14, 0.12, 0.45)));
+                        b.cube(w, &steel, Transform::from_translation(r * Vec3::Y * 0.85).with_rotation(r).with_scale(Vec3::new(0.16, 0.05, 0.48)));
+                        if k % 2 == 0 {
+                            b.cube(w, &gold, Transform::from_translation(r * Vec3::Y * 0.4).with_rotation(r).with_scale(Vec3::new(0.07, 0.75, 0.07)));
+                        }
+                    }
+                    b.shape(w, &a.cyl, &gold, tf(0.0, 0.0, 0.0, 0.3, 0.26, 0.3).with_rotation(across));
+                    // hub spike, for the look of the thing
+                    b.shape(w, &a.cone, &steel, tf(0.3 * s, 0.0, 0.0, 0.16, 0.45, 0.16).with_rotation(Quat::from_rotation_z(-s * PI / 2.0)));
+                });
+                // a rocket strapped along each side
+                b.shape(m, &a.cyl, &red, tf(0.62 * s, 0.68, -2.9, 0.36, 1.6, 0.36).with_rotation(along));
+                b.shape(m, &a.cyl, &steel, tf(0.62 * s, 0.68, -3.78, 0.42, 0.2, 0.42).with_rotation(along));
+                for z in [-3.4f32, -2.5] {
+                    b.shape(m, &a.cyl, &steel, tf(0.62 * s, 0.68, z, 0.39, 0.07, 0.39).with_rotation(along));
+                }
+                b.pivot(m, PartKind::RocketFire, Transform::from_xyz(0.62 * s, 0.68, -3.85).with_rotation(Quat::from_rotation_x(-PI / 2.0))).insert(Visibility::Hidden).with_children(|f| {
+                    b.shape(f, &a.cone, &fire, tf(0.0, 0.9, 0.0, 0.45, 1.8, 0.45));
+                    b.shape(f, &a.cone, &core, tf(0.0, 0.5, 0.0, 0.26, 1.0, 0.26));
+                });
+            }
+            // the carrot still has to get past the horse's nose: a much longer rod
+            fishing_rod(&b, m, mats, PartKind::ChariotCarrot, Vec3::new(0.42, 2.75, -2.0), Vec3::new(0.12, 4.7, 5.9 + long));
+            // the whip, in the driver's left hand
+            let leather = mat(mats, Color::srgb(0.12, 0.07, 0.04));
+            b.pivot(m, PartKind::Whip, Transform::from_xyz(0.5, 2.9, -2.1)).insert(Visibility::Hidden).with_children(|w| {
+                b.shape(w, &a.cyl, &wood, tf(0.0, 0.35, 0.0, 0.08, 0.8, 0.08));
+                lash(&b, w, &leather, 0);
+            });
+        });
+    });
+}
+
+/// A fishing pole with a carrot on the end, from the hand out past the horse's nose.
+fn fishing_rod(b: &Builder, c: &mut ChildSpawnerCommands, mats: &mut Assets<StandardMaterial>, kind: PartKind, hand: Vec3, tip: Vec3) {
+    let wood = mat(mats, Color::srgb(0.42, 0.26, 0.12));
+    let line = mat(mats, Color::srgb(0.9, 0.9, 0.85));
+    let carrot = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.45, 0.05), emissive: LinearRgba::rgb(0.6, 0.15, 0.0), perceptual_roughness: 0.5, ..default() });
+    let leaf = mat(mats, Color::srgb(0.2, 0.65, 0.15));
+    let dir = (tip - hand).normalize();
+    let len = (tip - hand).length();
+    b.pivot(c, kind, Transform::from_translation(hand)).insert(Visibility::Hidden).with_children(|p| {
+        p.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(dir * len * 0.5).with_rotation(Quat::from_rotation_arc(Vec3::Y, dir)).with_scale(Vec3::new(0.06, len, 0.06))));
+        // reel near the hand
+        p.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(line.clone()), Transform::from_translation(dir * 0.35 + Vec3::X * 0.06).with_rotation(Quat::from_rotation_z(PI / 2.0)).with_scale(Vec3::new(0.18, 0.06, 0.18))));
+        b.pivot(p, PartKind::CarrotSwing, Transform::from_translation(tip - hand)).with_children(|s| {
+            s.spawn((Mesh3d(b.a.cyl.clone()), MeshMaterial3d(line.clone()), Transform::from_xyz(0.0, -0.55, 0.0).with_scale(Vec3::new(0.015, 1.1, 0.015))));
+            // the carrot, point down, hanging from its leafy top: it gets shorter as you boost
+            b.pivot(s, PartKind::CarrotBody, Transform::from_xyz(0.0, -1.08, 0.0)).with_children(|cb| {
+                cb.spawn((Mesh3d(b.a.cone.clone()), MeshMaterial3d(carrot.clone()), Transform::from_xyz(0.0, -0.5, 0.0).with_rotation(Quat::from_rotation_x(PI)).with_scale(Vec3::new(0.24, 1.0, 0.24))));
+            });
+            for k in 0..3 {
+                let ang = k as f32 * 2.1;
+                s.spawn((Mesh3d(b.a.cone.clone()), MeshMaterial3d(leaf.clone()), Transform::from_xyz(ang.cos() * 0.05, -0.98, ang.sin() * 0.05).with_rotation(Quat::from_rotation_z(ang.cos() * 0.35) * Quat::from_rotation_x(ang.sin() * 0.35)).with_scale(Vec3::new(0.07, 0.32, 0.07))));
+            }
+        });
+    });
+}
+
+/// The whip's thong: each length hangs off the end of the one before.
+fn lash(b: &Builder, c: &mut ChildSpawnerCommands, m: &Handle<StandardMaterial>, k: usize) {
+    const N: usize = 7;
+    let at = if k == 0 { 0.75 } else { 0.42 };
+    b.pivot(c, PartKind::WhipLash((k + 1) as f32 / N as f32), Transform::from_xyz(0.0, at, 0.0)).with_children(|s| {
+        let r = 0.07 - 0.007 * k as f32;
+        b.shape(s, &b.a.cyl, m, tf(0.0, 0.21, 0.0, r, 0.44, r));
+        if k + 1 < N {
+            lash(b, s, m, k + 1);
+        }
+    });
+}
+
 pub fn animate_parts(
     time: Res<Time>,
     roots: Query<&HorseAnim>,
@@ -792,22 +941,23 @@ pub fn animate_parts(
         let b = base.0;
         let run = (a.speed / 18.0).clamp(0.0, 1.0);
         match part.kind {
-            PartKind::Model => {
-                let bob = a.phase.sin().abs() * 0.22 * run * (1.0 - a.fold);
-                let pitch = a.phase.cos() * 0.07 * run * (1.0 - a.fold) - 0.12 * a.fold;
-                let buzz = a.fold * (t * 45.0).sin() * 0.05;
-                let y = bob - 0.75 * a.fold * (1.0 - a.buffalo) + buzz + 2.2 * a.fall + a.air + a.hop;
-                tr.translation = b.translation + Vec3::Y * y;
-                let jump_pitch = if a.air > a.deck && a.wings < 0.5 { -0.25 * ((a.air - a.deck) / 1.9).min(1.0) } else { 0.0 };
-                tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch - a.surge * (1.0 - a.fall));
-                if a.rear > 0.0 {
-                    // rear up around the hind hooves
-                    let pivot = Vec3::new(0.0, 0.0, -1.5 - a.long);
-                    let r = Quat::from_rotation_x(-0.95 * a.rear / (1.0 + 0.3 * a.long));
-                    tr.translation += pivot - r * pivot;
-                    tr.rotation = r * tr.rotation;
-                }
-                tr.scale = Vec3::new(1.0 + 0.5 * a.squash, 1.0 - a.squash, 1.0 + 0.5 * a.squash) * (1.0 + 0.45 * a.buffalo);
+            PartKind::Model => *tr = body_pose(a, t),
+            PartKind::Chariot => *tr = chariot_pose(a, t),
+            PartKind::ChariotWheel => tr.rotation = Quat::from_rotation_x(a.phase * 1.6),
+            PartKind::RocketFire => {
+                *vis = if a.nitro { Visibility::Inherited } else { Visibility::Hidden };
+                tr.scale = b.scale * Vec3::new(1.0, 0.75 + 0.35 * (t * 51.0 + b.translation.x * 7.0).sin(), 1.0);
+            }
+            PartKind::Whip => {
+                // over the shoulder, then down across the horse's back
+                *vis = if a.spur > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+                tr.rotation = Quat::from_rotation_x(whip_swing(a.spur) * 2.4 - 1.5);
+            }
+            PartKind::WhipLash(k) => {
+                // the tip trails the handle, then snaps past it
+                let s = whip_swing(a.spur);
+                let lag = whip_swing((a.spur + 0.25 * k).min(1.0));
+                tr.rotation = Quat::from_rotation_x((lag - s) * 1.1 + 0.12 * (s * PI * 2.0).sin());
             }
             PartKind::HorseGroup => {
                 *vis = if a.buffalo < 0.5 && a.mule < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
@@ -885,6 +1035,13 @@ pub fn animate_parts(
                     p += Vec3::new(0.0, 9.0 * s, -3.0 * s);
                     r = Quat::from_rotation_x(a.pop * 4.0 * PI) * Quat::from_rotation_z(a.pop * 2.0 * PI);
                 }
+                if a.chariot {
+                    // standing in the chariot, not on the horse: undo the horse's own bobbing about
+                    let stand = Transform { translation: DRIVER + (p - b.translation), rotation: r, scale: Vec3::ONE };
+                    let g = body_pose(a, t).to_matrix().inverse() * chariot_pose(a, t).to_matrix() * stand.to_matrix();
+                    *tr = Transform::from_matrix(g);
+                    continue;
+                }
                 tr.translation = p;
                 tr.rotation = r;
             }
@@ -919,8 +1076,9 @@ pub fn animate_parts(
                 // (the old nitrous flame; Shift is the carrot now)
                 *vis = Visibility::Hidden;
             }
-            PartKind::Carrot => {
-                *vis = if a.carrot > 0.02 && a.fall < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
+            PartKind::Carrot | PartKind::ChariotCarrot => {
+                let mine = a.chariot == matches!(part.kind, PartKind::ChariotCarrot);
+                *vis = if mine && a.carrot > 0.02 && a.fall < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
                 // Swings out from the hand, then bobs with the gallop.
                 let k = a.carrot;
                 let ease = 1.0 - (1.0 - k).powi(3);

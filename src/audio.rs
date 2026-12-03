@@ -518,8 +518,13 @@ fn race_sounds(
     if let Some((_, h, _)) = horses.iter().find(|(e, _, _)| *e == pe) {
         st.nitro_t -= dt;
         if h.nitrous_on && st.nitro_t <= 0.0 {
-            st.nitro_t = 0.16;
-            play(&mut commands, &rnd(&sounds.fart_small), 0.55, rng.gen_range(0.8..1.3));
+            if race.chariot {
+                st.nitro_t = 0.9;
+                play(&mut commands, &sounds.rocket, 0.8, rng.gen_range(0.75..0.85));
+            } else {
+                st.nitro_t = 0.16;
+                play(&mut commands, &rnd(&sounds.fart_small), 0.55, rng.gen_range(0.8..1.3));
+            }
         }
         st.screech_t -= dt;
         st.buzz_t -= dt;

@@ -459,13 +459,15 @@ impl Track {
         // the arena is open ground: the "track" is as wide as the whole field
         let hw = if m.arena { vec![66.0; n] } else { hw };
         let elev = if m.arena { vec![0.0; n] } else { elev };
+        let hw = if m.chariot { hw.iter().map(|w| w + 3.0).collect() } else { hw };
+        let plain = m.arena || m.chariot;
         let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None };
-        if !m.arena {
+        if !plain {
             track.build_branches();
         }
         track.publish_ground();
         track.lift_sky_roads();
-        if !m.arena {
+        if !plain {
             track.place_ramp();
         }
         track

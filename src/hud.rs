@@ -152,7 +152,8 @@ fn shadowed(p: &mut ChildSpawnerCommands, font: &Handle<Font>, kind: HudText, s:
     });
 }
 
-fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::icons::Icons>) {
+fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::icons::Icons>, run: Res<Run>, net: Res<crate::net::Net>) {
+    let chariot = run.mode(net.active()) == GameMode::Chariot;
     let d = &fonts.display;
     let w = &fonts.western;
     // Fart blindness overlay (behind everything else)
@@ -341,28 +342,11 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                         });
                         // Spur charges: a row of little spur rowels (star wheel on a shank).
                         col.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }).with_children(|r| {
-                            r.spawn((tx(d, "SPURS  [V]", 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)), Node { width: Val::Px(104.0), ..default() }));
+                            r.spawn((tx(d, if chariot { "WHIP  [V]" } else { "SPURS  [V]" }, 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)), Node { width: Val::Px(104.0), ..default() }));
                             for i in 0..5 {
                                 spur_icon(r, i);
                             }
                         });
-                        for (label, kind, col_a, col_b) in [
-                            ("HEALTH", BarFill::Health, Color::srgb(0.95, 0.22, 0.2), Color::srgb(1.0, 0.45, 0.35)),
-                            ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.5, 0.08), Color::srgb(1.0, 0.75, 0.35)),
-                            ("NERVES", BarFill::Fear, Color::srgb(0.55, 0.35, 0.9), Color::srgb(0.85, 0.55, 1.0)),
-                        ] {
-                            col.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }).with_children(|r| {
-                                r.spawn((tx(d, label, 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)), Node { width: Val::Px(104.0), ..default() }));
-                                r.spawn((
-                                    Node { width: Val::Px(250.0), height: Val::Px(14.0), border: UiRect::all(Val::Px(1.0)), padding: UiRect::all(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() },
-                                    BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
-                                    BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.18)),
-                                ))
-                                .with_children(|b| {
-                                    b.spawn((Node { width: Val::Percent(50.0), height: Val::Percent(100.0), border: UiRect::top(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(5.0)), ..default() }, BackgroundColor(col_a), BorderColor::all(col_b), kind));
-                                });
-                            });
-                        }
                     });
                 });
 
@@ -370,6 +354,23 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
             root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(36.0), bottom: Val::Px(26.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, ..default() })
                 .with_children(|c| {
                     shadowed(c, d, HudText::BoostTag, "", 30.0, GOLD, Justify::Right);
+                    for (label, kind, col_a, col_b) in [
+                        ("HEALTH", BarFill::Health, Color::srgb(0.95, 0.22, 0.2), Color::srgb(1.0, 0.45, 0.35)),
+                        ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.5, 0.08), Color::srgb(1.0, 0.75, 0.35)),
+                        ("NERVES", BarFill::Fear, Color::srgb(0.55, 0.35, 0.9), Color::srgb(0.85, 0.55, 1.0)),
+                    ] {
+                        c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), margin: UiRect::bottom(Val::Px(5.0)), ..default() }).with_children(|r| {
+                            r.spawn(tx(d, label, 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)));
+                            r.spawn((
+                                Node { width: Val::Px(250.0), height: Val::Px(14.0), border: UiRect::all(Val::Px(1.0)), padding: UiRect::all(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() },
+                                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+                                BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.18)),
+                            ))
+                            .with_children(|b| {
+                                b.spawn((Node { width: Val::Percent(50.0), height: Val::Percent(100.0), border: UiRect::top(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(5.0)), ..default() }, BackgroundColor(col_a), BorderColor::all(col_b), kind));
+                            });
+                        });
+                    }
                     c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, column_gap: Val::Px(3.0), height: Val::Px(46.0), margin: UiRect::bottom(Val::Px(2.0)), ..default() }).with_children(|t| {
                         for i in 0..TACH {
                             let h = 10.0 + 36.0 * (i as f32 / (TACH - 1) as f32).powf(1.4);
@@ -388,7 +389,16 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
             root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Px(6.0), justify_content: JustifyContent::Center, ..default() })
                 .with_children(|c| {
                     c.spawn((
-                        tx(d, "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q TRANSFORM   C KICK   R RESET", 17.0, Color::srgba(1.0, 1.0, 1.0, 0.7)),
+                        tx(
+                            d,
+                            if chariot {
+                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V WHIP   SHIFT CARROT + ROCKETS   F/LMB SHOOT   E ITEM   C KICK   R RESET"
+                            } else {
+                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q TRANSFORM   C KICK   R RESET"
+                            },
+                            17.0,
+                            Color::srgba(1.0, 1.0, 1.0, 0.7),
+                        ),
                         HintText,
                     ));
                 });
@@ -651,7 +661,7 @@ fn update_hud(
     } else if h.rocket_t > 0.0 {
         "BUTT ROCKET"
     } else if h.nitrous_on {
-        "CARROT ON A STICK"
+        if race.chariot { "CARROT + ROCKETS" } else { "CARROT ON A STICK" }
     } else if h.drifting && drift_tier(h.drift_t) == 3 {
         "LAVA DRIFT"
     } else if h.drifting && drift_tier(h.drift_t) == 2 {
@@ -659,7 +669,7 @@ fn update_hud(
     } else if h.drifting && drift_tier(h.drift_t) >= 1 {
         "DIRT DRIFT"
     } else if h.spur_t > 0.0 {
-        "SPURRED"
+        if race.chariot { "WHIPPED" } else { "SPURRED" }
     } else {
         ""
     };
@@ -691,6 +701,7 @@ fn update_hud(
                 Some(l) => l.to_string(),
                 None => h.item.map(|i| i.label().to_string()).unwrap_or_default(),
             },
+            HudText::ChipTime(Chip::Buffalo) if race.chariot => "CHARIOT".into(),
             HudText::ChipTime(c) => chip_state(h, *c).2,
             HudText::StandNum(i) => slot_place(*i).map(|p| p.to_string()).unwrap_or_default(),
             HudText::StandName(i) => slot_place(*i)

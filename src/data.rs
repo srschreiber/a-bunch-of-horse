@@ -713,6 +713,8 @@ pub struct MapDef {
     pub arena: bool,
     /// Cloud Nine: a rainbow road in the sky. Everyone has wings the whole race, and it's fast.
     pub cloud: bool,
+    /// Chariot race: a wider road with no shortcuts and no ramp.
+    pub chariot: bool,
 }
 
 /// What kind of event a race is. The run picks one per race; plain races are the most common.
@@ -723,6 +725,8 @@ pub enum GameMode {
     Eliminator,
     /// The arena: guns and nasty items, last one standing wins.
     Deathmatch,
+    /// Everyone pulls a chariot, very fast: whips for spurs, rockets for carrots, no transformations.
+    Chariot,
 }
 
 /// The deathmatch arena: the Dust Bowl, a big round field of dirt (see track::ARENA_R). The loop here is only used to lay things out.
@@ -737,6 +741,7 @@ pub fn arena_map() -> MapDef {
         light: 1.05,
         arena: true,
         cloud: false,
+        chariot: false,
     }
 }
 
@@ -758,6 +763,7 @@ pub fn map_for(race_index: usize) -> MapDef {
             light: 1.2,
             arena: false,
             cloud: true,
+            chariot: false,
         },
         0 => MapDef {
             name: "Meadow Downs",
@@ -773,6 +779,7 @@ pub fn map_for(race_index: usize) -> MapDef {
             light: 1.0,
             arena: false,
             cloud: false,
+            chariot: false,
         },
         1 => MapDef {
             name: "Bean Valley Speedway",
@@ -787,6 +794,7 @@ pub fn map_for(race_index: usize) -> MapDef {
             light: 1.1,
             arena: false,
             cloud: false,
+            chariot: false,
         },
         2 => MapDef {
             // the mountain course: one long switchback climb to the pass, then a screaming descent
@@ -803,6 +811,7 @@ pub fn map_for(race_index: usize) -> MapDef {
             light: 0.95,
             arena: false,
             cloud: false,
+            chariot: false,
         },
         3 => MapDef {
             name: "Haunted Hayfield",
@@ -818,6 +827,7 @@ pub fn map_for(race_index: usize) -> MapDef {
             light: 0.45,
             arena: false,
             cloud: false,
+            chariot: false,
         },
         _ => MapDef {
             name: "The Neigh-tional Championship",
@@ -834,6 +844,7 @@ pub fn map_for(race_index: usize) -> MapDef {
             light: 1.0,
             arena: false,
             cloud: false,
+            chariot: false,
         },
     }
 }
@@ -888,8 +899,8 @@ pub struct Run {
     pub weapon: u8,
     /// Equipped [Q] transformation (FORM_*).
     pub form: u8,
-    /// Quick Deathmatch from the menu: one match in the arena, then the run is over.
-    pub deathmatch: bool,
+    /// Quick play from the menu: one race in this mode, then the run is over.
+    pub solo: Option<GameMode>,
     /// Staked with the bookie on the next race: [you win, you finish in the top 5].
     pub bets: [u32; 2],
     /// Per-run seed for picking each race's mode.
@@ -912,7 +923,7 @@ impl Default for Run {
             owned: [false; NUM_GEAR],
             weapon: 0,
             form: CHOSEN_FORM.load(std::sync::atomic::Ordering::Relaxed),
-            deathmatch: false,
+            solo: None,
             bets: [0; 2],
             seed: rand::random(),
         }
@@ -927,12 +938,13 @@ impl Run {
     /// This race's mode. The first race is always a plain race; after that about 60% races, 20%
     /// eliminators, 20% deathmatches. Online, everyone derives the same mode from the race number.
     pub fn mode(&self, online: bool) -> GameMode {
-        if self.deathmatch {
-            return GameMode::Deathmatch;
+        if let Some(m) = self.solo {
+            return m;
         }
-        // test runs: HORSE_MODE=race|elim|dm
+        // test runs: HORSE_MODE=race|elim|dm|chariot
         match std::env::var("HORSE_MODE").as_deref() {
             Ok("dm") => return GameMode::Deathmatch,
+            Ok("chariot") => return GameMode::Chariot,
             Ok("elim") => return GameMode::Eliminator,
             Ok("race") => return GameMode::Race,
             _ => {}
@@ -943,8 +955,9 @@ impl Run {
         let seed = if online { 0x9e37_79b9 } else { self.seed };
         let h = (self.race_index as u32 ^ seed).wrapping_mul(2_654_435_761).rotate_left(13).wrapping_mul(2_246_822_519);
         match h % 100 {
-            0..=59 => GameMode::Race,
-            60..=79 => GameMode::Eliminator,
+            0..=44 => GameMode::Race,
+            45..=62 => GameMode::Eliminator,
+            63..=82 => GameMode::Chariot,
             _ => GameMode::Deathmatch,
         }
     }
