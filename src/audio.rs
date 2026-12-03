@@ -556,7 +556,7 @@ fn taunts(
         net.shouted.push(me);
         let i = rng.gen_range(0..TAUNTS.len());
         callout.say(format!("\"{}\"", TAUNTS[i]), Color::srgb(1.0, 0.75, 0.4), 2.2);
-        play(&mut commands, &sounds.taunts[i], 1.0, rng.gen_range(0.9..1.0));
+        play(&mut commands, &sounds.taunts[i], 1.0, rng.gen_range(0.96..1.04));
         if net.active() {
             let slot = net.local_slot();
             net.out_shouts.push(crate::net::Shout { slot, taunt: Some(i as u8) });
@@ -569,7 +569,7 @@ fn taunts(
         match sh.taunt {
             Some(i) if (i as usize) < TAUNTS.len() => {
                 feed.lines.push((format!("{}: \"{}\"", p.name, TAUNTS[i as usize]), 6.0));
-                play(&mut commands, &sounds.taunts[i as usize], 0.85, rng.gen_range(0.85..0.95));
+                play(&mut commands, &sounds.taunts[i as usize], 0.85, rng.gen_range(0.9..1.06));
             }
             Some(_) => {}
             None => {
