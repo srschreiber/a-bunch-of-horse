@@ -803,7 +803,7 @@ pub fn item_sim(
                 it.aux = it.age;
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
                 for (he, mut h) in &mut horses {
-                    if it.hit.contains(&he) || Some(he) == it.owner || h.safe() || h.fall_t > 0.0 || h.lep_t > 0.0 || h.pos.distance(p2) > 6.5 {
+                    if it.hit.contains(&he) || Some(he) == it.owner || h.safe() || h.fall_t > 0.0 || h.lep_t > 0.0 || h.air() > 0.8 || h.pos.distance(p2) > 6.5 {
                         continue;
                     }
                     it.hit.push(he);

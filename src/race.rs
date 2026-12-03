@@ -245,7 +245,7 @@ const HURDLE_CLEAR: f32 = 0.5;
 /// Pegasus cruising height: 10 feet.
 pub const PEGASUS_ALT: f32 = 3.0;
 /// Seconds after a hit during which other rivals can't hit you.
-pub const MERCY: f32 = 14.0;
+pub const MERCY: f32 = 20.0;
 /// Pegasus Wings item: flight time.
 pub const WINGS_TIME: f32 = 6.0;
 /// Golden Carrot: seconds of being solid gold (fast, and nothing can hurt you).
@@ -2213,7 +2213,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             // doesn't string out. Small, so the sharper rider still pulls clear.
             let pack = ((ai_lead - h.progress - 40.0) / 1800.0).clamp(0.0, 0.035);
             let push = (gap / 900.0).clamp(-0.025 * (1.0 - press), 0.055 + 0.055 * press) + 0.025 * press;
-            (1.0 + push + pack) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
+            // better riders are simply a touch quicker
+            (1.0 + push + pack + 0.03 * h.stats.ai_skill) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
         };
     }
 }

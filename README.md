@@ -90,7 +90,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - **Boosts:** spur, carrot, drift boosts, pads and items add up with diminishing returns. One boost is a big kick, but stacking three doesn't triple your speed. The tachometer is scaled to your horse: white fills to your own top speed, and gold and red show how far a boost takes you past it. A crunch and a ding play when the carrot is fully charged.
 - **Health:** damage from rivals, hurdles and cows. At 0 the horse flips onto its back, the rider is launched, and you're reset onto the track.
 - **Health and carrot** are two big upright bars on the far right, and your spurs sit under your horse. When either is fully charged, the button to press shakes above it. When the carrot's ready, somebody very excited squeaks about it.
-- **Getting hit** knocks off a bit of speed over a moment instead of stopping you dead, and then nobody else can hit you for a few seconds.
+- **Getting hit** knocks off a bit of speed over a moment instead of stopping you dead, and then nobody can hit you again for about 20 seconds (not in deathmatches).
 - **Bigfoot** (eliminators): he comes for whoever is last and takes about 8 s to catch them. Pass somebody and he goes after them instead.
 - **Open course, no fences:** past the dirt edge you're on grass, which cuts your top speed by about 40%. About 34 m out, an invisible limit turns you back, so nobody cuts across the infield. Chevron signs on the outside of the sharper bends show which way the track goes; run into one and you knock it flat and lose half your speed (signs by the shortcut mouths too). Shortcut trails still have edge posts.
 - **Spurs:** your cowboy wears real spurs. On every spur his heels swing out and jab, and gold sparks jingle off them. Each charge takes about 5.5 s to come back. **Gentle Spurs** speeds that up; **Silver Spurs** / **Golden Rowels** from the outfitter add charges.
@@ -125,7 +125,7 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
   - Every item has an **icon** in the item slot and over the "got" message. The item itself hangs off your horse's rump on a rope until you use it, where everyone can see it (`src/carry.rs`, `src/icons.rs`).
   - Item boxes spin a roulette in the item slot. The odds depend on your position, so the further back you are, the bigger the toys.
   - **pegasus wings**: fly 10 ft up for 6 s, over hurdles, cows, traps and grass, a lot faster. You can't bump anyone while you're up there.
-  - **firecrackers**: BANG. Every horse within 45 m panics for 3 s and swerves about on its own. The rest of the string lands in the road ahead of you and pops, sizzles and throws sparks for 9 s, frightening everyone else who rides past.
+  - **firecrackers**: BANG. Every horse within 45 m panics for 3 s and swerves about on its own. The rest of the string lands in the road ahead of you and pops, sizzles and throws sparks for 9 s, frightening everyone else who rides through. Jump it.
   - **UFO (cow delivery)** (very back of the pack, rare): a saucer flies over the leader and drops a gigantic cow on them. Only a golden carrot saves them, and anyone close by is under the cow too.
   - **whoopie cushion**: a huge pink one, left in the road. Whoever rides over it farts and hops. Good for three riders.
   - With 20 riders the odds are tuned so the big stuff is rare. Up front you mostly get junk; the nastiest items only really turn up at the very back. **Saddle Bags** let you carry a second item (the BAG slot above your item).
