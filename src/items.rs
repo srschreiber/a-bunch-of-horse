@@ -238,8 +238,8 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
         0..=2 => &[
             (Item::WhoopieCushion, 24.0),
             (Item::BeanCan, 14.0),
-            (Item::Haybale, 16.0),
-            (Item::GoldenCarrot, 14.0),
+            (Item::Haybale, 7.0),
+            (Item::GoldenCarrot, 18.0),
             (Item::BearTrap, 12.0),
             (Item::PoopBomb, 3.0),
             (Item::Lasso, 5.0),
@@ -250,20 +250,20 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::WhoopieCushion, 12.0),
             (Item::GoldenCarrot, 13.0),
             (Item::BeanCan, 10.0),
-            (Item::GhostPepper(3), 6.0),
-            (Item::Pegasus, 10.0),
+            (Item::GhostPepper(3), 4.0),
+            (Item::Pegasus, 11.0),
             (Item::Moonshine, 8.0),
             (Item::Lasso, 8.0),
             (Item::PoopBomb, 4.0),
             (Item::Firecracker, 6.0),
             (Item::Tornado, 5.0),
-            (Item::Haybale, 6.0),
-            (Item::BearTrap, 5.0),
+            (Item::Haybale, 3.0),
+            (Item::BearTrap, 4.0),
             (Item::Ram, 4.0),
         ],
         _ => &[
-            (Item::GhostPepper(3), 8.0),
-            (Item::Pegasus, 16.0),
+            (Item::GhostPepper(3), 5.0),
+            (Item::Pegasus, 17.0),
             (Item::Moonshine, 12.0),
             (Item::GoldenCarrot, 11.0),
             (Item::Lasso, 8.0),
@@ -653,6 +653,7 @@ pub const MULE_TIME: f32 = 6.0;
 
 // ============================================================ item things in the world (authority)
 
+#[track_caller]
 fn hurt(h: &mut Horse, by: Option<Entity>, dmg: f32, race: &mut RaceState, callout: &mut Callout, feed: &mut Feed) {
     h.tag_hit(by);
     h.health -= dmg * h.stats.armor[1];

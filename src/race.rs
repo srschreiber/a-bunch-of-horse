@@ -1911,14 +1911,14 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                 }
             }
         }
-        c.buffalo = h.buffalo_cd <= 0.0 && rng.gen::<f32>() < dt * 0.2;
+        c.buffalo = h.buffalo_cd <= 0.0 && rng.gen::<f32>() < dt * if race.deathmatch { 0.3 } else { 0.04 };
         // AI holds fire for the opening seconds: the pack is bunched up and humans start at the back.
         let opening = race.time < 5.0;
         c.shoot = !opening
             && h.gun_cd <= 0.0
             // AI riders wait for the lock-on circle to close too (sharp ones don't wait for long: see lock_time)
             && (h.lock_k >= 1.0 || h.stats.weapon == 2)
-            && rng.gen::<f32>() < dt * if race.deathmatch { 4.0 } else { 0.25 }
+            && rng.gen::<f32>() < dt * if race.deathmatch { 4.0 } else { 0.12 }
             && others.iter().any(|(p, down)| {
                 let d = *p - h.pos;
                 let (lo, hi, cone) = match h.stats.weapon {
@@ -1931,7 +1931,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         c.kick = !opening
             && h.stats.kick_recharge > 0.0
             && h.kick_cd <= 0.0
-            && rng.gen::<f32>() < dt * if race.deathmatch { 3.0 } else { 0.5 }
+            && rng.gen::<f32>() < dt * if race.deathmatch { 3.0 } else { 0.2 }
             && progs.iter().any(|&o| {
                 let g = h.progress - o;
                 g > 1.0 && g < 9.0
@@ -2793,9 +2793,11 @@ fn horse_collisions(
         .map(|(e, h)| (e, h.pos, h.progress, h.name.clone(), h.human))
         .collect();
     for (ke, kp, kprog, kname, kplayer) in &kickers {
-        for (_, mut h) in &mut q {
+        // a kick lands on one horse: the nearest one right behind you
+        let victim = q.iter().filter(|(_, h)| { let g = kprog - h.progress; g > 0.5 && g < 12.0 && h.pos.distance(*kp) < 12.0 && h.fall_t <= 0.0 }).min_by(|a, b| a.1.pos.distance(*kp).total_cmp(&b.1.pos.distance(*kp))).map(|(e, _)| e);
+        for (ve, mut h) in &mut q {
             let gap = kprog - h.progress;
-            if gap > 0.5 && gap < 12.0 && h.pos.distance(*kp) < 12.0 && h.fall_t <= 0.0 {
+            if Some(ve) == victim && gap > 0.5 && gap < 12.0 && h.pos.distance(*kp) < 12.0 && h.fall_t <= 0.0 {
                 h.speed *= 0.45;
                 h.trap_t = 0.8;
                 h.tag_hit(Some(*ke));
