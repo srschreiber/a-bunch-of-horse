@@ -38,6 +38,8 @@ pub enum Sfx {
     Thud,
     /// You ran into a hurdle / cow: "That's a bunch of horse."
     Bunch,
+    /// Whoopie cushion.
+    Fart,
 }
 
 /// Sounds requested by gameplay code that can't be inferred from horse state.
@@ -488,6 +490,7 @@ fn race_sounds(
                 }
             }
             Sfx::Snap => play(&mut commands, &sounds.snap, 0.8 * att, rng.gen_range(0.95..1.05)),
+            Sfx::Fart => play(&mut commands, &rnd(&sounds.farts), 1.0 * att, rng.gen_range(0.85..1.3)),
             Sfx::Thud => play(&mut commands, &sounds.thud, 0.7 * att, 1.0),
             Sfx::Bunch => announce(&mut commands, "bunch", true, &mut ann),
         }
@@ -937,66 +940,315 @@ fn midi(n: f32) -> f32 {
     440.0 * 2f32.powf((n - 69.0) / 12.0)
 }
 
-/// Banjo-roll hoedown in G: alternating bass, washboard on the off-beat, optional fiddle.
+const MAJOR: [f32; 7] = [0.0, 2.0, 4.0, 5.0, 7.0, 9.0, 11.0];
+
+/// Move `n` by `steps` degrees of the major scale on `key` (n is snapped onto the scale first).
+fn scale_step(n: f32, key: f32, steps: i32) -> f32 {
+    let rel = n - key;
+    let oct = (rel / 12.0).floor();
+    let pc = rel - oct * 12.0;
+    let deg = MAJOR.iter().enumerate().min_by(|a, b| (a.1 - pc).abs().partial_cmp(&(b.1 - pc).abs()).unwrap()).unwrap().0 as i32;
+    let d = deg + oct as i32 * 7 + steps;
+    key + d.div_euclid(7) as f32 * 12.0 + MAJOR[d.rem_euclid(7) as usize]
+}
+
+fn chord_tones(root: f32, minor: bool) -> [f32; 3] {
+    [root, root + if minor { 3.0 } else { 4.0 }, root + 7.0]
+}
+
+/// Nearest tone of the chord (any octave) to `n`.
+fn nearest_chord_tone(n: f32, ch: [f32; 3]) -> f32 {
+    let mut best = ch[0];
+    for k in -2..=3 {
+        for c in ch {
+            let v = c + 12.0 * k as f32;
+            if (v - n).abs() < (best - n).abs() {
+                best = v;
+            }
+        }
+    }
+    best
+}
+
+/// Short noise burst (washboard, hi-hat, clap). `bright` takes the difference of samples (thin, hissy).
+fn noise_hit(out: &mut [f32], t: f32, len: f32, amp: f32, decay: f32, bright: bool, n: &mut Noise) {
+    let s0 = (t * SR as f32) as usize;
+    let mut prev = 0.0;
+    for j in 0..(len * SR as f32) as usize {
+        if s0 + j >= out.len() {
+            break;
+        }
+        let x = n.next();
+        let v = if bright { x - prev } else { x };
+        prev = x;
+        out[s0 + j] += v * amp * (-(j as f32) / SR as f32 * decay).exp();
+    }
+}
+
+fn kick(out: &mut [f32], t: f32, amp: f32) {
+    let s0 = (t * SR as f32) as usize;
+    let mut ph = 0.0f32;
+    for j in 0..(0.3 * SR as f32) as usize {
+        if s0 + j >= out.len() {
+            break;
+        }
+        let tt = j as f32 / SR as f32;
+        ph += (45.0 + 90.0 * (-tt * 30.0).exp()) / SR as f32;
+        out[s0 + j] += (TAU * ph).sin() * amp * (-tt * 9.0).exp();
+    }
+}
+
+fn snare(out: &mut [f32], t: f32, amp: f32, n: &mut Noise) {
+    let s0 = (t * SR as f32) as usize;
+    for j in 0..(0.18 * SR as f32) as usize {
+        if s0 + j >= out.len() {
+            break;
+        }
+        let tt = j as f32 / SR as f32;
+        out[s0 + j] += amp * ((TAU * 185.0 * tt).sin() * 0.6 * (-tt * 30.0).exp() + n.next() * 0.7 * (-tt * 16.0).exp());
+    }
+}
+
+/// Bowed fiddle note: two slightly detuned saws, scooped attack, delayed vibrato.
+fn fiddle_note(out: &mut [f32], t: f32, dur: f32, note: f32, amp: f32) {
+    let f = midi(note);
+    let s0 = (t * SR as f32) as usize;
+    let len = (dur * SR as f32) as usize;
+    let (mut p1, mut p2) = (0.0f32, 0.3f32);
+    for j in 0..len {
+        if s0 + j >= out.len() {
+            break;
+        }
+        let tt = j as f32 / SR as f32;
+        let scoop = -0.4 * (1.0 - (tt * 25.0).min(1.0)); // slide up into the note
+        let vib = 0.011 * (TAU * 5.6 * tt).sin() * ((tt - 0.12) * 5.0).clamp(0.0, 1.0);
+        let fr = f * 2f32.powf(scoop / 12.0) * (1.0 + vib);
+        p1 = (p1 + fr / SR as f32).fract();
+        p2 = (p2 + fr * 1.004 / SR as f32).fract();
+        let k = j as f32 / len as f32;
+        let env = (tt * 30.0).min(1.0) * if k > 0.85 { (1.0 - k) / 0.15 } else { 1.0 } * (1.0 + 0.15 * (TAU * 3.0 * tt).sin());
+        out[s0 + j] += (p1 * 2.0 - 1.0 + p2 * 2.0 - 1.0) * 0.5 * amp * env;
+    }
+}
+
+struct Section {
+    /// (root midi, minor) per bar, before the key shift
+    prog: &'static [(f32, bool)],
+    /// semitones up from G (key change)
+    key: f32,
+    /// 0 = intro (banjo + washboard), 1 = verse, 2 = bridge, 3 = breakdown, 4 = all-in finale
+    kind: u8,
+}
+
+/// Hoedown in G with an arrangement: banjo intro, A tune, minor-ish B part, a stomp-and-clap breakdown,
+/// then the A tune again a step higher with everything in. Banjo rolls change per section, the bass walks
+/// into chord changes, drums (kick/snare/washboard hat), guitar strums, and a fiddle tune built from
+/// call-and-response phrases with a harmony line in the finale.
 fn hoedown(bpm: f32, fiddle: bool, seed: u32) -> Vec<f32> {
+    const G: f32 = 55.0;
+    const C: f32 = 60.0;
+    const D: f32 = 62.0;
+    const E: f32 = 52.0;
+    const A: f32 = 57.0;
+    const INTRO: &[(f32, bool)] = &[(G, false), (G, false), (D, false), (G, false)];
+    const VERSE: &[(f32, bool)] = &[
+        (G, false), (G, false), (C, false), (G, false), (G, false), (G, false), (D, false), (D, false),
+        (G, false), (G, false), (C, false), (G, false), (D, false), (D, false), (G, false), (G, false),
+    ];
+    const BRIDGE: &[(f32, bool)] = &[
+        (E, true), (E, true), (C, false), (C, false), (G, false), (G, false), (D, false), (D, false),
+        (E, true), (E, true), (C, false), (C, false), (A, true), (D, false), (G, false), (G, false),
+    ];
+    const BREAK: &[(f32, bool)] = &[(C, false), (C, false), (G, false), (G, false), (D, false), (D, false), (G, false), (D, false)];
+    let sections: Vec<Section> = if fiddle {
+        vec![
+            Section { prog: INTRO, key: 0.0, kind: 0 },
+            Section { prog: VERSE, key: 0.0, kind: 1 },
+            Section { prog: BRIDGE, key: 0.0, kind: 2 },
+            Section { prog: VERSE, key: 0.0, kind: 1 },
+            Section { prog: BREAK, key: 0.0, kind: 3 },
+            Section { prog: VERSE, key: 2.0, kind: 4 },
+        ]
+    } else {
+        vec![
+            Section { prog: INTRO, key: 0.0, kind: 0 },
+            Section { prog: VERSE, key: 0.0, kind: 1 },
+            Section { prog: BRIDGE, key: 0.0, kind: 2 },
+            Section { prog: BREAK, key: 0.0, kind: 3 },
+        ]
+    };
     let beat = 60.0 / bpm;
     let eighth = beat / 2.0;
-    // chord roots (midi) per bar: G G C G | G G D D | G G C G | D D G G
-    let bars = [55.0, 55.0, 60.0, 55.0, 55.0, 55.0, 62.0, 62.0, 55.0, 55.0, 60.0, 55.0, 62.0, 62.0, 55.0, 55.0];
-    let total = bars.len() as f32 * 4.0 * beat;
-    let mut out = vec![0.0; (total * SR as f32) as usize];
-    let mut rng_n = Noise(seed * 1013 + 7);
-    let roll = [0usize, 2, 4, 0, 2, 4, 0, 3]; // forward roll over chord tones
-    let mut melody_note = 74.0f32; // D5
-    let penta = [0.0, 2.0, 4.0, 7.0, 9.0, 12.0, 14.0, 16.0];
-    for (b, &root) in bars.iter().enumerate() {
-        let bar_t = b as f32 * 4.0 * beat;
-        let tones = [root, root + 4.0, root + 7.0, root + 12.0, 79.0]; // + high G drone (5th string)
-        for e in 0..8 {
-            let t = bar_t + e as f32 * eighth;
-            let note = tones[roll[e]] + 12.0;
-            pluck(&mut out, t, midi(note), 0.7, 0.32, 0.6, (b * 8 + e) as u32 + seed);
-            // washboard "chick" on every off-beat
-            if e % 2 == 1 {
-                let s0 = (t * SR as f32) as usize;
-                for j in 0..(0.05 * SR as f32) as usize {
-                    if s0 + j < out.len() {
-                        out[s0 + j] += rng_n.next() * 0.18 * (-(j as f32) / SR as f32 * 60.0).exp();
+    let bar_len = 4.0 * beat;
+    let n_bars: usize = sections.iter().map(|s| s.prog.len()).sum();
+    let mut out = vec![0.0; (n_bars as f32 * bar_len * SR as f32) as usize];
+    let mut rn = Noise(seed * 1013 + 7);
+    let rolls: [[usize; 8]; 3] = [
+        [0, 2, 4, 0, 2, 4, 0, 3], // forward roll
+        [3, 2, 0, 3, 2, 0, 3, 2], // backward roll
+        [0, 4, 1, 4, 2, 4, 1, 4], // alternating thumb
+    ];
+    // fiddle phrase rhythms (in eighths, each sums to 16 = two bars)
+    let rhythms: [&[usize]; 4] = [
+        &[1, 1, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2, 2],
+        &[2, 1, 1, 2, 1, 1, 1, 1, 1, 1, 1, 1, 2],
+        &[1, 1, 2, 1, 1, 2, 1, 1, 1, 1, 4],
+        &[1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2],
+    ];
+    let steps = [-2, -1, -1, 1, 1, 2, 0, 3, -3, 1, -1];
+    let mut note = 74.0f32;
+    let mut bar_i = 0usize;
+    for sec in &sections {
+        let key = G + sec.key;
+        let nb = sec.prog.len();
+        // fiddle phrases for this section: pairs share rhythm + contour (call and response)
+        let mut contour: Vec<i32> = vec![];
+        let mut rhythm: &[usize] = rhythms[0];
+        for b in 0..nb {
+            let (r0, minor) = sec.prog[b];
+            let root = r0 + sec.key;
+            let ch = chord_tones(root, minor);
+            let next_root = sec.prog.get(b + 1).map(|p| p.0 + sec.key).unwrap_or(root);
+            let bar_t = (bar_i + b) as f32 * bar_len;
+            let k = sec.kind;
+            let fill = b % 4 == 3; // last bar of each 4-bar phrase
+
+            // ---- banjo
+            if k != 3 {
+                let roll = &rolls[match k { 2 => 1, 4 => (b / 2) % 3, _ => (b / 4) % 2 * 2 }];
+                let tones = [root, ch[1], ch[2], root + 12.0, key + 24.0];
+                let amp = if k == 0 { 0.4 } else { 0.28 };
+                for e in 0..8 {
+                    let t = bar_t + e as f32 * eighth;
+                    let mut n = tones[roll[e]] + 12.0;
+                    // hammer-on now and then: start a step low and snap up
+                    if e == 2 && rn.next() > 0.3 {
+                        pluck(&mut out, t, midi(scale_step(n, key, -1)), 0.06, amp * 0.8, 0.6, (bar_i * 8 + e) as u32 + seed + 77);
+                        n = scale_step(n, key, 0);
+                        pluck(&mut out, t + 0.06, midi(n), 0.6, amp, 0.6, (bar_i * 8 + e) as u32 + seed);
+                        continue;
                     }
+                    pluck(&mut out, t, midi(n), 0.7, amp, 0.6, ((bar_i + b) * 8 + e) as u32 + seed);
                 }
             }
-        }
-        // boom-chick bass: root on 1 & 3, fifth on 2 & 4 (an octave down)
-        for q in 0..4 {
-            let t = bar_t + q as f32 * beat;
-            let n = if q % 2 == 0 { root - 12.0 } else { root - 5.0 };
-            pluck(&mut out, t, midi(n), beat * 1.1, 0.55, 0.25, 500 + (b * 4 + q) as u32);
-        }
-        // sawing fiddle tune on quarter notes, random walk over G pentatonic
-        if fiddle {
+
+            // ---- bass: boom-chick, walking into chord changes
             for q in 0..4 {
-                let step = (rng_n.next() * 2.5).round();
-                let cand = melody_note + step * 2.0;
-                let snapped = penta.iter().map(|p| 67.0 + p).min_by(|a, b| (a - cand).abs().partial_cmp(&(b - cand).abs()).unwrap()).unwrap();
-                melody_note = if q == 0 { root + 12.0 + if b % 2 == 0 { 7.0 } else { 12.0 } } else { snapped };
-                let f = midi(melody_note);
-                let t0 = bar_t + q as f32 * beat;
-                let s0 = (t0 * SR as f32) as usize;
-                let len = (beat * 0.95 * SR as f32) as usize;
-                let mut ph = 0.0f32;
-                for j in 0..len {
-                    if s0 + j >= out.len() {
-                        break;
+                let t = bar_t + q as f32 * beat;
+                let n = if q == 3 && next_root != root {
+                    scale_step(next_root - 12.0, key, if next_root > root { -1 } else { 1 })
+                } else if k == 3 && q % 2 == 1 {
+                    continue; // breakdown: half-time bass
+                } else if q % 2 == 0 {
+                    root - 12.0
+                } else {
+                    root - 5.0 // the fifth, below the root
+                };
+                pluck(&mut out, t, midi(n), beat * 1.1, 0.55, 0.25, 500 + ((bar_i + b) * 4 + q) as u32);
+            }
+
+            // ---- guitar strums on 2 and 4 (and the "and" of 4) in the bridge and finale
+            if k == 2 || k == 4 || (k == 1 && !fiddle) {
+                for (hit, amp) in [(1.0, 0.13), (3.0, 0.13), (3.5, 0.08)] {
+                    let t = bar_t + hit * beat;
+                    for (i, tn) in [ch[0], ch[1], ch[2], ch[0] + 12.0].iter().enumerate() {
+                        pluck(&mut out, t + i as f32 * 0.012, midi(tn + 12.0), 0.35, amp, 0.45, 900 + ((bar_i + b) * 16 + i) as u32);
                     }
-                    let tt = j as f32 / SR as f32;
-                    let vib = 1.0 + 0.008 * (TAU * 6.0 * tt).sin();
-                    ph = (ph + f * vib / SR as f32).fract();
-                    let saw = ph * 2.0 - 1.0;
-                    let env = (tt * 25.0).min(1.0) * (1.0 - j as f32 / len as f32).powf(0.3);
-                    out[s0 + j] += saw * 0.07 * env;
+                }
+            }
+
+            // ---- percussion
+            for e in 0..8 {
+                let t = bar_t + e as f32 * eighth;
+                match k {
+                    0 => {
+                        if e % 2 == 1 {
+                            noise_hit(&mut out, t, 0.05, 0.16, 60.0, false, &mut rn);
+                        }
+                    }
+                    3 => {
+                        // stomp-clap: kick on 1 & 3, clap (three quick bursts) on 2 & 4
+                        if e % 4 == 0 {
+                            kick(&mut out, t, 0.9);
+                        }
+                        if e % 4 == 2 {
+                            for d in 0..3 {
+                                noise_hit(&mut out, t + d as f32 * 0.011, 0.04, 0.22, 45.0, true, &mut rn);
+                            }
+                        }
+                    }
+                    _ => {
+                        if !fiddle {
+                            if e % 2 == 1 {
+                                noise_hit(&mut out, t, 0.05, 0.14, 60.0, false, &mut rn);
+                            }
+                            continue;
+                        }
+                        let full = k == 4 || k == 2;
+                        if e % 4 == 0 {
+                            kick(&mut out, t, if full { 0.85 } else { 0.6 });
+                        }
+                        if e % 4 == 2 {
+                            snare(&mut out, t, if full { 0.32 } else { 0.2 }, &mut rn);
+                        }
+                        // washboard hat on every eighth, accented on the off-beat
+                        noise_hit(&mut out, t, 0.04, if e % 2 == 1 { 0.16 } else { 0.07 }, 70.0, true, &mut rn);
+                        // snare roll fill at the end of each 8-bar half
+                        if b % 8 == 7 && e >= 6 {
+                            for d in 0..2 {
+                                snare(&mut out, t + d as f32 * eighth / 2.0, 0.16, &mut rn);
+                            }
+                        }
+                    }
+                }
+            }
+            if fill && k == 4 && b % 8 == 7 {
+                kick(&mut out, bar_t + 3.5 * beat, 0.7);
+            }
+
+            // ---- fiddle
+            if fiddle && k != 0 {
+                if b % 2 == 0 {
+                    let phrase = b / 2;
+                    if phrase % 2 == 0 {
+                        // new call: fresh rhythm and contour
+                        rhythm = if k == 3 { &[4, 4, 4, 4] } else { rhythms[((rn.next() * 0.5 + 0.5) * 3.99) as usize] };
+                        contour = rhythm.iter().map(|_| steps[((rn.next() * 0.5 + 0.5) * (steps.len() as f32 - 0.01)) as usize]).collect();
+                    }
+                    // play the two bars of this phrase (the response reuses the call's rhythm + contour on the new chords)
+                    let mut slot = 0usize;
+                    for (ni, &dur) in rhythm.iter().enumerate() {
+                        let bb = (b + slot / 8).min(nb - 1);
+                        let (cr, cm) = sec.prog[bb];
+                        let cch = chord_tones(cr + sec.key, cm);
+                        note = scale_step(note, key, contour[ni]);
+                        if slot % 2 == 0 {
+                            note = nearest_chord_tone(note, cch); // land on chord tones on the beat
+                        }
+                        while note > 86.0 {
+                            note -= 12.0;
+                        }
+                        while note < 67.0 {
+                            note += 12.0;
+                        }
+                        // the last note of a response resolves to the root
+                        if phrase % 2 == 1 && ni + 1 == rhythm.len() {
+                            note = nearest_chord_tone(note, [cr + sec.key; 3]);
+                        }
+                        let t = bar_t + slot as f32 * eighth;
+                        let d = dur as f32 * eighth * 0.97;
+                        let amp = if k == 3 { 0.05 } else { 0.075 };
+                        fiddle_note(&mut out, t, d, note, amp);
+                        if k == 4 {
+                            // harmony a third below
+                            fiddle_note(&mut out, t, d, scale_step(note, key, -2), amp * 0.55);
+                        }
+                        slot += dur;
+                    }
                 }
             }
         }
+        bar_i += nb;
     }
     lowpass(&mut out, 0.6);
     normalize(&mut out, 0.85);

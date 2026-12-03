@@ -3,7 +3,7 @@
 use bevy::prelude::*;
 
 pub const LAPS: i32 = 2;
-pub const RACES_PER_RUN: usize = 5;
+pub const RACES_PER_RUN: usize = 6;
 pub const MAX_STRIKES: u32 = 3;
 pub const MAX_GAS: f32 = 100.0;
 
@@ -229,7 +229,26 @@ pub struct HorseStats {
     /// AI riders only: driving skill 0..1 (racing line, corner speed, jump timing, item and boost smarts).
     #[serde(default)]
     pub ai_skill: f32,
+    /// What [Q] turns you into: FORM_NONE until you buy one at the outfitter.
+    #[serde(default)]
+    pub form: u8,
+    /// Drift grip from the Saddle: tighter slides (added to handling's drift quality).
+    #[serde(default)]
+    pub drift_grip: f32,
+    /// Drift boost charge rate from Sneakers (1 = stock): the boost tiers come sooner.
+    #[serde(default = "one")]
+    pub drift_charge: f32,
+    /// Saddle Bags: carry a second item.
+    #[serde(default)]
+    pub bags: bool,
 }
+
+pub const FORM_NONE: u8 = 0;
+pub const FORM_BUFFALO: u8 = 1;
+pub const FORM_RHINO: u8 = 2;
+pub const FORM_TREX: u8 = 3;
+pub const FORM_MOOSE: u8 = 4;
+pub const FORM_NAMES: [&str; 5] = ["Nothing", "Cape Buffalo", "Rhino", "T-Rex", "Moose"];
 
 fn one() -> f32 {
     1.0
@@ -244,11 +263,13 @@ fn three() -> u8 {
 impl HorseStats {
     pub fn base(b: Breed) -> Self {
         let i = b.info();
+        // Every breed rides the same: the breed is the look. All the difference comes from upgrades.
+        let lean = |_v: f32, mean: f32| mean;
         HorseStats {
-            top_speed: i.top_speed,
-            accel: i.accel,
-            handling: i.handling,
-            max_health: i.health,
+            top_speed: lean(i.top_speed, 28.2),
+            accel: lean(i.accel, 11.1),
+            handling: lean(i.handling, 2.55),
+            max_health: lean(i.health, 94.0),
             max_energy: 100.0,
             energy_regen: 9.0,
             spur_damage: 20.0,
@@ -271,6 +292,10 @@ impl HorseStats {
             bounty: 1.0,
             sponsor: 0,
             ai_skill: 0.6,
+            form: FORM_NONE,
+            drift_grip: 0.0,
+            drift_charge: 1.0,
+            bags: false,
         }
     }
 }
@@ -433,7 +458,12 @@ pub struct UpgradeDef {
     pub max: u8,
 }
 
-pub const NUM_UPGRADES: usize = 15;
+pub const NUM_UPGRADES: usize = 18;
+/// Where every skill stat starts (out of 15).
+pub const BASE_LEVEL: u8 = 3;
+pub const UP_BLINDERS: usize = 17;
+pub const UP_SADDLE: usize = 15;
+pub const UP_SNEAKERS: usize = 16;
 pub const UP_SPONSOR: usize = 13;
 pub const UP_BOUNTY: usize = 14;
 pub const UP_HELMET: usize = 12;
@@ -453,7 +483,7 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     UpgradeDef { name: "Handling", desc: "Sharper steering and drifting.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Rider Weight", desc: "Lighter rider: carrot bar refills faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Mule Kick", desc: "Mule Kick [C] recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Buffalo", desc: "Cape Buffalo [Q] lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Transformation", desc: "Your [Q] transformation (Cape Buffalo, Rhino, T-Rex or Moose, bought at the outfitter) lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster (and a slimmer horse turns better).", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Mud Hooves", desc: "Less slowdown when you run wide onto the grass.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef {
@@ -469,6 +499,27 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
         currency: Currency::Money,
         base_cost: 300,
         max: 4,
+    },
+    UpgradeDef {
+        name: "Saddle",
+        desc: "A proper saddle: you sit the drift instead of sliding off it. Tighter drifts per level.",
+        currency: Currency::Money,
+        base_cost: 220,
+        max: 5,
+    },
+    UpgradeDef {
+        name: "Sneakers",
+        desc: "Horseshoes, but they're sneakers. The drift boost charges up faster (+18% per level).",
+        currency: Currency::Money,
+        base_cost: 200,
+        max: 5,
+    },
+    UpgradeDef {
+        name: "Blinders",
+        desc: "The horse can't see what's coming, so it doesn't flinch. +12 max health per level.",
+        currency: Currency::Money,
+        base_cost: 180,
+        max: 5,
     },
 ];
 
@@ -488,21 +539,29 @@ pub struct GearDef {
     pub price: u32,
     /// Some(weapon index) if this replaces the pistol.
     pub weapon: Option<u8>,
+    /// Some(FORM_*) if this is a [Q] transformation (one equipped at a time).
+    pub form: Option<u8>,
 }
 
-pub const NUM_GEAR: usize = 7;
+pub const NUM_GEAR: usize = 12;
+pub const GEAR_BAGS: usize = 11;
 pub const GEAR_VEST: usize = 0;
 pub const GEAR_SILVER_SPURS: usize = 5;
 pub const GEAR_GOLD_SPURS: usize = 6;
 
 pub const GEAR: [GearDef; NUM_GEAR] = [
-    GearDef { name: "Bulletproof Vest", desc: "Cast iron, under the shirt. Bullets do 60% less, everything else 20% less.", price: 450, weapon: None },
-    GearDef { name: "Scattergun", desc: "Replaces the pistol. Wide spray of buckshot: brutal up close, useless far away.", price: 400, weapon: Some(1) },
-    GearDef { name: "Cavalry Sabre", desc: "Replaces the pistol. Swing at whoever's right beside you. MASSIVE damage, arm's reach only.", price: 350, weapon: Some(2) },
-    GearDef { name: "Dynamite Sticks", desc: "Replaces the pistol. Lob a lit stick ahead: big blast, hurts everyone near it.", price: 450, weapon: Some(3) },
-    GearDef { name: "Stun Grenades", desc: "Replaces the pistol. Lob a flashbang: little damage, but everyone nearby is dazed and slowed.", price: 350, weapon: Some(4) },
-    GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total).", price: 300, weapon: None },
-    GearDef { name: "Golden Rowels", desc: "Solid gold spurs. Two extra charges (5 total) and they come back 25% faster.", price: 700, weapon: None },
+    GearDef { name: "Bulletproof Vest", desc: "Cast iron, under the shirt. Bullets do 60% less, everything else 20% less.", price: 450, weapon: None, form: None },
+    GearDef { name: "Scattergun", desc: "Replaces the pistol. Wide spray of buckshot: brutal up close, useless far away.", price: 400, weapon: Some(1), form: None },
+    GearDef { name: "Cavalry Sabre", desc: "Replaces the pistol. Swing at whoever's right beside you. MASSIVE damage, arm's reach only.", price: 350, weapon: Some(2), form: None },
+    GearDef { name: "Dynamite Sticks", desc: "Replaces the pistol. Lob a lit stick ahead: big blast, hurts everyone near it.", price: 450, weapon: Some(3), form: None },
+    GearDef { name: "Stun Grenades", desc: "Replaces the pistol. Lob a flashbang: little damage, but everyone nearby is dazed and slowed.", price: 350, weapon: Some(4), form: None },
+    GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total).", price: 300, weapon: None, form: None },
+    GearDef { name: "Golden Rowels", desc: "Solid gold spurs. Two extra charges (5 total) and they come back 25% faster.", price: 700, weapon: None, form: None },
+    GearDef { name: "Cape Buffalo", desc: "[Q] turns your horse into a African Cape Buffalo for a few seconds: a bit faster, and it PLOWS anyone it touches.", price: 400, weapon: None, form: Some(FORM_BUFFALO) },
+    GearDef { name: "Rhino", desc: "[Q] turns your horse into a rhino. Same as the buffalo (faster, plows everyone), different horn.", price: 400, weapon: None, form: Some(FORM_RHINO) },
+    GearDef { name: "T-Rex", desc: "[Q] turns your horse into a T-Rex. Same as the buffalo (faster, plows everyone), much louder.", price: 400, weapon: None, form: Some(FORM_TREX) },
+    GearDef { name: "Moose", desc: "[Q] turns your horse into a bull moose. Same as the buffalo (faster, plows everyone), bigger antlers.", price: 400, weapon: None, form: Some(FORM_MOOSE) },
+    GearDef { name: "Saddle Bags", desc: "Leather bags either side: carry a second item. Pick up a horseshoe with your hands full and it goes in the bag.", price: 350, weapon: None, form: None },
 ];
 
 pub fn upgrade_cost(i: usize, lvl: u8) -> u32 {
@@ -530,12 +589,56 @@ pub struct MapDef {
     pub dirt: Color,
     pub sky: Color,
     pub light: f32,
+    /// Deathmatch arena: one wide ring of dirt, flat, no shortcuts, no ramp.
+    pub arena: bool,
+    /// Cloud Nine: a rainbow road in the sky. Everyone has wings the whole race, and it's fast.
+    pub cloud: bool,
+}
+
+/// What kind of event a race is. The run picks one per race; plain races are the most common.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GameMode {
+    Race,
+    /// A normal race, but every 15 s whoever is in last place is knocked out.
+    Eliminator,
+    /// The arena: guns and nasty items, last one standing wins.
+    Deathmatch,
+}
+
+/// The deathmatch arena: the Dust Bowl, a fat ring of dirt around a little infield island.
+pub fn arena_map() -> MapDef {
+    MapDef {
+        name: "The Dust Bowl (DEATHMATCH)",
+        poly: &[[0.0, -120.0, 70.0], [120.0, 0.0, 70.0], [0.0, 120.0, 70.0], [-120.0, 0.0, 70.0]],
+        hills: 0.0, hill_phase: 0.0, max_grade: 0.03,
+        ground: Color::srgb(0.7, 0.58, 0.38),
+        dirt: Color::srgb(0.72, 0.5, 0.32),
+        sky: Color::srgb(0.95, 0.72, 0.5),
+        light: 1.05,
+        arena: true,
+        cloud: false,
+    }
 }
 
 pub fn map_for(race_index: usize) -> MapDef {
     // Each track mixes long straights (top speed) with twisty sections (handling + drifting) and
     // real climbs and descents. Polygons run counter-clockwise; the first edge is the start straight.
-    match race_index % 5 {
+    match race_index % 6 {
+        5 => MapDef {
+            // the finale: up in the clouds, wings for everyone, rainbow underfoot
+            name: "Cloud Nine",
+            poly: &[
+                [-700.0, -180.0, 110.0], [500.0, -180.0, 110.0], [700.0, 40.0, 90.0], [420.0, 240.0, 80.0], [120.0, 120.0, 70.0],
+                [-160.0, 280.0, 80.0], [-480.0, 160.0, 70.0], [-760.0, 260.0, 90.0], [-820.0, 20.0, 90.0],
+            ],
+            hills: 70.0, hill_phase: 1.1, max_grade: 0.2,
+            ground: Color::srgb(0.95, 0.96, 1.0),
+            dirt: Color::WHITE,
+            sky: Color::srgb(0.45, 0.7, 1.0),
+            light: 1.2,
+            arena: false,
+            cloud: true,
+        },
         0 => MapDef {
             name: "Meadow Downs",
             poly: &[
@@ -548,6 +651,8 @@ pub fn map_for(race_index: usize) -> MapDef {
             dirt: Color::srgb(0.62, 0.46, 0.3),
             sky: Color::srgb(0.55, 0.78, 0.98),
             light: 1.0,
+            arena: false,
+            cloud: false,
         },
         1 => MapDef {
             name: "Bean Valley Speedway",
@@ -560,6 +665,8 @@ pub fn map_for(race_index: usize) -> MapDef {
             dirt: Color::srgb(0.7, 0.4, 0.25),
             sky: Color::srgb(0.98, 0.8, 0.6),
             light: 1.1,
+            arena: false,
+            cloud: false,
         },
         2 => MapDef {
             // the mountain course: one long switchback climb to the pass, then a screaming descent
@@ -574,6 +681,8 @@ pub fn map_for(race_index: usize) -> MapDef {
             dirt: Color::srgb(0.52, 0.44, 0.36),
             sky: Color::srgb(0.6, 0.74, 0.94),
             light: 0.95,
+            arena: false,
+            cloud: false,
         },
         3 => MapDef {
             name: "Haunted Hayfield",
@@ -587,6 +696,8 @@ pub fn map_for(race_index: usize) -> MapDef {
             dirt: Color::srgb(0.4, 0.3, 0.2),
             sky: Color::srgb(0.18, 0.12, 0.28),
             light: 0.45,
+            arena: false,
+            cloud: false,
         },
         _ => MapDef {
             name: "The Neigh-tional Championship",
@@ -601,6 +712,8 @@ pub fn map_for(race_index: usize) -> MapDef {
             dirt: Color::srgb(0.75, 0.6, 0.4),
             sky: Color::srgb(0.4, 0.7, 1.0),
             light: 1.0,
+            arena: false,
+            cloud: false,
         },
     }
 }
@@ -651,6 +764,12 @@ pub struct Run {
     /// Outfitter purchases, and which weapon is in hand.
     pub owned: [bool; NUM_GEAR],
     pub weapon: u8,
+    /// Equipped [Q] transformation (FORM_*).
+    pub form: u8,
+    /// Quick Deathmatch from the menu: one match in the arena, then the run is over.
+    pub deathmatch: bool,
+    /// Per-run seed for picking each race's mode.
+    pub seed: u32,
     /// Skill points bought with cash so far (each one costs more).
     pub sp_bought: u32,
 }
@@ -661,7 +780,8 @@ impl Default for Run {
             breed: Breed::Mustang,
             money: 0,
             skill_points: 0,
-            levels: [0; NUM_UPGRADES],
+            // every skill stat starts at level 3 of 15
+            levels: std::array::from_fn(|i| if UPGRADES[i].currency == Currency::Skill { BASE_LEVEL } else { 0 }),
             race_index: 0,
             strikes: 0,
             last: None,
@@ -669,6 +789,9 @@ impl Default for Run {
             look: RiderLook::load(),
             owned: [false; NUM_GEAR],
             weapon: 0,
+            form: FORM_NONE,
+            deathmatch: false,
+            seed: rand::random(),
             sp_bought: 0,
         }
     }
@@ -679,13 +802,42 @@ impl Run {
         Run { breed, ..default() }
     }
 
+    /// This race's mode. The first race is always a plain race; after that about 60% races, 20%
+    /// eliminators, 20% deathmatches. Online, everyone derives the same mode from the race number.
+    pub fn mode(&self, online: bool) -> GameMode {
+        if self.deathmatch {
+            return GameMode::Deathmatch;
+        }
+        // test runs: HORSE_MODE=race|elim|dm
+        match std::env::var("HORSE_MODE").as_deref() {
+            Ok("dm") => return GameMode::Deathmatch,
+            Ok("elim") => return GameMode::Eliminator,
+            Ok("race") => return GameMode::Race,
+            _ => {}
+        }
+        if self.race_index == 0 {
+            return GameMode::Race;
+        }
+        let seed = if online { 0x9e37_79b9 } else { self.seed };
+        let h = (self.race_index as u32 ^ seed).wrapping_mul(2_654_435_761).rotate_left(13).wrapping_mul(2_246_822_519);
+        match h % 100 {
+            0..=59 => GameMode::Race,
+            60..=79 => GameMode::Eliminator,
+            _ => GameMode::Deathmatch,
+        }
+    }
+
     pub fn is_over(&self) -> bool {
         self.race_index >= RACES_PER_RUN || self.strikes >= MAX_STRIKES
     }
 
     pub fn player_stats(&self) -> HorseStats {
         let mut s = HorseStats::base(self.breed);
-        let l = |i: usize| self.levels[i] as f32;
+        // skill stats start at BASE_LEVEL; only the levels bought on top of that change anything
+        let l = |i: usize| {
+            let lv = self.levels[i] as f32;
+            if UPGRADES[i].currency == Currency::Skill { (lv - BASE_LEVEL as f32).max(0.0) } else { lv }
+        };
         s.max_energy += 10.0 * l(0);
         s.energy_regen += 0.9 * l(0);
         s.spur_cooldown -= 0.22 * l(1);
@@ -706,6 +858,15 @@ impl Run {
         s.wall_damage *= 0.95f32.powf(l(UP_HELMET));        s.bounty = 1.0 + 0.2 * l(UP_BOUNTY);
         s.sponsor = self.levels[UP_SPONSOR];
         s.weapon = self.weapon;
+        s.form = self.form;
+        s.drift_grip = 0.12 * l(UP_SADDLE);
+        s.drift_charge = 1.0 + 0.18 * l(UP_SNEAKERS);
+        s.max_health += 12.0 * l(UP_BLINDERS);
+        s.bags = self.owned[GEAR_BAGS];
+        // Debug / test runs: HORSE_FORM=1 (buffalo) or 2 (pegasus) without buying it.
+        if let Some(f) = std::env::var("HORSE_FORM").ok().and_then(|v| v.parse::<u8>().ok()) {
+            s.form = f.min(FORM_MOOSE);
+        }
         if self.owned[GEAR_VEST] {
             s.armor = [0.4, 0.8];
         }
@@ -732,7 +893,15 @@ pub fn ordinal(n: usize) -> String {
     format!("{n}{suf}")
 }
 
-pub const RIVAL_NAMES: [&str; 12] = [
+pub const RIVAL_NAMES: [&str; 20] = [
+    "Dale Earnhoof",
+    "Bucky McBuckface",
+    "Trailer Park Tina",
+    "Cousin Earl",
+    "Whinnie the Pooh",
+    "Tractor Tom",
+    "Saddle Sore Sue",
+    "Biscuit",
     "Sir Gallops-a-Lot",
     "Hay Girl",
     "Neigh Sayer",

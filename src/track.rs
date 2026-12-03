@@ -16,7 +16,7 @@ pub const SAMPLES: usize = 1200;
 /// Nominal half-width; the real one varies along the lap (`Track::hw`).
 pub const HALF_WIDTH: f32 = 12.0;
 /// How far past the dirt edge you can run on the grass before an invisible limit turns you back.
-pub const RUNOFF: f32 = 22.0;
+pub const RUNOFF: f32 = 34.0;
 
 #[derive(Resource)]
 pub struct Track {
@@ -32,6 +32,8 @@ pub struct Track {
     pub elev: Vec<f32>,
     /// Optional shortcuts off the main loop.
     pub branches: Vec<Branch>,
+    /// Big-air ski jump on a long straight: (start s, length). Boosters up the ramp, a long flight off the lip.
+    pub ramp: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -40,6 +42,9 @@ pub enum Shortcut {
     GoatTrail,
     /// Longer, wide and gently curving: a top-speed build's dream.
     Highway,
+    /// A plank road floating on balloons, straight across the infield. Only reachable by jumping
+    /// on the trampoline beside the track; ride off its edge and you fall.
+    SkyRoad,
 }
 
 impl Shortcut {
@@ -47,15 +52,23 @@ impl Shortcut {
         match self {
             Shortcut::GoatTrail => "GOAT TRAIL",
             Shortcut::Highway => "OLD HIGHWAY",
+            Shortcut::SkyRoad => "SKY ROAD",
         }
     }
     pub fn blurb(self) -> &'static str {
         match self {
             Shortcut::GoatTrail => "short + twisty. bridge limit: skinny horses only (weight 1.5)",
             Shortcut::Highway => "long + fast. bring top speed",
+            Shortcut::SkyRoad => "held up by balloons. do NOT look down. stay off the edges",
         }
     }
 }
+
+/// Sky road deck height above the main track where it takes off.
+pub const SKY_H: f32 = 11.0;
+/// Big-air ramp: length along the track and height at the lip.
+pub const RAMP_LEN: f32 = 90.0;
+pub const RAMP_H: f32 = 9.0;
 
 /// Bridge weight limit on the Goat Trail (horse weight incl. snacks).
 pub const BRIDGE_LIMIT: f32 = 1.5;
@@ -424,9 +437,17 @@ impl Track {
                 hw[i] = (prev[(i + n - 1) % n] + 2.0 * prev[i] + prev[(i + 1) % n]) * 0.25;
             }
         }
-        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![] };
-        track.build_branches();
+        // the arena is one fat ring of dirt
+        let hw = if m.arena { vec![34.0; n] } else { hw };
+        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None };
+        if !m.arena {
+            track.build_branches();
+        }
         track.publish_ground();
+        track.lift_sky_roads();
+        if !m.arena {
+            track.place_ramp();
+        }
         track
     }
 
@@ -443,7 +464,8 @@ impl Track {
             let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
             for (k, w) in pts.windows(2).enumerate() {
                 cum += w[0].distance(w[1]);
-                if cum < 30.0 || cum > total - 30.0 || k % 3 != 0 {
+                // (the lead-in and lead-out run alongside the track for a while: don't count them)
+                if cum < 50.0 || cum > total - 50.0 || k % 3 != 0 {
                     continue;
                 }
                 let p = w[1];
@@ -476,8 +498,9 @@ impl Track {
         cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         for &(_, i, j, side) in cands.iter().take(60) {
             let a0 = edge(self, i, side, self.hw[i] - 1.0);
-            let a1 = edge(self, i, side, self.hw[i] + 22.0);
-            let b1 = edge(self, j, side, self.hw[j] + 22.0);
+            // peel off at a shallow angle (no handbrake turn to get in), rejoin the same way
+            let a1 = edge(self, i, side, self.hw[i] + 22.0) + self.tan[i] * 40.0;
+            let b1 = edge(self, j, side, self.hw[j] + 22.0) - self.tan[j] * 40.0;
             let b0 = edge(self, j, side, self.hw[j] - 1.0);
             let dir = (b1 - a1).normalize();
             let perp = Vec2::new(-dir.y, dir.x);
@@ -524,8 +547,8 @@ impl Track {
             let arc = self.cum[j] - self.cum[i];
             for side in [1.0f32, -1.0] {
                 let a0 = edge(self, i, side, self.hw[i] - 1.0);
-                let a1 = edge(self, i, side, self.hw[i] + 28.0);
-                let b1 = edge(self, j, side, self.hw[j] + 28.0);
+                let a1 = edge(self, i, side, self.hw[i] + 28.0) + self.tan[i] * 45.0;
+                let b1 = edge(self, j, side, self.hw[j] + 28.0) - self.tan[j] * 45.0;
                 let b0 = edge(self, j, side, self.hw[j] - 1.0);
                 let mid = (a1 + b1) * 0.5;
                 let out = (normal(self.tan[i]) * side + normal(self.tan[j]) * side).normalize_or_zero();
@@ -550,9 +573,128 @@ impl Track {
                 }
             }
         }
+        // ---- sky road: a straight-ish plank road on balloons across a big loop of the track.
+        // Starts above the track edge (you get there off the trampoline) and ramps down at the far end.
+        let mut cands: Vec<(f32, usize, usize, f32)> = vec![];
+        for i in (0..n).step_by(step) {
+            for j in ((i + step)..n).step_by(step) {
+                let arc = self.cum[j] - self.cum[i];
+                let chord = self.pts[j].distance(self.pts[i]);
+                if !(110.0..=300.0).contains(&chord) || arc < chord * 1.5 || arc > 700.0 || self.cum[i] < 120.0 || self.cum[j] > self.len - 90.0 {
+                    continue;
+                }
+                let side = (self.pts[j] - self.pts[i]).dot(normal(self.tan[i])).signum();
+                cands.push((arc - chord, i, j, side));
+            }
+        }
+        cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        for &(_, i, j, side) in cands.iter().take(80) {
+            if overlaps(self.cum[i], self.cum[j], &taken) {
+                continue;
+            }
+            // take off right above the dirt edge, a few metres past the trampoline
+            let a0 = edge(self, i, side, self.hw[i] - 2.0);
+            let a1 = edge(self, i, side, self.hw[i] + 18.0) + self.tan[i] * 30.0;
+            let b1 = edge(self, j, side, self.hw[j] + 22.0) - self.tan[j] * 40.0;
+            let b0 = edge(self, j, side, self.hw[j] - 1.0);
+            let mut poly = vec![a0, a1];
+            for q in 1..20 {
+                poly.push(a1.lerp(b1, q as f32 / 20.0));
+            }
+            poly.push(b1);
+            poly.push(b0);
+            let pts = smooth_resample(poly, 2.0);
+            if !clear(&pts, self) {
+                continue;
+            }
+            taken.push((self.cum[i], self.cum[j]));
+            self.push_branch(Shortcut::SkyRoad, pts, i, j, side, 5.0);
+            break;
+        }
         for b in &self.branches {
             println!("[horse] shortcut {:?}: {:.0} m (skips {:.0} m) side {}", b.kind, b.len, b.s_b - b.s_a, b.side);
         }
+    }
+
+    /// After the ground exists: raise the sky road's deck well clear of the hills under it, with a
+    /// ramp down onto the main track at the far end.
+    fn lift_sky_roads(&mut self) {
+        for b in self.branches.iter_mut().filter(|b| b.kind == Shortcut::SkyRoad) {
+            let n = b.pts.len();
+            let ea = b.elev[0];
+            let eb = b.elev[n - 1];
+            let ramp = 70.0;
+            let mut e: Vec<f32> = (0..n)
+                .map(|k| {
+                    let u = b.cum[k] / b.len;
+                    let float = (ground(b.pts[k]) + 8.0).max(ea + SKY_H + (eb - ea) * u);
+                    // the last stretch ramps down to the track
+                    let left = b.len - b.cum[k];
+                    if left < ramp {
+                        let f = (left / ramp).clamp(0.0, 1.0);
+                        let f = f * f * (3.0 - 2.0 * f);
+                        eb + (float - eb) * f
+                    } else {
+                        float
+                    }
+                })
+                .collect();
+            for _ in 0..12 {
+                let prev = e.clone();
+                for k in 1..n - 1 {
+                    e[k] = (prev[k - 1] + 2.0 * prev[k] + prev[k + 1]) * 0.25;
+                }
+            }
+            b.elev = e;
+        }
+    }
+
+    /// Find a long, straight run for the big-air ramp: the ramp itself plus a long landing that stays
+    /// straight, clear of the start line and the shortcut mouths.
+    fn place_ramp(&mut self) {
+        let n = self.n();
+        let (len, landing) = (RAMP_LEN, 260.0);
+        let mut best: Option<(f32, f32)> = None;
+        let mut s = 260.0;
+        while s + len + landing < self.len - 200.0 {
+            let busy = self.branches.iter().any(|b| s < b.s_b + 60.0 && s + len + landing > b.s_a - 60.0);
+            if !busy {
+                let i0 = self.cum.partition_point(|&c| c <= s).min(n - 1);
+                let i1 = self.cum.partition_point(|&c| c <= s + len + landing).min(n - 1);
+                let mut turn = 0.0;
+                for k in i0..i1 {
+                    turn += wrap_angle(heading_of(self.tan[k + 1]) - heading_of(self.tan[k])).abs();
+                }
+                if best.map_or(true, |(t, _)| turn < t) {
+                    best = Some((turn, s));
+                }
+            }
+            s += 20.0;
+        }
+        if let Some((turn, s0)) = best {
+            if turn < 0.6 {
+                self.ramp = Some((s0, len));
+                println!("[horse] ramp at {:.0} m (turning {:.2} rad over the run)", s0, turn);
+            }
+        }
+    }
+
+    /// Height of the ramp's surface above the track at distance s (0 off the ramp): a ski-jump curve.
+    pub fn ramp_h(&self, s: f32) -> f32 {
+        match self.ramp {
+            Some((s0, len)) if s >= s0 && s <= s0 + len => {
+                let u = (s - s0) / len;
+                RAMP_H * u.powf(1.7)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Where the trampoline sits for a sky road: on the dirt, near its edge, just before the take-off.
+    pub fn trampoline(&self, b: &Branch) -> (Vec2, Vec2) {
+        let s = b.s_a - 22.0;
+        let (p, t) = self.point_at(s);
+        (p + normal(t) * b.side * (self.hw_s(s) * 0.55), t)
     }
 
     fn push_branch(&mut self, kind: Shortcut, pts: Vec<Vec2>, i: usize, j: usize, side: f32, half_w: f32) {
@@ -578,7 +720,7 @@ impl Track {
     pub fn branch_mouth(&self, s: f32, side: f32) -> Option<usize> {
         self.branches.iter().position(|b| {
             b.side == side && {
-                let w = 2.0 * b.half_w + 8.0;
+                let w = 2.0 * b.half_w + 30.0;
                 (s >= b.s_a - 2.0 && s <= b.s_a + w) || (s >= b.s_b - w && s <= b.s_b + 2.0)
             }
         })
@@ -613,7 +755,8 @@ impl Track {
                 }
             }
         }
-        for b in &self.branches {
+        // (the sky road floats: it doesn't shape the ground)
+        for b in self.branches.iter().filter(|b| b.kind != Shortcut::SkyRoad) {
             for i in 0..b.n() {
                 let p = b.pts[i];
                 let lo = ((p - Vec2::splat(r) - origin) / cell).floor();
@@ -835,8 +978,20 @@ pub fn spawn_track(
 
     // Ground: heightfield terrain (flat by the track, hills beyond, mountains on the horizon)
     spawn_terrain(commands, meshes, mats, images, track, map);
-    spawn_grass_fields(commands, meshes, mats, track, map);
+    // (no grass up in the clouds)
+    if !map.cloud {
+        spawn_grass_fields(commands, meshes, mats, track, map);
+    }
     // Dirt: churned, pebbly, with darker hoof-worn racing lines
+    // Cloud Nine: the track is a rainbow (seven bands across the width, a little shimmer along it)
+    let rainbow_tex = map.cloud.then(|| {
+        make_texture(images, 128, 5, |u, v| {
+            let bands = [[0.95, 0.2, 0.2], [1.0, 0.55, 0.1], [1.0, 0.9, 0.15], [0.25, 0.85, 0.3], [0.2, 0.55, 1.0], [0.35, 0.3, 0.9], [0.7, 0.35, 0.95]];
+            let b = bands[((u * 7.0) as usize).min(6)];
+            let k = 0.9 + 0.1 * (v * 6.28 * 4.0).sin();
+            [b[0] * k, b[1] * k, b[2] * k]
+        })
+    });
     let dirt_tex = make_texture(images, 512, 23, |u, v| {
         let n = fbm(u, v, 23);
         let pebble = hash((u * 128.0) as i32, (v * 128.0) as i32, 9);
@@ -857,7 +1012,7 @@ pub fn spawn_track(
     let _ = dirt_mesh.generate_tangents();
     // Large-scale light/dark patches (world-space, non-repeating) so the 8 m texture tile doesn't
     // read as a pattern at speed: damp and dry dirt, worn patches.
-    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = dirt_mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+    if let (false, Some(bevy::mesh::VertexAttributeValues::Float32x3(p))) = (map.cloud, dirt_mesh.attribute(Mesh::ATTRIBUTE_POSITION)) {
         let cols: Vec<[f32; 4]> = p
             .iter()
             .map(|v| {
@@ -870,14 +1025,27 @@ pub fn spawn_track(
     }
     commands.spawn((
         Mesh3d(meshes.add(dirt_mesh)),
-        MeshMaterial3d(mats.add(StandardMaterial {
-            base_color: map.dirt,
-            base_color_texture: Some(dirt_tex.clone()),
-            normal_map_texture: Some(dirt_nrm),
-            perceptual_roughness: 0.9,
-            reflectance: 0.35,
-            cull_mode: None,
-            ..default()
+        MeshMaterial3d(mats.add(match &rainbow_tex {
+            // glowing rainbow road
+            Some(rt) => StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(rt.clone()),
+                emissive: LinearRgba::rgb(0.35, 0.35, 0.35),
+                emissive_texture: Some(rt.clone()),
+                perceptual_roughness: 0.3,
+                reflectance: 0.6,
+                cull_mode: None,
+                ..default()
+            },
+            None => StandardMaterial {
+                base_color: map.dirt,
+                base_color_texture: Some(dirt_tex.clone()),
+                normal_map_texture: Some(dirt_nrm),
+                perceptual_roughness: 0.9,
+                reflectance: 0.35,
+                cull_mode: None,
+                ..default()
+            },
         })),
         DespawnOnExit(GameState::Race),
     ));
@@ -964,21 +1132,21 @@ pub fn spawn_track(
                 let q = p + normal(t) * side * (track.hw_s(s) + 5.0);
                 if track.branch_mouth(s, side).is_none() {
                     let gy = ground(q);
-                    // face the riders coming in
+                    // face the riders coming in; one root so the whole sign can be knocked flat
                     let yaw = Quat::from_rotation_y(heading_of(-t));
-                    let base = v3(q, gy + 1.9);
-                    commands.spawn((Mesh3d(board.clone()), MeshMaterial3d(black_m.clone()), Transform::from_translation(base).with_rotation(yaw), DespawnOnExit(GameState::Race)));
-                    // a ">" pointing the way the track turns (two slanted bars, in front of the board)
                     let toward = -side; // arrow points toward the inside of the bend, as seen from the rider
-                    for (dy, ang) in [(0.25f32, 0.7f32), (-0.25, -0.7)] {
-                        let rot = yaw * Quat::from_rotation_z(ang * toward);
-                        let off = yaw * Vec3::new(0.0, dy, 0.08);
-                        commands.spawn((Mesh3d(bar.clone()), MeshMaterial3d(yellow_m.clone()), Transform::from_translation(base + off).with_rotation(rot).with_scale(Vec3::new(1.0, 0.62, 1.0)), DespawnOnExit(GameState::Race)));
-                    }
-                    for o in [-1.0f32, 1.0] {
-                        let lp = q + (yaw * Vec3::X).xz() * o;
-                        commands.spawn((Mesh3d(leg.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(v3(lp, gy + 0.8)), DespawnOnExit(GameState::Race)));
-                    }
+                    commands
+                        .spawn((Transform::from_translation(v3(q, gy)).with_rotation(yaw), Visibility::default(), crate::props::Solid::sign(1.5), DespawnOnExit(GameState::Race)))
+                        .with_children(|c| {
+                            c.spawn((Mesh3d(board.clone()), MeshMaterial3d(black_m.clone()), Transform::from_xyz(0.0, 1.9, 0.0)));
+                            // a ">" pointing the way the track turns (two slanted bars, in front of the board)
+                            for (dy, ang) in [(0.25f32, 0.7f32), (-0.25, -0.7)] {
+                                c.spawn((Mesh3d(bar.clone()), MeshMaterial3d(yellow_m.clone()), Transform::from_xyz(0.0, 1.9 + dy, 0.08).with_rotation(Quat::from_rotation_z(ang * toward)).with_scale(Vec3::new(1.0, 0.62, 1.0))));
+                            }
+                            for o in [-1.0f32, 1.0] {
+                                c.spawn((Mesh3d(leg.clone()), MeshMaterial3d(wood.clone()), Transform::from_xyz(o, 0.8, 0.0)));
+                            }
+                        });
                 }
             }
             s += 6.0;
@@ -992,9 +1160,11 @@ pub fn spawn_track(
     let yellow = flat(mats, Color::srgb(0.95, 0.8, 0.1));
     let trail = mats.add(StandardMaterial { base_color: map.dirt.mix(&Color::srgb(0.35, 0.25, 0.15), 0.4), base_color_texture: Some(dirt_tex.clone()), perceptual_roughness: 0.95, cull_mode: None, ..default() });
     let sign_board = meshes.add(Cuboid::new(4.0, 1.6, 0.15));
-    for b in &track.branches {
+    // (the sky road and its trampoline are built in props.rs)
+    for b in track.branches.iter().filter(|b| b.kind != Shortcut::SkyRoad) {
         let bw = b.half_w;
         match b.kind {
+            Shortcut::SkyRoad => {}
             Shortcut::GoatTrail => {
                 commands.spawn((Mesh3d(meshes.add(b.ribbon(-bw, bw, 0.0))), MeshMaterial3d(trail.clone()), DespawnOnExit(GameState::Race)));
             }
@@ -1040,12 +1210,15 @@ pub fn spawn_track(
         let board_m = flat(mats, if b.kind == Shortcut::Highway { Color::srgb(0.15, 0.4, 0.85) } else { Color::srgb(0.2, 0.55, 0.2) });
         let yaw = Quat::from_rotation_y(heading_of(track.tan[i]));
         let gy = ground(sp);
-        commands.spawn((Mesh3d(sign_board.clone()), MeshMaterial3d(board_m), Transform::from_translation(v3(sp, gy + 3.2)).with_rotation(yaw), DespawnOnExit(GameState::Race)));
-        commands.spawn((Mesh3d(ma.cube.clone()), MeshMaterial3d(white.clone()), Transform::from_translation(v3(sp, gy + 3.2) - track.tan[i].extend(0.0).xzy() * 0.1).with_rotation(yaw).with_scale(Vec3::new(3.0, 0.2, 0.05)), DespawnOnExit(GameState::Race)));
-        for o in [-1.6f32, 1.6] {
-            let pp = sp + normal(track.tan[i]) * o;
-            commands.spawn((Mesh3d(post.clone()), MeshMaterial3d(plank.clone()), Transform::from_translation(v3(pp, gy + 1.2)).with_scale(Vec3::new(1.0, 1.8, 1.0)), DespawnOnExit(GameState::Race)));
-        }
+        commands
+            .spawn((Transform::from_translation(v3(sp, gy)).with_rotation(yaw), Visibility::default(), crate::props::Solid::sign(2.0), DespawnOnExit(GameState::Race)))
+            .with_children(|c| {
+                c.spawn((Mesh3d(sign_board.clone()), MeshMaterial3d(board_m), Transform::from_xyz(0.0, 3.2, 0.0)));
+                c.spawn((Mesh3d(ma.cube.clone()), MeshMaterial3d(white.clone()), Transform::from_xyz(0.0, 3.2, -0.1).with_scale(Vec3::new(3.0, 0.2, 0.05))));
+                for o in [-1.6f32, 1.6] {
+                    c.spawn((Mesh3d(post.clone()), MeshMaterial3d(plank.clone()), Transform::from_xyz(o, 1.2, 0.0).with_scale(Vec3::new(1.0, 1.8, 1.0))));
+                }
+            });
     }
 
     // Scenery: trees, rocks, bushes, grass, flowers, hay, cows (spectating, judging), clouds
@@ -1072,7 +1245,9 @@ pub fn spawn_track(
     let rocks: Vec<Handle<Mesh>> = (0..5).map(|s| meshes.add(rock_mesh(300 + s))).collect();
     let mut placed = 0;
     let mut tries = 0;
-    while placed < 1400 && tries < 12000 {
+    // (no trees, rocks or cows up in the clouds)
+    let tree_target = if map.cloud { 0 } else { 1400 };
+    while placed < tree_target && tries < 12000 {
         tries += 1;
         // Clustered: woods are where the forest noise says so; open pasture near the track.
         let p = Vec2::new(rng.gen_range(-700.0..700.0), rng.gen_range(-700.0..700.0));

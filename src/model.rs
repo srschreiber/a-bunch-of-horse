@@ -68,6 +68,10 @@ pub struct HorseAnim {
     pub carrot_len: f32,
     /// 0..1: rearing up on the hind legs (start-line trick).
     pub rear: f32,
+    /// 0..1: Pegasus wings out.
+    pub wings: f32,
+    /// Which creature [Q] turns this horse into (FORM_*): buffalo, rhino, T-rex, moose.
+    pub form: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +79,8 @@ pub enum PartKind {
     Model,
     HorseGroup,
     BuffaloGroup,
+    /// Other [Q] transformations (same as the buffalo, different look): rhino, T-rex, moose.
+    FormGroup(u8),
     /// Mule Curse body (hidden unless cursed).
     MuleGroup,
     /// Sponsor logo patch; shown once the Sponsor Deal reaches this level.
@@ -95,6 +101,8 @@ pub enum PartKind {
     Pupil(f32),
     /// Body (false) or saggy belly (true); scaled by HorseAnim::fat.
     Fat(bool),
+    /// Pegasus wing on this side (+1 left, -1 right): grows out and flaps while flying.
+    Wing(f32),
 }
 
 #[derive(Component)]
@@ -263,6 +271,98 @@ pub fn spawn_horse_model(
                 }
             });
 
+            // ---------------- Rhino form
+            {
+                let hide = mat(mats, Color::srgb(0.5, 0.5, 0.52));
+                let horn_m = mat(mats, Color::srgb(0.85, 0.8, 0.7));
+                b.pivot(m, PartKind::FormGroup(2), Transform::IDENTITY).insert(Visibility::Hidden).with_children(|h| {
+                    b.ball(h, &hide, tf(0.0, 1.9, 0.0, 2.0, 1.9, 3.3));
+                    b.ball(h, &hide, tf(0.0, 1.8, 1.95, 1.1, 1.0, 1.5).with_rotation(Quat::from_rotation_x(0.25)));
+                    b.shape(h, &a.cone, &horn_m, tf(0.0, 2.25, 2.55, 0.4, 1.1, 0.4).with_rotation(Quat::from_rotation_x(0.45)));
+                    b.shape(h, &a.cone, &horn_m, tf(0.0, 2.3, 2.15, 0.25, 0.55, 0.25).with_rotation(Quat::from_rotation_x(0.3)));
+                    for s in [-1.0f32, 1.0] {
+                        b.shape(h, &a.cone, &hide, tf(0.32 * s, 2.45, 1.55, 0.2, 0.4, 0.15));
+                        b.shape(h, &a.sphere, &red_eye, tf(0.45 * s, 2.05, 2.15, 0.14, 0.14, 0.14));
+                    }
+                    for (x, z, off, front) in [(-0.6, 1.0, 0.0, true), (0.6, 1.0, 0.6, true), (-0.6, -1.0, PI, false), (0.6, -1.0, PI + 0.6, false)] {
+                        b.pivot(h, PartKind::Leg { off, front }, Transform::from_xyz(x, 1.2, z)).with_children(|l| {
+                            b.cap(l, &hide, 0.0, -0.55, 0.0, 0.3, 1.25);
+                        });
+                    }
+                });
+            }
+            // ---------------- T-Rex form: big head, tiny arms, two legs, a tail
+            {
+                let scales = mat(mats, Color::srgb(0.3, 0.5, 0.22));
+                let belly = mat(mats, Color::srgb(0.75, 0.72, 0.45));
+                b.pivot(m, PartKind::FormGroup(3), Transform::IDENTITY).insert(Visibility::Hidden).with_children(|h| {
+                    b.ball(h, &scales, tf(0.0, 2.6, 0.0, 1.6, 1.8, 3.0).with_rotation(Quat::from_rotation_x(-0.25)));
+                    b.ball(h, &belly, tf(0.0, 2.35, 0.25, 1.3, 1.3, 2.3).with_rotation(Quat::from_rotation_x(-0.25)));
+                    b.cube(h, &scales, tf(0.0, 3.75, 2.05, 1.0, 0.85, 1.8));
+                    b.cube(h, &scales, tf(0.0, 3.15, 2.0, 0.9, 0.3, 1.55).with_rotation(Quat::from_rotation_x(0.3)));
+                    for k in 0..5 {
+                        let z = 1.45 + k as f32 * 0.3;
+                        for s in [-1.0f32, 1.0] {
+                            b.shape(h, &a.cone, &white, tf(0.36 * s, 3.25, z, 0.1, 0.22, 0.1).with_rotation(Quat::from_rotation_x(PI)));
+                        }
+                    }
+                    for s in [-1.0f32, 1.0] {
+                        b.shape(h, &a.sphere, &red_eye, tf(0.45 * s, 4.0, 2.4, 0.15, 0.15, 0.15));
+                        b.cap(h, &scales, 0.45 * s, 2.55, 1.35, 0.09, 0.55).insert(Transform::from_xyz(0.45 * s, 2.55, 1.35).with_rotation(Quat::from_rotation_x(1.0)).with_scale(Vec3::new(0.18, 0.28, 0.18)));
+                    }
+                    b.ball(h, &scales, tf(0.0, 2.5, -2.6, 0.8, 0.75, 3.4).with_rotation(Quat::from_rotation_x(0.15)));
+                    for (x, off, front) in [(-0.6f32, 0.0f32, true), (0.6, PI, false)] {
+                        b.pivot(h, PartKind::Leg { off, front }, Transform::from_xyz(x, 2.0, -0.2)).with_children(|l| {
+                            b.cap(l, &scales, 0.0, -0.95, 0.0, 0.32, 2.0);
+                            b.cube(l, &scales, tf(0.0, -1.9, 0.3, 0.5, 0.2, 0.9));
+                        });
+                    }
+                });
+            }
+            // ---------------- Moose form: tall legs, droopy nose, big flat antlers
+            {
+                let fur = mat(mats, Color::srgb(0.33, 0.21, 0.12));
+                let antler = mat(mats, Color::srgb(0.85, 0.78, 0.6));
+                b.pivot(m, PartKind::FormGroup(4), Transform::IDENTITY)
+                    .insert((Visibility::Hidden, crate::real::WantsReal { breed, coat: Color::srgb(0.2, 0.12, 0.07), mane: Color::srgb(0.1, 0.07, 0.05), species: Some(crate::real::Species::Moose) }))
+                    .with_children(|h| {
+                    b.ball(h, &fur, tf(0.0, 2.4, 0.0, 1.7, 1.8, 3.2));
+                    b.ball(h, &fur, tf(0.0, 3.0, 0.9, 1.4, 1.3, 1.4));
+                    b.ball(h, &fur, tf(0.0, 3.05, 2.05, 0.75, 0.85, 1.5).with_rotation(Quat::from_rotation_x(0.35)));
+                    b.ball(h, &fur, tf(0.0, 2.6, 1.7, 0.25, 0.6, 0.25));
+                    for s in [-1.0f32, 1.0] {
+                        b.cube(h, &antler, tf(1.0 * s, 3.85, 1.6, 1.5, 0.12, 0.9).with_rotation(Quat::from_rotation_z(0.35 * s)));
+                        for k in 0..4 {
+                            b.cube(h, &antler, tf((0.55 + 0.35 * k as f32) * s, 4.1 + 0.12 * k as f32, 1.25 + 0.2 * (k % 2) as f32, 0.12, 0.55, 0.12));
+                        }
+                        b.shape(h, &a.sphere, &dark, tf(0.38 * s, 3.3, 2.2, 0.14, 0.14, 0.14));
+                    }
+                    for (x, z, off, front) in [(-0.5, 1.0, 0.0, true), (0.5, 1.0, 0.6, true), (-0.5, -1.0, PI, false), (0.5, -1.0, PI + 0.6, false)] {
+                        b.pivot(h, PartKind::Leg { off, front }, Transform::from_xyz(x, 1.7, z)).with_children(|l| {
+                            b.cap(l, &fur, 0.0, -0.8, 0.0, 0.2, 1.75);
+                        });
+                    }
+                });
+            }
+
+            // ---------------- Pegasus wings (hidden until summoned): three rows of feathers off the shoulders
+            {
+                let feather = mats.add(StandardMaterial { base_color: Color::srgb(0.98, 0.97, 0.93), emissive: LinearRgba::rgb(0.08, 0.08, 0.07), perceptual_roughness: 0.7, cull_mode: None, ..default() });
+                let tip = mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.88, 0.96), perceptual_roughness: 0.7, cull_mode: None, ..default() });
+                for s in [1.0f32, -1.0] {
+                    b.pivot(m, PartKind::Wing(s), Transform::from_xyz(0.45 * s, 2.35, 0.35)).insert(Visibility::Hidden).with_children(|w| {
+                        // arm of the wing
+                        b.ball(w, &feather, tf(0.9 * s, 0.1, 0.0, 1.9, 0.22, 0.6));
+                        // long flight feathers, fanning back
+                        for k in 0..6 {
+                            let x = (0.35 + 0.42 * k as f32) * s;
+                            let len = 1.0 + 0.18 * k as f32 - 0.03 * (k * k) as f32;
+                            b.ball(w, if k >= 4 { &tip } else { &feather }, tf(x, -0.02, -0.45 - len * 0.35, 0.36, 0.08, len).with_rotation(Quat::from_rotation_y(-0.18 * s * k as f32 / 5.0)));
+                        }
+                    });
+                }
+            }
+
             // ---------------- Mule Curse form: a scruffy grey donkey (hidden until cursed)
             b.pivot(m, PartKind::MuleGroup, Transform::from_scale(Vec3::splat(0.9)))
                 .insert((Visibility::Hidden, crate::real::WantsReal { breed: Breed::Donkey, coat: Color::srgb(0.48, 0.44, 0.4), mane: Color::srgb(0.2, 0.18, 0.16), species: Some(crate::real::Species::Donkey) }));
@@ -402,7 +502,7 @@ pub fn animate_parts(
                 let buzz = a.fold * (t * 45.0).sin() * 0.05;
                 let y = bob - 0.75 * a.fold * (1.0 - a.buffalo) + buzz + 2.2 * a.fall + a.air;
                 tr.translation = b.translation + Vec3::Y * y;
-                let jump_pitch = if a.air > 0.0 { -0.25 * (a.air / 1.9).min(1.0) } else { 0.0 };
+                let jump_pitch = if a.air > 0.0 && a.wings < 0.5 { -0.25 * (a.air / 1.9).min(1.0) } else { 0.0 };
                 tr.rotation = Quat::from_rotation_z(a.fall * PI + a.lean * (1.0 - a.fall)) * Quat::from_rotation_x(pitch + jump_pitch);
                 if a.rear > 0.0 {
                     // rear up around the hind hooves
@@ -423,7 +523,17 @@ pub fn animate_parts(
                 *vis = if a.mule >= 0.5 && a.buffalo < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
             }
             PartKind::BuffaloGroup => {
-                *vis = if a.buffalo >= 0.5 { Visibility::Inherited } else { Visibility::Hidden };
+                *vis = if a.buffalo >= 0.5 && a.form <= 1 { Visibility::Inherited } else { Visibility::Hidden };
+            }
+            PartKind::FormGroup(f) => {
+                *vis = if a.buffalo >= 0.5 && a.form == f { Visibility::Inherited } else { Visibility::Hidden };
+            }
+            PartKind::Wing(s) => {
+                *vis = if a.wings > 0.02 { Visibility::Inherited } else { Visibility::Hidden };
+                // big slow downstrokes, folded flat while they grow out
+                let flap = (t * 7.5).sin();
+                tr.rotation = Quat::from_rotation_z(s * (0.25 + 0.75 * flap) * a.wings) * Quat::from_rotation_x(-0.1 * flap);
+                tr.scale = Vec3::splat(a.wings.max(0.01));
             }
             PartKind::Leg { off, front } => {
                 let mut ang = (a.phase + off).sin() * 0.8 * run;

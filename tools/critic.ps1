@@ -36,6 +36,7 @@ $res = foreach ($l in $lines) {
     }
 }
 $nRaces = @($res | Where-Object Place -eq 1).Count
+$maxPlace = ($res | Measure-Object Place -Maximum).Maximum
 "=== HORSE critic report: $nRaces races ==="
 if ($nRaces -eq 0) { "no races finished"; return }
 
@@ -43,7 +44,7 @@ if ($nRaces -eq 0) { "no races finished"; return }
 $res | Group-Object Skill | Sort-Object { [double]$_.Name } | ForEach-Object {
     $g = $_.Group
     $wins = @($g | Where-Object Place -eq 1).Count
-    $last = @($g | Where-Object Place -eq 6).Count
+    $last = @($g | Where-Object Place -eq $maxPlace).Count
     "skill {0,4} {1,-7} avgPlace {2:N2}  wins {3,2} ({4,3:N0}%)  last {5,2}  avgTop {6:N1}  avgCombat {7,5:N0}  falls/race {8:N2}  grass s/race {9:N1}" -f $_.Name, ($(if ($g[0].Player) { "(you)" } else { "" })), ($g | Measure-Object Place -Average).Average, $wins, (100 * $wins / $g.Count), $last, ($g | Measure-Object Top -Average).Average, ($g | Measure-Object Combat -Average).Average, ($g | Measure-Object Falls -Average).Average, ($g | Measure-Object Grass -Average).Average
 }
 # Spearman-ish: correlation between roster rank and place among AIs
@@ -55,8 +56,8 @@ if ($ai.Count -gt 3) {
     "corr(skill, place) among AIs = {0:N2}   (-1 = pure skill, 0 = pure luck; aim for about -0.5 to -0.7)" -f ($cov / [math]::Sqrt($vx * $vy + 1e-9))
 }
 $winners = $res | Where-Object Place -eq 1
-$upsets = @($winners | Where-Object { -not $_.Player -and $_.Skill -le 0.3 }).Count
-"upsets (one of the 2 weakest AIs won): $upsets / $nRaces"
+$upsets = @($winners | Where-Object { -not $_.Player -and $_.Skill -le 0.35 }).Count
+"upsets (an AI of skill 0.35 or less won): $upsets / $nRaces"
 $times = $winners | Where-Object Time -gt 0
 if ($times) { "winning time avg {0:N1}s" -f ($times | Measure-Object Time -Average).Average }
 $gaps = foreach ($r in 1..($res | Measure-Object Race -Maximum).Maximum) {
@@ -70,7 +71,7 @@ $pw = $res | Group-Object Race | ForEach-Object { $_.Group | Sort-Object Combat 
 "points leader also won the race: {0} / {1}" -f @($pw | Where-Object Place -eq 1).Count, @($pw).Count
 "avg combat points per horse per race: {0:N0}" -f ($res | Measure-Object Combat -Average).Average
 
-"`n-- Hazards (per race, all 6 horses) --"
+"`n-- Hazards (per race, whole field) --"
 $count = { param($pat) @($lines | Where-Object { $_ -match $pat }).Count }
 "hurdles knocked: {0:N1}   cows hit: {1:N1}   wall hits: {2:N1}   wall wipeouts: {3:N1}" -f ((& $count 'hurdle knocked') / $nRaces), ((& $count 'cow hit:') / $nRaces), ((& $count 'wall hit:') / $nRaces), ((& $count 'wipeout=true') / $nRaces)
 
@@ -86,8 +87,8 @@ $res | Where-Object Player | ForEach-Object { "race {0}: place {1}  combat {2}  
 $runs = $lines | Where-Object { $_ -match 'run over' }
 $runs
 
-"`n-- Grid position (slot 0 = pole; humans start at 4-5) --"
-$res | Group-Object Roster | Sort-Object Name | ForEach-Object { "slot {0}: avgPlace {1:N2}  wins {2}" -f $_.Name, ($_.Group | Measure-Object Place -Average).Average, @($_.Group | Where-Object Place -eq 1).Count }
+"`n-- Grid position (slot 0 = pole; humans start at the back) --"
+$res | Group-Object Roster | Sort-Object { [int]$_.Name } | ForEach-Object { "slot {0}: avgPlace {1:N2}  wins {2}" -f $_.Name, ($_.Group | Measure-Object Place -Average).Average, @($_.Group | Where-Object Place -eq 1).Count }
 
 "`n-- Shortcuts: does taking one pay off? --"
 $took = @{}; $inRes = $false

@@ -15,7 +15,7 @@ use crate::net::Net;
 use crate::{AutoPlay, GameState, MainCamera, SkyMat};
 
 pub const FALL_TIME: f32 = 2.6;
-pub const NUM_RACERS: usize = 6;
+pub const NUM_RACERS: usize = 15;
 /// Global pace multiplier: everything goes this much faster than the breed stats say.
 pub const PACE: f32 = 1.35;
 /// Boost stacking soft cap: total boost approaches this (before PACE) however many you stack.
@@ -31,6 +31,7 @@ impl Plugin for RacePlugin {
             .init_resource::<Callout>()
             .init_resource::<Feed>()
             .init_resource::<CamShake>()
+            .init_resource::<MouseLook>()
             .add_systems(Startup, init_fx)
             .add_systems(OnEnter(GameState::Race), setup_race)
             .init_resource::<NextRoster>()
@@ -43,6 +44,7 @@ impl Plugin for RacePlugin {
                 Update,
                 (
                     crate::items::pre_physics,
+                    update_locks,
                     horse_physics,
                     crate::items::apply_item_uses,
                     crate::items::item_sim,
@@ -53,6 +55,7 @@ impl Plugin for RacePlugin {
                     guns,
                     flies_and_poop,
                     score_points,
+                    eliminator_tick,
                 )
                     .chain()
                     .in_set(RaceSet::Sim)
@@ -75,7 +78,8 @@ impl Plugin for RacePlugin {
                     .in_set(RaceSet::Visual),
             )
             .add_systems(Update, (host_apply_inputs, client_send_input, client_apply_snapshot, crate::items::client_items).chain().in_set(RaceSet::Net))
-            .add_systems(Update, (bounce_spectators, animate_pickups, animate_hurdles).run_if(in_state(GameState::Race)));
+            .add_systems(Update, (bounce_spectators, animate_pickups, animate_hurdles).run_if(in_state(GameState::Race)))
+            .add_systems(Update, grab_cursor);
     }
 }
 
@@ -122,6 +126,14 @@ pub enum Item {
     MuleCurse,
     /// Heat-seeking battering ram: charges down the track at the rider just ahead of you.
     Ram,
+    /// Sprout wings: fly 10 ft up over everything for a few seconds, a bit quicker. Can't bump anyone.
+    Pegasus,
+    /// A deafening firecracker: every horse nearby panics and swerves about on its own.
+    Firecracker,
+    /// A UFO flies over the leader and drops a gigantic cow on them. Can't miss. Anyone close by is also under the cow.
+    Ufo,
+    /// Does nothing. Makes a fart noise. That's the item.
+    WhoopieCushion,
 }
 
 impl Item {
@@ -144,6 +156,10 @@ impl Item {
             Item::Moonshine => "MOONSHINE",
             Item::MuleCurse => "MULE CURSE",
             Item::Ram => "BATTERING RAM",
+            Item::Pegasus => "PEGASUS WINGS",
+            Item::Firecracker => "M-80 FIRECRACKER",
+            Item::Ufo => "UFO (COW DELIVERY)",
+            Item::WhoopieCushion => "WHOOPIE CUSHION",
         }
     }
 }
@@ -216,6 +232,15 @@ const LEP_TOP3_GRACE: f32 = 2.0;
 const BRAKE_DECEL: f32 = 48.0;
 const JUMP_PEAK: f32 = 1.9;
 const HURDLE_CLEAR: f32 = 0.5;
+/// Pegasus cruising height: 10 feet.
+pub const PEGASUS_ALT: f32 = 3.0;
+/// Pegasus Wings item: flight time.
+pub const WINGS_TIME: f32 = 6.0;
+/// Trampoline launch: airtime and peak height (the sky road deck sits ~11 m up).
+pub const LAUNCH_TIME: f32 = 2.2;
+pub const LAUNCH_PEAK: f32 = 15.0;
+/// Firecracker: how long the horses within earshot panic.
+pub const PANIC_TIME: f32 = 3.0;
 const HURDLE_DAMAGE: f32 = 18.0;
 /// Where the hurdle rows sit, as fractions of the lap.
 const HURDLE_ROWS: [f32; 1] = [0.55];
@@ -354,6 +379,10 @@ pub struct Horse {
     fresh_hit: bool,
     hit_cd: f32,
     pub item: Option<Item>,
+    /// Saddle Bags: the item behind this one.
+    pub item2: Option<Item>,
+    /// Deathmatch: when this rider was knocked out of the match for good.
+    pub eliminated: Option<f32>,
     pub buffalo_t: f32,
     pub buffalo_cd: f32,
     pub kick_cd: f32,
@@ -389,6 +418,25 @@ pub struct Horse {
     pub out_warn_t: f32,
     /// Seconds spent mostly on the grass this race (critic stat).
     pub grass_t: f32,
+    /// Launch arc (trampoline, big-air ramp): time left, total time, peak height, and the height it
+    /// started from (the ramp lip), which it glides down from.
+    pub launch_t: f32,
+    pub launch_dur: f32,
+    pub launch_peak: f32,
+    pub launch_base: f32,
+    /// Height of the sky road deck above the ground under you (0 when not on it).
+    pub deck: f32,
+    /// Firecracker panic: the horse ignores the rider and swerves about.
+    pub panic_t: f32,
+    /// Pegasus Wings item: seconds of flight left.
+    pub wings_t: f32,
+    /// Where the gun points, relative to the horse's heading (the mouse swings it).
+    pub aim: f32,
+    /// Lock-on: the rival in the sights and how far the circle has closed (1 = locked, fire guided).
+    pub lock: Option<Entity>,
+    pub lock_k: f32,
+    /// Seconds left of the current panic swerve, and which way.
+    pub panic_swerve: (f32, f32),
 }
 
 #[derive(Component)]
@@ -415,11 +463,34 @@ const POOP_LOCK: f32 = 70.0;
 impl Horse {
     /// Height above the ground mid-jump.
     pub fn air(&self) -> f32 {
+        let fly = if self.flying() {
+            // climb to cruising height over half a second, glide down over the last second
+            PEGASUS_ALT * ((WINGS_TIME - self.wings_t) * 2.0).min(self.wings_t).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut up = fly.max(self.deck);
+        if self.launch_t > 0.0 {
+            up = up.max(self.launch_arc());
+        }
         if self.jump_t <= 0.0 {
-            return 0.0;
+            return up;
         }
         let x = 1.0 - self.jump_t / JUMP_TIME;
-        4.0 * JUMP_PEAK * x * (1.0 - x)
+        up.max(self.deck + 4.0 * JUMP_PEAK * x * (1.0 - x))
+    }
+    /// Height on the current launch arc.
+    pub fn launch_arc(&self) -> f32 {
+        let x = (1.0 - self.launch_t / self.launch_dur.max(0.1)).clamp(0.0, 1.0);
+        self.launch_base * (1.0 - x) + 4.0 * self.launch_peak * x * (1.0 - x)
+    }
+    /// Transformed (buffalo / rhino / T-rex: all the same, just looks): plows whoever it touches.
+    pub fn plowing(&self) -> bool {
+        self.buffalo_t > 0.0
+    }
+    /// Pegasus Wings item: airborne, over everything, touches nobody.
+    pub fn flying(&self) -> bool {
+        self.wings_t > 0.0
     }
     pub fn weight(&self) -> f32 {
         self.stats.horse_weight + self.fat_extra
@@ -443,7 +514,19 @@ pub struct RaceState {
     next_id: u32,
     /// When the first human crossed the line (MP: everyone else gets a grace period).
     first_human_finish: Option<f32>,
+    /// Deathmatch: no laps, eliminations, last one standing wins.
+    pub deathmatch: bool,
+    /// Deathmatch / eliminator: riders still in it.
+    pub alive: usize,
+    /// Cloud Nine: everyone flies, and fast.
+    pub cloud: bool,
+    /// Eliminator: last place is knocked out every ELIM_EVERY seconds.
+    pub eliminator: bool,
+    pub elim_t: f32,
 }
+
+/// Eliminator: seconds between eliminations.
+pub const ELIM_EVERY: f32 = 15.0;
 
 impl RaceState {
     pub fn alloc_id(&mut self) -> u32 {
@@ -521,6 +604,8 @@ pub enum PickupKind {
     Carrot,
     ItemBox,
     BoostPad,
+    /// Deathmatch: a crate with a different gun in it.
+    WeaponCrate,
 }
 
 #[derive(Component)]
@@ -694,7 +779,8 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
     let mut names: Vec<&str> = RIVAL_NAMES.to_vec();
     names.shuffle(&mut rng);
     let ri = race_index as f32;
-    let grid_for_humans = [4usize, 5, 2, 3, 0, 1];
+    // humans start at the back of the grid
+    let grid_for_humans: Vec<usize> = (0..NUM_RACERS).rev().collect();
     let mut out: Vec<Option<RosterEntry>> = vec![None; NUM_RACERS];
     for (k, (name, breed, stats, slot, look)) in humans.iter().take(NUM_RACERS).enumerate() {
         out[grid_for_humans[k]] = Some(RosterEntry {
@@ -708,7 +794,11 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
     }
     let mut ai_k = 0;
     // Every field has a spread of riders, from hopeless to sharp, so skill decides more than luck.
-    let mut skills = [0.1f32, 0.3, 0.5, 0.7, 0.9];
+    // A full field runs 0.05 (hopeless) to 0.95 (Political Pete). Each human who joins takes the place
+    // of the least skilled rival, so the sharp ones are always there.
+    let n_ai = NUM_RACERS - humans.len().min(NUM_RACERS);
+    let full = NUM_RACERS - 1;
+    let mut skills: Vec<f32> = (0..full).map(|k| 0.95 - 0.9 * k as f32 / (full - 1).max(1) as f32).take(n_ai.max(1)).collect();
     skills.shuffle(&mut rng);
     for o in out.iter_mut() {
         if o.is_some() {
@@ -726,7 +816,10 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
         st.max_energy += 15.0 * ri;
         st.spur_damage *= 0.9f32.powf(ri);
         st.buffalo_recharge = 45.0;
+        // Rivals buy transformations too: most have the buffalo, some get wings later in the season.
+        st.form = if rng.gen_bool(0.85) { rng.gen_range(FORM_BUFFALO..=FORM_MOOSE) } else { FORM_NONE };
         st.ai_skill = skills[ai_k % skills.len()];
+        // the two sharpest riders in every field have names
         st.kick_recharge = if rng.gen_bool(0.5) { 24.0 } else { 0.0 };
         st.rider_weight = rng.gen_range(1.0..1.6);
         st.horse_weight = rng.gen_range(1.0..1.5) - 0.06 * ri;
@@ -740,8 +833,10 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
         if race_index >= 2 && rng.gen_bool(0.5) {
             st.spur_max = 4;
         }
+        let top = skills.iter().cloned().fold(f32::MIN, f32::max);
+        let second = skills.iter().cloned().filter(|&x| x < top).fold(f32::MIN, f32::max);
         *o = Some(RosterEntry {
-            name: names[ai_k % names.len()].to_string(),
+            name: if st.ai_skill >= top { "Political Pete".to_string() } else if st.ai_skill >= second { "Abraham Lincoln".to_string() } else { names[ai_k % names.len()].to_string() },
             breed,
             stats: st,
             look: RiderLook::random(&mut rng),
@@ -770,15 +865,21 @@ fn setup_race(
     sky: Res<SkyMat>,
     (net, mut next_roster, mut shake): (Res<Net>, ResMut<NextRoster>, ResMut<CamShake>),
 ) {
-    let map = map_for(run.race_index);
+    let mode = run.mode(net.active());
+    let dm = mode == GameMode::Deathmatch;
+    let map = if dm { arena_map() } else { map_for(run.race_index) };
+    crate::items::set_deathmatch(dm);
     let track = Track::generate(&map);
     spawn_track(&mut commands, &mut meshes, &mut mats, &mut images, &ma, &track, &map);
+    crate::props::spawn_props(&mut commands, &mut meshes, &mut mats, &track, map.cloud);
     if let Some(mut m) = mats.get_mut(&sky.0) {
         m.base_color = map.sky;
     }
-    spawn_pickups(&mut commands, &ma, &mut mats, &track);
-    spawn_hurdles(&mut commands, &ma, &mut mats, &track);
-    spawn_cows(&mut commands, &track);
+    spawn_pickups(&mut commands, &ma, &mut mats, &track, dm);
+    if !dm && !map.cloud {
+        spawn_hurdles(&mut commands, &ma, &mut mats, &track);
+        spawn_cows(&mut commands, &track);
+    }
 
     clear.0 = map.sky;
     ambient.brightness = 400.0 * map.light;
@@ -802,10 +903,11 @@ fn setup_race(
     let mut rng = rand::thread_rng();
     let mut player_e = None;
     for (slot, r) in roster.iter().enumerate() {
-        let row = slot / 2;
-        let col = slot % 2;
-        let s = 32.0 - row as f32 * 8.0 - col as f32 * 2.0;
-        let lat = if col == 0 { -4.0 } else { 4.0 };
+        // rows of three, staggered
+        let row = slot / 3;
+        let col = slot % 3;
+        let s = 48.0 - row as f32 * 7.5 - col as f32 * 1.5;
+        let lat = [-6.0, 0.0, 6.0][col];
         let (p, t) = track.point_at(s);
         let pos = p + normal(t) * lat;
         let is_player = r.human && r.slot == local_slot;
@@ -883,6 +985,8 @@ fn setup_race(
                     invuln_t: 0.0,
                     hit_cd: 0.0,
                     item: None,
+                    item2: None,
+                    eliminated: None,
                     buffalo_t: 0.0,
                     buffalo_cd: if r.human { 8.0 } else { rng.gen_range(12.0..30.0) },
                     kick_cd: 5.0,
@@ -908,6 +1012,17 @@ fn setup_race(
                     offroad: 0.0,
                     out_warn_t: 0.0,
                     grass_t: 0.0,
+                    launch_t: 0.0,
+                    launch_dur: LAUNCH_TIME,
+                    launch_peak: LAUNCH_PEAK,
+                    launch_base: 0.0,
+                    deck: 0.0,
+                    panic_t: 0.0,
+                    wings_t: 0.0,
+                    aim: 0.0,
+                    lock: None,
+                    lock_k: 0.0,
+                    panic_swerve: (0.0, 1.0),
                 },
                 DespawnOnExit(GameState::Race),
             ))
@@ -923,13 +1038,24 @@ fn setup_race(
         map_name: map.name.to_string(),
         player: player_e,
         last_count: 99,
+        deathmatch: dm,
+        cloud: map.cloud,
+        eliminator: mode == GameMode::Eliminator,
+        elim_t: ELIM_EVERY,
+        alive: NUM_RACERS,
         ..default()
     };
-    callout.say(format!("RACE {} / {}: {}", run.race_index + 1, RACES_PER_RUN, map.name), WHITE, 2.0);
+    if mode == GameMode::Eliminator {
+        callout.say(format!("ELIMINATOR: {}. last place is OUT every {} seconds", map.name, ELIM_EVERY as i32), WHITE, 2.8);
+    } else if dm {
+        callout.say("DEATHMATCH: last one standing wins. grab guns, hurt people.", WHITE, 2.6);
+    } else {
+        callout.say(format!("RACE {} / {}: {}", run.race_index + 1, RACES_PER_RUN, map.name), WHITE, 2.0);
+    }
     feed.lines.clear();
 }
 
-fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<StandardMaterial>, track: &Track) {
+fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<StandardMaterial>, track: &Track, deathmatch: bool) {
     let m = |mats: &mut Assets<StandardMaterial>, c: Color| mats.add(StandardMaterial { base_color: c, ..default() });
     let can = m(mats, Color::srgb(0.6, 0.22, 0.12));
     let label = m(mats, Color::srgb(0.95, 0.9, 0.7));
@@ -938,18 +1064,26 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
     let burrito = m(mats, Color::srgb(0.88, 0.75, 0.5));
     let cabbage = m(mats, Color::srgb(0.6, 0.9, 0.45));
     let carrot = m(mats, Color::srgb(1.0, 0.5, 0.1));
-    let boxm = mats.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 0.55, 0.1),
-        emissive: LinearRgba::rgb(0.8, 0.35, 0.0),
+    // item pickups: lucky gold horseshoes (opening up, so the luck doesn't fall out)
+    let gold = mats.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.78, 0.25),
+        metallic: 1.0,
+        perceptual_roughness: 0.22,
+        reflectance: 0.9,
+        emissive: LinearRgba::rgb(0.9, 0.55, 0.05),
         ..default()
     });
-    let qm = m(mats, Color::srgb(1.0, 1.0, 1.0));
+    let nail = m(mats, Color::srgb(0.35, 0.22, 0.05));
+    let glint = mats.add(StandardMaterial { base_color: Color::WHITE, emissive: LinearRgba::rgb(6.0, 5.0, 2.0), unlit: true, ..default() });
     let pad = mats.add(StandardMaterial {
         base_color: Color::srgb(1.0, 0.9, 0.1),
         emissive: LinearRgba::rgb(2.0, 1.6, 0.0),
         ..default()
     });
     let chev = m(mats, Color::srgb(0.9, 0.2, 0.1));
+    let crate_m = m(mats, Color::srgb(0.62, 0.45, 0.25));
+    let crate_dark = m(mats, Color::srgb(0.35, 0.24, 0.12));
+    let gun_red = m(mats, Color::srgb(0.85, 0.12, 0.08));
 
     // Seeded from the track so every networked peer gets the same pickups in the same order.
     let mut rng = rand::rngs::StdRng::seed_from_u64((track.len * 1000.0) as u64);
@@ -960,13 +1094,25 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
         let (p, t) = track.point_at(s);
         let n = normal(t);
         let mut items: Vec<(PickupKind, f32)> = vec![];
+        // the arena: scattered across the whole ring, guns and nasty items mostly
+        if deathmatch {
+            let w = track.hw_s(s) - 3.0;
+            match k % 3 {
+                0 => items.extend((0..3).map(|_| (PickupKind::WeaponCrate, rng.gen_range(-w..w)))),
+                1 => items.extend((0..4).map(|_| (PickupKind::ItemBox, rng.gen_range(-w..w)))),
+                _ => items.extend([(PickupKind::Carrot, rng.gen_range(-w..w)), (PickupKind::BoostPad, rng.gen_range(-w..w))]),
+            }
+        } else {
         match k % 6 {
             0 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
-            1 => items.extend([-6.0, 0.0, 6.0].map(|l| (PickupKind::ItemBox, l))),
+            // a full field of 15: two rows of horseshoes a lap section (fewer items flying about)
+            // racing first: one row of horseshoes per section, not a carpet of them
+            1 => items.extend([-5.0, 0.0, 5.0].map(|l| (PickupKind::ItemBox, l))),
             4 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
             2 => items.push((PickupKind::Carrot, rng.gen_range(-6.0..6.0))),
             3 => items.push((PickupKind::BoostPad, rng.gen_range(-5.0..5.0))),
             _ => items.extend([(PickupKind::Carrot, -4.0), (PickupKind::Carrot, 4.0)]),
+        }
         }
         for (kind, lat) in items {
             let pos = p + n * lat;
@@ -974,6 +1120,7 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
             let base_y = match kind {
                 PickupKind::BoostPad => 0.04,
                 PickupKind::ItemBox => 1.4,
+                PickupKind::WeaponCrate => 0.7,
                 _ => 1.0,
             };
             let mut e = commands.spawn((
@@ -1000,9 +1147,42 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
                     sh(c, &ma.cube, &leaf, sc(0.3, 0.5, 0.1).with_translation(Vec3::new(0.0, 0.85, 0.0)));
                 }
                 PickupKind::ItemBox => {
-                    sh(c, &ma.cube, &boxm, sc(1.3, 1.3, 1.3));
-                    sh(c, &ma.cube, &qm, sc(0.25, 0.6, 1.35).with_translation(Vec3::new(0.0, 0.1, 0.0)));
-                    sh(c, &ma.cube, &qm, sc(1.35, 0.6, 0.25).with_translation(Vec3::new(0.0, 0.1, 0.0)));
+                    // U of gold segments around the bottom, open at the top
+                    let (r0, segs) = (0.78f32, 14);
+                    let (a0, a1) = (0.5 * PI + 0.62, 2.5 * PI - 0.62);
+                    for i in 0..segs {
+                        let a = a0 + (a1 - a0) * (i as f32 + 0.5) / segs as f32;
+                        let p = Vec3::new(a.cos() * r0, a.sin() * r0, 0.0);
+                        let len = (a1 - a0) / segs as f32 * r0 * 1.2;
+                        // a touch wider at the toe (the bottom)
+                        let w = 0.3 + 0.08 * (-a.sin()).max(0.0);
+                        sh(c, &ma.cube, &gold, Transform::from_translation(p).with_rotation(Quat::from_rotation_z(a + PI / 2.0)).with_scale(Vec3::new(len, w, 0.24)));
+                        // nail holes on both faces
+                        if i % 2 == 1 && i > 1 && i < segs - 2 {
+                            for z in [-0.13f32, 0.13] {
+                                sh(c, &ma.cube, &nail, Transform::from_translation(p + Vec3::new(0.0, 0.0, z)).with_scale(Vec3::new(0.08, 0.08, 0.02)));
+                            }
+                        }
+                    }
+                    // heel caulks at the two tips
+                    for a in [a0, a1] {
+                        sh(c, &ma.cube, &gold, Transform::from_translation(Vec3::new(a.cos() * r0, a.sin() * r0 + 0.05, 0.0)).with_scale(Vec3::new(0.36, 0.22, 0.3)));
+                    }
+                    // sparkles
+                    for (x, y) in [(0.55f32, 0.75f32), (-0.7, -0.35), (0.15, -1.05)] {
+                        sh(c, &ma.cube, &glint, Transform::from_xyz(x, y, 0.0).with_rotation(Quat::from_rotation_z(0.785)).with_scale(Vec3::splat(0.09)));
+                    }
+                }
+                PickupKind::WeaponCrate => {
+                    // wooden crate with a pistol painted on the side
+                    sh(c, &ma.cube, &crate_m, sc(1.4, 1.1, 1.4));
+                    for y in [-0.35f32, 0.35] {
+                        sh(c, &ma.cube, &crate_dark, sc(1.45, 0.12, 1.45).with_translation(Vec3::new(0.0, y, 0.0)));
+                    }
+                    for s in [-1.0f32, 1.0] {
+                        sh(c, &ma.cube, &gun_red, sc(0.7, 0.18, 0.05).with_translation(Vec3::new(0.05, 0.12, 0.72 * s)));
+                        sh(c, &ma.cube, &gun_red, sc(0.18, 0.4, 0.05).with_translation(Vec3::new(-0.2, -0.08, 0.72 * s)).with_rotation(Quat::from_rotation_z(0.3)));
+                    }
                 }
                 PickupKind::BoostPad => {
                     sh(c, &ma.cube, &pad, sc(3.6, 0.06, 4.6));
@@ -1191,7 +1371,11 @@ pub const PTS_KNOCKDOWN: u32 = 150;
 /// Flat bonus for landing any hit (shot, kick, haybale, trap, ram...).
 pub const PTS_HIT: u32 = 60;
 /// Finishing bonus by place.
-pub const PLACE_POINTS: [u32; 6] = [3000, 2200, 1600, 1100, 700, 400];
+/// Finishing bonus by place (0 = 1st): 3000 for the win, tapering to 250 at the back of 15.
+pub fn place_points(i: usize) -> u32 {
+    let k = (i as f32 / (NUM_RACERS - 1) as f32).clamp(0.0, 1.0);
+    (250.0 + 2750.0 * (1.0 - k).powf(1.6)).round() as u32
+}
 /// Race points convert to cash at this rate.
 pub const POINTS_PER_DOLLAR: u32 = 5;
 
@@ -1248,6 +1432,11 @@ pub(crate) fn knock_down(h: &mut Horse, race: &mut RaceState, callout: &mut Call
     if h.fall_t > 0.0 {
         return;
     }
+    // deathmatch: run out of health and you're out of the match
+    if race.deathmatch && h.health <= 0.0 && h.eliminated.is_none() {
+        eliminate(h, race, callout, feed);
+        return;
+    }
     h.fall_t = FALL_TIME;
     h.health = 0.0;
     h.nitrous_on = false;
@@ -1275,8 +1464,49 @@ pub(crate) fn knock_down(h: &mut Horse, race: &mut RaceState, callout: &mut Call
     }
 }
 
+/// Out of the match (deathmatch death, eliminator last place): down for good, ranked by when.
+pub(crate) fn eliminate(h: &mut Horse, race: &mut RaceState, callout: &mut Callout, feed: &mut Feed) {
+    h.eliminated = Some(race.time);
+    h.fall_t = 1.0e6;
+    h.health = 0.0;
+    h.speed = 0.0;
+    h.nitrous_on = false;
+    h.buffalo_t = 0.0;
+    h.wings_t = 0.0;
+    h.falls += 1;
+    if h.human {
+        callout.say_to(h.slot, "ELIMINATED. the horse is going to a farm upstate.", RED, 4.0);
+    }
+    feed.push(format!("{} is OUT", h.name));
+}
+
+/// Eliminator: every ELIM_EVERY seconds, whoever is last among the riders still racing is out.
+fn eliminator_tick(time: Res<Time>, mut race: ResMut<RaceState>, mut callout: ResMut<Callout>, mut feed: ResMut<Feed>, mut q: Query<&mut Horse>) {
+    if !race.eliminator || !race.started || race.finish_timer.is_some() {
+        return;
+    }
+    race.elim_t -= time.delta_secs();
+    if race.elim_t > 0.0 {
+        return;
+    }
+    race.elim_t = ELIM_EVERY;
+    let racing = q.iter().filter(|h| h.eliminated.is_none() && h.finished.is_none()).count();
+    if racing < 2 {
+        return;
+    }
+    if let Some(mut h) = q.iter_mut().filter(|h| h.eliminated.is_none() && h.finished.is_none()).min_by(|a, b| a.progress.total_cmp(&b.progress)) {
+        let h = &mut *h;
+        if auto_log() {
+            println!("[horse] eliminated: {} at {:.0}s", h.name, race.time);
+        }
+        eliminate(h, &mut race, &mut callout, &mut feed);
+    }
+}
+
 fn reset_to_track(h: &mut Horse, track: &Track) {
     h.on = None;
+    h.deck = 0.0;
+    h.launch_t = 0.0;
     let i = h.idx;
     h.pos = track.pts[i] + normal(track.tan[i]) * h.brain.lane.clamp(-3.0, 3.0) * if h.human { 0.0 } else { 1.0 };
     h.heading = heading_of(track.tan[i]);
@@ -1324,6 +1554,7 @@ fn player_input(
     auto: Res<AutoPlay>,
     pads: Query<&Gamepad>,
     mut q: Query<&mut Horse>,
+    look: Res<MouseLook>,
 ) {
     if auto.0 {
         return;
@@ -1354,6 +1585,8 @@ fn player_input(
             kick: keys.just_pressed(KeyCode::KeyC) || pad.kick,
             reset: keys.just_pressed(KeyCode::KeyR) || pad.reset,
         };
+        // the gun points where the camera looks (mouse)
+        h.aim = look.0;
     }
 }
 
@@ -1372,6 +1605,16 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
     let avg_top = q.iter().map(|h| h.stats.top_speed).sum::<f32>() / q.iter().count().max(1) as f32;
     // the leading AI rival (pack pressure: the rest of the AI field won't let it vanish up the road)
     let ai_lead = q.iter().filter(|h| !h.human && h.finished.is_none()).map(|h| h.progress).fold(f32::MIN, f32::max);
+    // Human pressure: the higher the best human is running (and the bigger their lead), the harder the AI
+    // field rides: sharper lines and a bit more pace. Nothing when the humans are mid-pack or behind.
+    let best_human = q.iter().filter(|h| h.human && h.finished.is_none()).map(|h| h.place).min().unwrap_or(99);
+    let press = if best_human <= 3 {
+        let base = (4 - best_human) as f32 / 3.0;
+        let lead = if best_human == 1 { ((player_prog - ai_lead) / 250.0).clamp(0.0, 1.0) } else { 0.0 };
+        base * (0.6 + 0.4 * lead)
+    } else {
+        0.0
+    };
     let others: Vec<(Vec2, bool)> = q.iter().map(|h| (h.pos, h.fall_t > 0.0)).collect();
     let ahead_of: Vec<(Vec2, f32)> = q.iter().map(|h| (h.pos, h.progress)).collect();
     let mut rng = rand::thread_rng();
@@ -1390,7 +1633,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         let hw = track.hw[h.idx];
         let wsq = h.weight().sqrt();
         let skinny = h.weight() <= BRIDGE_LIMIT;
-        let sk = h.stats.ai_skill.clamp(0.0, 1.0);
+        // (rivals ride sharper when a human is out front: see press)
+        let sk = (h.stats.ai_skill + 0.35 * press).clamp(0.0, 1.0);
         let b = &mut h.brain;
         b.timer -= dt;
         if b.timer <= 0.0 {
@@ -1424,6 +1668,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                         Shortcut::GoatTrail => skinny && h.buffalo_t <= 0.0,
                         // quick for this field: faster than the average horse here
                         Shortcut::Highway => h.stats.top_speed >= avg_top,
+                        // hitting a trampoline at speed takes nerve (and timing)
+                        Shortcut::SkyRoad => rng.gen::<f32>() < 0.3 + 0.6 * sk,
                     };
                     b.take = (suits && rng.gen_bool(0.7)).then_some(bi);
                 }
@@ -1446,10 +1692,21 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         };
         // Heading for a shortcut mouth: aim off the side of the track into the gap.
         let mut lane_now = b.lane;
+        let mut tramp_jump = false;
         if let (None, Some(bi)) = (h.on, b.take) {
             let br = &track.branches[bi];
             let to_mouth = br.s_a - s_main;
-            if (-(2.0 * br.half_w + 6.0)..90.0).contains(&to_mouth) {
+            if br.kind == Shortcut::SkyRoad {
+                // line up on the trampoline and jump onto it
+                let (tp, _) = track.trampoline(br);
+                let to_tramp = to_mouth - 22.0;
+                if (-3.0..110.0).contains(&to_tramp) {
+                    lane_now = track.project(tp, h.idx).1;
+                }
+                if h.launch_t <= 0.0 && tp.distance(h.pos) < 2.0 + h.speed.abs() * 0.12 {
+                    tramp_jump = true;
+                }
+            } else if (-(2.0 * br.half_w + 30.0)..90.0).contains(&to_mouth) {
                 lane_now = br.side * (hw + 10.0);
             }
         }
@@ -1500,7 +1757,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         }
         let over = h.speed - v_allow;
         let throttle = if over > 4.0 { -1.0 } else if over > 0.0 || (diff.abs() > 0.45 && h.speed > 30.0) { 0.0 } else { 1.0 };
-        let mut c = Control { throttle, steer: steer.clamp(-1.0, 1.0), ..default() };
+        let mut c = Control { throttle, steer: steer.clamp(-1.0, 1.0), jump: tramp_jump, ..default() };
         // AI: poop bombs and flies get used when someone is ahead
         let rival_ahead = progs.iter().any(|&o| {
             let g = o - h.progress;
@@ -1552,6 +1809,11 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                     }) || rng.gen::<f32>() < dt * 0.15,
                     Item::Stampede | Item::Pigeon | Item::Moonshine | Item::GhostPepper(_) | Item::MuleCurse => true,
                     Item::Ram => rival_ahead || rng.gen::<f32>() < dt * 0.5,
+                    Item::Pegasus => true,
+                    Item::Ufo => h.place > 1,
+                    Item::WhoopieCushion => true,
+                    // wait until there's a crowd to scare
+                    Item::Firecracker => progs.iter().filter(|&&o| (o - h.progress).abs() < 30.0).count() >= 2 || rng.gen::<f32>() < dt * 0.2,
                     Item::FlySwarm => rival_ahead || rng.gen::<f32>() < dt * 0.3,
                     Item::BearTrap => progs.iter().any(|&o| {
                         let g = h.progress - o;
@@ -1559,8 +1821,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                     }) || rng.gen::<f32>() < dt * 0.1,
                     _ => rng.gen::<f32>() < dt * 0.6,
                 };
-                // weak riders fire items off at random instead of waiting for a target
-                if rng.gen::<f32>() > sk && rng.gen::<f32>() < dt * 1.5 {
+                // weak riders sometimes fire items off at random instead of waiting for a target
+                if rng.gen::<f32>() > sk && rng.gen::<f32>() < dt * 0.3 {
                     c.use_item = true;
                 }
                 if c.use_item {
@@ -1573,7 +1835,9 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         let opening = race.time < 5.0;
         c.shoot = !opening
             && h.gun_cd <= 0.0
-            && rng.gen::<f32>() < dt * 1.5
+            // AI riders wait for the lock-on circle to close too (sharp ones don't wait for long: see lock_time)
+            && (h.lock_k >= 1.0 || h.stats.weapon == 2)
+            && rng.gen::<f32>() < dt * if race.deathmatch { 4.0 } else { 0.6 }
             && others.iter().any(|(p, down)| {
                 let d = *p - h.pos;
                 let (lo, hi, cone) = match h.stats.weapon {
@@ -1607,7 +1871,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             // Pack pressure: AI riders well behind the leading AI dig in a little, so an all-AI front
             // doesn't string out. Small, so the sharper rider still pulls clear.
             let pack = ((ai_lead - h.progress - 40.0) / 1800.0).clamp(0.0, 0.035);
-            (1.0 + (gap / 350.0).clamp(-0.03, 0.08) + pack) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
+            let push = if race.deathmatch { 0.0 } else { (gap / 350.0).clamp(-0.03 * (1.0 - press), 0.08 + 0.07 * press) + 0.04 * press };
+            (1.0 + push + pack) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
         };
     }
 }
@@ -1720,8 +1985,15 @@ fn horse_physics(
             &mut h.spin_t,
             &mut h.drunk_t,
             &mut h.mule_t,
+            &mut h.launch_t,
+            &mut h.panic_t,
+            &mut h.wings_t,
         ] {
             *t = (*t - dt).max(0.0);
+        }
+        // Cloud Nine: wings out the whole race
+        if race.cloud && h.eliminated.is_none() {
+            h.wings_t = h.wings_t.max(3.0);
         }
         // Leprechaun is a catch-up ride, not a win button: in the top 3 it starts winding down.
         if h.lep_t > LEP_TOP3_GRACE && h.place <= 3 {
@@ -1757,6 +2029,38 @@ fn horse_physics(
             // ---- jump (hurdles)
             if ctl.jump && h.jump_t <= 0.0 && h.trap_t <= 0.0 {
                 h.jump_t = JUMP_TIME;
+            }
+            // ---- trampoline: jump onto it and it fires you up onto the sky road (ride over it and
+            // you just get a little bounce)
+            if h.on.is_none() && h.launch_t <= 0.0 && h.deck <= 0.0 {
+                for (bi, br) in track.branches.iter().enumerate().filter(|(_, b)| b.kind == Shortcut::SkyRoad) {
+                    let (tp, _) = track.trampoline(br);
+                    if h.pos.distance(tp) > 3.4 || h.air() > 2.5 {
+                        continue;
+                    }
+                    if h.jump_t > 0.0 {
+                        h.jump_t = 0.0;
+                        h.launch_t = LAUNCH_TIME;
+                        h.launch_dur = LAUNCH_TIME;
+                        h.launch_peak = LAUNCH_PEAK;
+                        h.launch_base = 0.0;
+                        h.on = Some(bi);
+                        h.bidx = 0;
+                        h.bridge_done = false;
+                        if auto_log() {
+                            println!("[horse] {} took the {}", h.name, br.kind.name());
+                        }
+                        if h.human {
+                            shake.add(h.slot, 0.6);
+                            callout.say_to(h.slot, "BOING!!  SKY ROAD: stay off the edges", GOLD, 2.0);
+                        } else {
+                            feed.push(format!("{} hit the trampoline. BOING.", h.name));
+                        }
+                    } else if h.human && h.out_warn_t <= 0.0 {
+                        h.out_warn_t = 2.0;
+                        callout.say_to(h.slot, "JUMP [SPACE] on the trampoline!", GOLD, 1.0);
+                    }
+                }
             }
 
             // ---- spurs: a bank of charges that refill one at a time; no harm to the horse.
@@ -1796,16 +2100,20 @@ fn horse_physics(
             }
 
             // ---- abilities
-            if ctl.buffalo && h.buffalo_cd <= 0.0 && h.fall_t <= 0.0 {
+            if ctl.buffalo && st.form == FORM_NONE && h.human && h.out_warn_t <= 0.0 {
+                h.out_warn_t = 2.0;
+                callout.say_to(h.slot, "no transformation yet (the outfitter sells them)", GOLD, 1.6);
+            }
+            if ctl.buffalo && st.form != FORM_NONE && h.buffalo_cd <= 0.0 && h.fall_t <= 0.0 {
                 h.buffalo_t = st.buffalo_time;
                 h.buffalo_cd = st.buffalo_recharge;
                 h.speed += 6.0 * PACE;
                 debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.5), 14, 8.0);
                 if h.human {
                     shake.add(h.slot, 0.8);
-                    callout.say_to(h.slot, "CAPE BUFFALO MODE: PLOW EVERYTHING", RED, 1.8);
+                    callout.say_to(h.slot, match st.form { FORM_RHINO => "RHINO MODE: HORN FIRST", FORM_TREX => "T-REX MODE: RAAAWR", FORM_MOOSE => "MOOSE MODE: ANTLERS OUT", _ => "CAPE BUFFALO MODE: PLOW EVERYTHING" }, RED, 1.8);
                 } else {
-                    feed.push(format!("{} has become a CAPE BUFFALO. run.", h.name));
+                    feed.push(format!("{} has become a {}. run.", h.name, FORM_NAMES[st.form as usize % FORM_NAMES.len()].to_uppercase()));
                 }
             }
             if ctl.kick && st.kick_recharge > 0.0 && h.kick_cd <= 0.0 {
@@ -1820,6 +2128,8 @@ fn horse_physics(
             // ---- items
             if ctl.use_item {
                 if let Some(item) = h.item.take() {
+                    // next one out of the saddle bag
+                    h.item = h.item2.take();
                     if auto_log() {
                         println!("[horse] item used: {} {:?} place={}", h.name, item, h.place);
                     }
@@ -1907,8 +2217,11 @@ fn horse_physics(
         if h.rocket_t > 0.0 {
             bonus += 48.0;
         }
-        if h.buffalo_t > 0.0 {
+        if h.plowing() {
             bonus += 6.0;
+        }
+        if h.flying() {
+            bonus += 10.0;
         }
         if h.lep_t > 0.0 {
             bonus += LEP_BONUS;
@@ -1926,6 +2239,9 @@ fn horse_physics(
         // grass off the dirt: a real speed tax (Mud Hooves upgrades shrink it)
         cap *= 1.0 - OFFROAD_SLOW * h.offroad * st.wall_damage.clamp(0.35, 1.0);
         cap *= PACE;
+        if race.cloud {
+            cap *= 1.45;
+        }
         // Hit by a trap / kick / shot / poop: slowed hard for a moment, never fully stopped.
         let slowed = h.trap_t > 0.0;
         if slowed {
@@ -1970,7 +2286,7 @@ fn horse_physics(
             if h.rocket_t > 0.0 {
                 turn *= 0.65;
             }
-            if h.buffalo_t > 0.0 {
+            if h.plowing() {
                 turn *= 0.8;
             }
             // ---- drift: hold to slide, release for a mini-boost scaled by drift time
@@ -1999,12 +2315,14 @@ fn horse_physics(
                 }
                 h.drift_t = 0.0;
             }
+            // drift quality comes from handling: 0 = a barge (wide, loose, scrubs speed), 1 = on rails
+            let dq = ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0);
             let steer = if h.drifting {
-                h.drift_t += dt;
-                h.speed -= 3.0 * dt;
+                h.drift_t += dt * st.drift_charge.max(0.5);
+                h.speed -= (3.0 + 6.0 * (1.0 - dq)) * dt;
                 // Steer into the drift to pivot hard (tight hairpins); counter-steer to widen it.
-                turn *= 1.7;
-                (h.drift_dir * 0.45 + ctl.steer * 0.85).clamp(-1.5, 1.5)
+                turn *= 0.95 + 1.0 * dq;
+                (h.drift_dir * (0.18 + 0.35 * dq) + ctl.steer * (0.6 + 0.3 * dq)).clamp(-1.5, 1.5)
             } else {
                 ctl.steer
             };
@@ -2023,10 +2341,13 @@ fn horse_physics(
             h.drifting = false;
         }
         // Travel direction chases the facing direction: instantly with grip, lazily mid-drift.
-        let grip_rate = if h.drifting { 2.5 } else { 14.0 };
+        // poor handling: the slide hangs on longer and swings wider before the hooves bite
+        let dq = ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0);
+        let grip_rate = if h.drifting { 1.1 + 2.2 * dq } else { 14.0 };
         let slip = wrap(h.heading - h.move_h);
         h.move_h += slip * (grip_rate * dt).min(1.0);
-        let slip = wrap(h.heading - h.move_h).clamp(-0.7, 0.7);
+        let max_slip = if h.drifting { 1.0 - 0.3 * dq } else { 0.7 };
+        let slip = wrap(h.heading - h.move_h).clamp(-max_slip, max_slip);
         h.move_h = h.heading - slip;
         let f = fwd(h.move_h);
         h.pos += f * h.speed * dt;
@@ -2041,11 +2362,52 @@ fn horse_physics(
             let (al, lat) = br.project(h.pos, k);
             let s_br = br.cum[k] + al;
             contact = Some((lat, br.half_w - 0.9 * st.scale, normal(br.tan[k]), br.tan[k]));
+            if br.kind == Shortcut::SkyRoad {
+                let f = ((s_br - br.cum[k]) / (br.cum[(k + 1).min(br.n() - 1)] - br.cum[k]).max(1e-3)).clamp(0.0, 1.0);
+                let deck_y = br.elev[k] + (br.elev[(k + 1).min(br.n() - 1)] - br.elev[k]) * f;
+                let target = (deck_y - ground(h.pos)).max(0.0);
+                if h.launch_t > 0.0 {
+                    // still in the air off the trampoline: home in on the road, land once the arc comes down to it
+                    let x = 1.0 - h.launch_t / h.launch_dur.max(0.1);
+                    let arc = h.launch_arc();
+                    let pull = (5.0 * dt).min(1.0);
+                    h.pos -= normal(br.tan[k]) * lat * pull;
+                    let want = heading_of(br.tan[k]);
+                    h.heading += wrap(want - h.heading) * pull;
+                    h.move_h += wrap(want - h.move_h) * pull;
+                    if x > 0.5 && arc <= target {
+                        h.launch_t = 0.0;
+                        h.deck = target;
+                        if h.human {
+                            shake.add(h.slot, 0.5);
+                        }
+                    } else {
+                        h.deck = target.min(arc);
+                    }
+                } else if lat.abs() > br.half_w + 0.6 && h.fall_t <= 0.0 && !h.flying() {
+                    // over the edge: a long way down
+                    if auto_log() {
+                        println!("[horse] {} fell off the SKY ROAD at {:.0}/{:.0} m", h.name, s_br, br.len);
+                    }
+                    h.on = None;
+                    h.deck = 0.0;
+                    if h.human {
+                        shake.add(h.slot, 1.5);
+                        callout.say_to(h.slot, "FELL OFF THE SKY ROAD", RED, 2.0);
+                    } else {
+                        feed.push(format!("{} fell off the sky road. the balloons did not help.", h.name));
+                    }
+                    debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 0.5), 16, 9.0);
+                    knock_down(h, &mut race, &mut callout, &mut feed);
+                } else {
+                    h.deck = target;
+                }
+            }
             // the rickety bridge: skinny horses only
             if br.kind == Shortcut::GoatTrail && !h.bridge_done && s_br > br.len * 0.48 && h.fall_t <= 0.0 {
                 h.bridge_done = true;
-                let w = h.weight() + if h.buffalo_t > 0.0 { 2.0 } else { 0.0 };
-                if w > BRIDGE_LIMIT {
+                let w = h.weight() + if h.plowing() { 2.0 } else { 0.0 };
+                if w > BRIDGE_LIMIT && !h.flying() {
                     if h.human {
                         callout.say_to(h.slot, format!("THE BRIDGE BROKE. (limit {:.1}, your horse: {:.1})", BRIDGE_LIMIT, w), RED, 2.6);
                     } else {
@@ -2061,6 +2423,7 @@ fn horse_physics(
             if k + 2 >= br.n() {
                 // out the far end: back on the main track
                 h.on = None;
+                h.deck = 0.0;
                 track.nearest(h.pos, track.cum.partition_point(|&c| c <= br.s_b).min(track.n() - 1))
             } else {
                 along_main = 0.0;
@@ -2098,7 +2461,8 @@ fn horse_physics(
             let s_here = track.cum[ni] + along;
             if let Some(bi) = track.branch_mouth(s_here, lat.signum()) {
                 let br = &track.branches[bi];
-                if (s_here - br.s_a).abs() < 2.0 * br.half_w + 10.0 {
+                // (the sky road is only reachable off the trampoline)
+                if br.kind != Shortcut::SkyRoad && (s_here - br.s_a) > -6.0 && (s_here - br.s_a) < 2.0 * br.half_w + 34.0 {
                     h.on = Some(bi);
                     h.bidx = br.nearest(h.pos, 0);
                     if auto_log() {
@@ -2117,12 +2481,58 @@ fn horse_physics(
             }
         }
         let _ = &tan_here;
+        // ---- big-air ramp: boosters all the way up, then off the lip and a long, long way through the air
+        if let (None, Some((s0, rlen))) = (h.on, track.ramp) {
+            let s_here = track.cum[ni] + along;
+            let rh = track.ramp_h(s_here);
+            if h.launch_t <= 0.0 {
+                if rh > 0.0 && lat.abs() < track.hw_s(s_here) + 1.0 {
+                    h.deck = rh;
+                    h.pad_t = h.pad_t.max(0.35);
+                    if s_here > s0 + rlen - 2.0 && h.speed > 5.0 && h.fall_t <= 0.0 {
+                        let sp = h.speed.max(0.0);
+                        // long, but not off the end of the straight
+                        h.launch_dur = (1.2 + sp / 20.0).min(5.0).min(230.0 / sp.max(1.0));
+                        h.launch_peak = (4.0 + sp * 0.25).min(26.0);
+                        h.launch_base = rh;
+                        h.launch_t = h.launch_dur;
+                        h.deck = 0.0;
+                        if auto_log() {
+                            println!("[horse] big air: {} speed={:.1} flight={:.1}s (~{:.0} m)", h.name, sp, h.launch_dur, sp * h.launch_dur);
+                        }
+                        if h.human {
+                            shake.add(h.slot, 0.8);
+                            callout.say_to(h.slot, pick(&["BIG AIR!!", "YEEEEEHAAAAW", "the horse is flying. the horse did not consent.", "SEND IT"]), GOLD, 1.8);
+                        }
+                    }
+                } else {
+                    h.deck = 0.0;
+                }
+            }
+            // wiped out anywhere in the jump zone: back to the run-up, so you can get the speed again
+            if h.fall_t > 0.0 && s_here > s0 - 10.0 && s_here < s0 + rlen + 220.0 {
+                let back = s0 - 50.0;
+                let (p, t) = track.point_at(back);
+                h.pos = p;
+                h.heading = heading_of(t);
+                h.move_h = h.heading;
+                h.speed = 0.0;
+                h.deck = 0.0;
+                h.launch_t = 0.0;
+                h.idx = track.cum.partition_point(|&c| c <= back).saturating_sub(1);
+                if h.human {
+                    callout.say_to(h.slot, "back to the run-up. GET SOME SPEED THIS TIME", GOLD, 1.8);
+                }
+            }
+        }
         if h.on.is_none() {
             // ---- open course: no fence. Past the dirt edge you're on the grass, which slows you
             // (see `offroad` in the speed section). Way out past the run-off an invisible limit
             // turns you back so nobody cuts across the infield.
             let out = lat.abs() - lim;
-            h.offroad = (out / 3.0).clamp(0.0, 1.0);
+            // flying: the grass can't touch you
+            // flying: the grass can't touch you (except on Cloud Nine, where off the rainbow is thin air)
+            h.offroad = if h.flying() && !race.cloud { 0.0 } else { (out / 3.0).clamp(0.0, 1.0) };
             h.out_warn_t -= dt;
             if h.offroad > 0.5 && h.finished.is_none() {
                 h.grass_t += dt;
@@ -2150,7 +2560,7 @@ fn horse_physics(
             // ---- shortcut trails: open edges too. Off the trail is rough scrub (slower), and a few
             // metres out the trail's edge posts turn you back. No crash damage: the grass is the price.
             let out = lat.abs() - lim;
-            h.offroad = (out / 2.0).clamp(0.0, 1.0);
+            h.offroad = if h.flying() { 0.0 } else { (out / 2.0).clamp(0.0, 1.0) };
             let hard = lim + 5.0;
             if lat.abs() > hard {
                 h.pos -= nn * (lat - lat.signum() * hard);
@@ -2188,11 +2598,11 @@ fn horse_physics(
             let s_lap = h.progress.rem_euclid(track.len);
             match h.seg {
                 None => {
-                    if h.on.is_none() {
-                        for (bi, br) in track.branches.iter().enumerate() {
-                            if (br.s_a - 8.0..br.s_a + 1.0).contains(&s_lap) {
-                                h.seg = Some((bi, race.time, false));
-                            }
+                    for (bi, br) in track.branches.iter().enumerate() {
+                        // (sky road riders are already on it before the mouth: they launch off the trampoline)
+                        let w0 = if br.kind == Shortcut::SkyRoad { 30.0 } else { 8.0 };
+                        if (h.on.is_none() || h.on == Some(bi)) && (br.s_a - w0..br.s_a + 1.0).contains(&s_lap) {
+                            h.seg = Some((bi, race.time, h.on == Some(bi)));
                         }
                     }
                 }
@@ -2211,7 +2621,7 @@ fn horse_physics(
             }
         }
 
-        if h.finished.is_none() && h.lap >= LAPS {
+        if h.finished.is_none() && h.lap >= LAPS && !race.deathmatch && h.eliminated.is_none() {
             h.finished = Some(race.time);
             finished_count += 1;
             if h.human {
@@ -2316,11 +2726,13 @@ fn horse_collisions(
     // Bumping + buffalo plowing
     let mut combos = q.iter_combinations_mut();
     while let Some([(ea, mut a), (eb, mut b)]) = combos.fetch_next() {
-        if a.fall_t > 0.0 || b.fall_t > 0.0 {
+        // a pegasus flies over the pack: it can't bump or plow anyone, and nobody can touch it
+        // (and horses up on the sky road don't bump the ones underneath it)
+        if a.fall_t > 0.0 || b.fall_t > 0.0 || a.flying() || b.flying() || (a.air() - b.air()).abs() > 2.5 {
             continue;
         }
-        let ra = 1.0 * a.stats.scale * if a.buffalo_t > 0.0 || a.lep_t > 0.0 { 1.6 } else { 1.0 };
-        let rb = 1.0 * b.stats.scale * if b.buffalo_t > 0.0 || b.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let ra = 1.0 * a.stats.scale * if a.plowing() || a.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let rb = 1.0 * b.stats.scale * if b.plowing() || b.lep_t > 0.0 { 1.6 } else { 1.0 };
         let d = b.pos - a.pos;
         let dist = d.length();
         if dist >= ra + rb || dist < 1e-4 {
@@ -2328,7 +2740,7 @@ fn horse_collisions(
         }
         let nrm = d / dist;
         let overlap = ra + rb - dist;
-        let (ab, bb) = (a.buffalo_t > 0.0 || a.lep_t > 0.0, b.buffalo_t > 0.0 || b.lep_t > 0.0);
+        let (ab, bb) = (a.plowing() || a.lep_t > 0.0, b.plowing() || b.lep_t > 0.0);
         if ab != bb {
             let (plow, victim, pe) = if ab { (&mut a, &mut b, ea) } else { (&mut b, &mut a, eb) };
             if victim.hit_cd <= 0.0 && victim.invuln_t <= 0.0 {
@@ -2416,11 +2828,26 @@ fn interactions(
                     }
                     h.pad_t = 1.3;
                 }
+                PickupKind::WeaponCrate => {
+                    let mut w = rng.gen_range(0..5u8);
+                    if w == h.stats.weapon {
+                        w = (w + 1) % 5;
+                    }
+                    h.stats.weapon = w;
+                    h.gun_cd = 0.0;
+                    if h.human {
+                        callout.say_to(h.slot, format!("picked up: {}", WEAPON_NAMES[w as usize].to_uppercase()), GOLD, 1.2);
+                    }
+                }
                 PickupKind::ItemBox => {
-                    if h.item.is_none() {
+                    if h.item.is_none() || (h.stats.bags && h.item2.is_none()) {
                         // Position-weighted: the further back, the bigger the toys.
                         let it = crate::items::roll_item(h.place, &mut rng);
-                        h.item = Some(it);
+                        if h.item.is_none() {
+                            h.item = Some(it);
+                        } else {
+                            h.item2 = Some(it);
+                        }
                         if h.human {
                             callout.say_to(h.slot, format!("got: {}  [E]", it.label()), WHITE, 1.0);
                         }
@@ -2449,7 +2876,7 @@ fn interactions(
             commands.entity(te).despawn();
             sfx.0.push((Sfx::Snap, trap.pos));
             let h = &mut *h;
-            if h.buffalo_t > 0.0 {
+            if h.plowing() {
                 debris_burst(&mut commands, &fx, &ma, gv3(trap.pos, 0.5), 10, 7.0);
                 if h.human {
                     callout.say_to(h.slot, "CRUNCH. buffalo ate the bear trap", GOLD, 1.0);
@@ -2477,7 +2904,7 @@ fn interactions(
 
     for mut c in &mut clouds {
         for (e, mut h) in &mut horses {
-            if e == c.owner || h.buffalo_t > 0.0 || h.pos.distance(c.pos) > c.r + 0.8 {
+            if e == c.owner || h.plowing() || h.flying() || h.pos.distance(c.pos) > c.r + 0.8 {
                 continue;
             }
             if !c.hit.contains(&e) {
@@ -2522,6 +2949,44 @@ pub fn aim_target(me: Entity, pos: Vec2, heading: f32, targets: &[(Entity, Vec2,
 }
 
 pub const AIM_RANGE: f32 = 80.0;
+
+/// How long you have to hold the sights on a rival before the circle closes (by weapon).
+pub fn lock_time(weapon: u8) -> f32 {
+    match weapon {
+        1 => 0.45, // scattergun: close range, quick
+        2 => 0.0,  // sabre: no aiming, just swing
+        3 | 4 => 0.6,
+        _ => 0.85, // flintlock
+    }
+}
+
+/// Lock-on: keep a rival inside the sight cone (where the mouse points) and the circle closes on
+/// them; let them drift out and it opens again. AI riders lock slower the sloppier they are.
+fn update_locks(time: Res<Time>, race: Res<RaceState>, mut q: Query<(Entity, &mut Horse)>) {
+    let dt = time.delta_secs().min(0.05);
+    let targets: Vec<(Entity, Vec2, bool)> = q.iter().map(|(e, h)| (e, h.pos, h.fall_t > 0.0)).collect();
+    for (e, mut h) in &mut q {
+        if !race.started || h.fall_t > 0.0 {
+            h.lock = None;
+            h.lock_k = 0.0;
+            continue;
+        }
+        let lt = lock_time(h.stats.weapon) * if h.human { 1.0 } else { 1.6 - 0.8 * h.stats.ai_skill.clamp(0.0, 1.0) };
+        let cand = aim_target(e, h.pos, h.heading + h.aim, &targets).map(|(t, _)| t);
+        if cand.is_some() && cand == h.lock {
+            h.lock_k = if lt <= 0.0 { 1.0 } else { (h.lock_k + dt / lt).min(1.0) };
+        } else if cand.is_some() {
+            h.lock = cand;
+            h.lock_k = 0.0;
+        } else {
+            // lost them: the circle opens back up (quickly) but remembers who it was on
+            h.lock_k = (h.lock_k - dt * 2.5).max(0.0);
+            if h.lock_k <= 0.0 {
+                h.lock = None;
+            }
+        }
+    }
+}
 pub const AIM_CONE: f32 = 0.4;
 
 /// Flintlock pistols: spawn a ball toward the best target in a forward cone, fly it, apply hits.
@@ -2551,10 +3016,14 @@ fn guns(
         let side = Vec2::new(-f.y, f.x);
         // Gun is in the rider's right hand.
         let muzzle2 = h.pos + f * 1.6 * h.stats.scale - side * 0.5 * h.stats.scale;
-        let muzzle = gv3(muzzle2, 3.1 * h.stats.scale);
-        let aim = match aim_target(e, h.pos, h.heading, &targets) {
-            Some((_, tp)) => (gv3(tp, 2.0) - muzzle).normalize(),
-            None => v3(f, 0.0).normalize(),
+        let muzzle = gv3(muzzle2 + Vec2::ZERO, 3.1 * h.stats.scale + h.air());
+        // Locked on (the circle closed): the shot goes where the target is. Not locked: straight down the
+        // sights, with a little wobble. It can still hit, if you're lined up.
+        let locked = if h.lock_k >= 1.0 { h.lock.and_then(|le| targets.iter().find(|t| t.0 == le && !t.2).map(|t| (le, t.1))) } else { None };
+        let fa = fwd(h.heading + h.aim + rand::thread_rng().gen_range(-0.04..0.04));
+        let aim = match locked {
+            Some((le, tp)) => (gv3(tp, 2.0 + horses.get(le).map(|(_, o)| o.air()).unwrap_or(0.0)) - muzzle).normalize(),
+            None => v3(fa, 0.0).normalize(),
         };
         let carry = v3(f, 0.0) * h.speed.max(0.0);
         match h.stats.weapon {
@@ -2577,8 +3046,8 @@ fn guns(
             // Dynamite / stun grenade: lobbed ahead, homes a little, goes off.
             3 | 4 => {
                 let id = race.alloc_id();
-                let target = aim_target(e, h.pos, h.heading, &targets).map(|(t, _)| t);
-                let lob = v3(f, 0.0) * (h.speed.max(0.0) + 34.0 * PACE) + Vec3::Y * 13.0;
+                let target = locked.map(|(t, _)| t);
+                let lob = v3(fwd(h.heading + h.aim), 0.0) * (h.speed.max(0.0) + 34.0 * PACE) + Vec3::Y * 13.0;
                 spawn_poop(&mut commands, &fx, &ma, id, e, muzzle, lob, target, h.stats.weapon);
                 if h.human {
                     callout.say_to(h.slot, if h.stats.weapon == 3 { "DYNAMITE! (lit, thrown, regretted)" } else { "FLASHBANG OUT!" }, GOLD, 0.8);
@@ -2650,7 +3119,7 @@ fn guns(
             if e == b.owner || h.fall_t > 0.0 || h.invuln_t > 0.0 {
                 continue;
             }
-            let r = 1.3 * h.stats.scale * if h.buffalo_t > 0.0 { 1.6 } else { 1.0 };
+            let r = 1.3 * h.stats.scale * if h.plowing() { 1.6 } else { 1.0 };
             let a = Vec2::new(from.x, from.z);
             let s = Vec2::new(step.x, step.z);
             let t = ((h.pos - a).dot(s) / s.length_squared().max(1e-4)).clamp(0.0, 1.0);
@@ -2665,7 +3134,7 @@ fn guns(
         let shooter_name = horses.get(b.owner).map(|(_, h)| h.name.clone()).unwrap_or_default();
         if let Ok((_, mut h)) = horses.get_mut(victim) {
             let h = &mut *h;
-            let buff = h.buffalo_t > 0.0;
+            let buff = h.plowing();
             h.tag_hit(Some(b.owner));
             h.health -= if buff { b.dmg * 0.4 } else { b.dmg } * h.stats.armor[0];
             h.speed *= 0.7;
@@ -2992,7 +3461,7 @@ fn sync_anim(time: Res<Time>, mut q: Query<(&Horse, &mut Transform, &mut HorseAn
         tr.rotation = Quat::from_rotation_y(h.heading) * Quat::from_rotation_x(-grade.atan());
         tr.scale = Vec3::splat(h.stats.scale);
         a.speed = h.speed.abs();
-        let rate = if h.buffalo_t > 0.0 { 0.35 } else { 0.5 };
+        let rate = if h.plowing() { 0.35 } else { 0.5 };
         a.phase += dt * (h.speed.abs() * rate).min(26.0);
         let fold = if h.rocket_t > 0.0 { 1.0 } else { 0.0 };
         a.fold += (fold - a.fold) * k(7.0);
@@ -3009,8 +3478,11 @@ fn sync_anim(time: Res<Time>, mut q: Query<(&Horse, &mut Transform, &mut HorseAn
         a.mule += (mule - a.mule) * k(10.0);
         let want = if h.nitrous_on { 1.0 } else { 0.0 };
         a.carrot += (want - a.carrot) * k(if h.nitrous_on { 9.0 } else { 5.0 });
-        let bf = if h.buffalo_t > 0.0 { 1.0 } else { 0.0 };
+        let bf = if h.plowing() { 1.0 } else { 0.0 };
         a.buffalo += (bf - a.buffalo) * k(8.0);
+        a.form = h.stats.form;
+        let wf = if h.flying() { 1.0 } else { 0.0 };
+        a.wings += (wf - a.wings) * k(5.0);
         a.kick = h.kick_anim;
         a.fat = h.weight();
         a.air = h.air();
@@ -3043,18 +3515,18 @@ fn effects(
         let back = h.pos - f * 1.6 * h.stats.scale;
         let side = Vec2::new(-f.y, f.x);
         let sc = h.stats.scale;
-        let rate = if h.buffalo_t > 0.0 { 40.0 } else { 14.0 } * (sp / 30.0).min(1.6);
-        let running = sp > 6.0 && h.fall_t <= 0.0 && h.rocket_t <= 0.0;
+        let rate = if h.plowing() { 40.0 } else { 14.0 } * (sp / 30.0).min(1.6);
+        let running = sp > 6.0 && h.fall_t <= 0.0 && h.rocket_t <= 0.0 && !h.flying();
         // Billowing dust trail behind the horse
         if running && rng.gen::<f32>() < rate * dt {
             let p = back + side * rng.gen_range(-0.8..0.8) * sc;
             let v = Vec3::new(rng.gen_range(-1.5..1.5), rng.gen_range(1.0..3.5), rng.gen_range(-1.5..1.5)) - v3(f, 0.0) * (2.0 + sp * 0.05);
-            let size = if h.buffalo_t > 0.0 { 1.1 } else { 0.55 } * sc;
+            let size = if h.plowing() { 1.1 } else { 0.55 } * sc;
             spawn_dust(&mut commands, &ma.sphere, &fx.puff, gv3(p, 0.4), v, size, rng.gen_range(0.6..1.0), 0.0);
         }
         // Dirt clods flung up and back from each hoof
         if running {
-            let n = (sp * 0.09 * 60.0 * dt * if h.buffalo_t > 0.0 { 2.0 } else { 1.0 }) as usize + (rng.gen::<f32>() < 0.5) as usize;
+            let n = (sp * 0.09 * 60.0 * dt * if h.plowing() { 2.0 } else { 1.0 }) as usize + (rng.gen::<f32>() < 0.5) as usize;
             for _ in 0..n {
                 let front = rng.gen_bool(0.5);
                 let along = if front { 1.1 } else { -1.1 } * sc;
@@ -3206,28 +3678,84 @@ fn effects(
     }
 }
 
+/// Mouse look: the cursor is captured during a race; moving the mouse swings the camera around the
+/// horse (and up/down). Let go of the mouse and it drifts back behind you. Esc frees the cursor,
+/// a click captures it again.
+/// Camera yaw offset from mouse look (radians, relative to the horse): the gun aims along it.
+#[derive(Resource, Default)]
+pub struct MouseLook(pub f32);
+
+fn grab_cursor(
+    state: Res<State<GameState>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    auto: Res<AutoPlay>,
+    mut windows: Query<&mut bevy::window::CursorOptions, With<bevy::window::PrimaryWindow>>,
+    mut last: Local<Option<bool>>,
+) {
+    let racing = *state.get() == GameState::Race && !auto.0;
+    let Ok(mut c) = windows.single_mut() else { return };
+    let want = if !racing {
+        false
+    } else if keys.just_pressed(KeyCode::Escape) {
+        false
+    } else if mouse.just_pressed(MouseButton::Left) || *last != Some(racing) {
+        true
+    } else {
+        c.grab_mode != bevy::window::CursorGrabMode::None
+    };
+    *last = Some(racing);
+    let mode = if want { bevy::window::CursorGrabMode::Locked } else { bevy::window::CursorGrabMode::None };
+    if c.grab_mode != mode {
+        c.grab_mode = mode;
+        c.visible = !want;
+    }
+}
+
 fn camera_follow(
     time: Res<Time>,
     horses: Query<&Horse>,
     mut cam: Query<(&mut Transform, &mut Projection), With<MainCamera>>,
     mut shake: ResMut<CamShake>,
+    motion: Res<bevy::input::mouse::AccumulatedMouseMotion>,
+    cursor: Query<&bevy::window::CursorOptions, With<bevy::window::PrimaryWindow>>,
+    mut look: Local<(f32, f32, f32)>,
+    mut mouse_look: ResMut<MouseLook>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
     let Ok((mut tr, mut proj)) = cam.single_mut() else { return };
-    let f3 = v3(fwd(h.heading), 0.0);
+    // mouse look: yaw (around the horse), pitch (higher / lower), idle time
+    let grabbed = cursor.single().is_ok_and(|c| c.grab_mode != bevy::window::CursorGrabMode::None);
+    let d = if grabbed { motion.delta } else { Vec2::ZERO };
+    if d.length_squared() > 0.01 {
+        look.0 = (look.0 - d.x * 0.004).clamp(-2.6, 2.6);
+        look.1 = (look.1 - d.y * 0.004).clamp(-0.5, 0.9);
+        look.2 = 0.0;
+    } else {
+        look.2 += dt;
+        if look.2 > 1.2 {
+            let k = (2.5 * dt).min(1.0);
+            look.0 -= look.0 * k;
+            look.1 -= look.1 * k;
+        }
+    }
+    mouse_look.0 = look.0;
+    let f3 = v3(fwd(h.heading + look.0), 0.0);
     let sp = h.speed.max(0.0);
-    let bf = if h.buffalo_t > 0.0 { 1.0 } else { 0.0 };
+    let bf = if h.plowing() { 1.0 } else { 0.0 };
     // At speed the camera drops low and hangs back: the ground rushes by.
     let fast = ((sp - 35.0) / 55.0).clamp(0.0, 1.0);
     let boosting = h.pad_t > 0.0 || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on;
     let dist = 8.5 + sp * 0.02 + bf * 3.0 + if boosting { 0.8 } else { 0.0 };
     // High enough to see hurdles and cows coming; dips a little at speed for the rush.
-    let height = 5.4 + bf * 1.5 - fast * 0.8;
+    let height = 5.4 + bf * 1.5 - fast * 0.8 + look.1 * 6.0;
     let t = time.elapsed_secs();
     let side3 = Vec3::new(f3.z, 0.0, -f3.x);
     let drunk = h.drunk_t.min(1.0);
-    let mut desired = gv3(h.pos, 0.0) - f3 * dist + Vec3::Y * height + side3 * drunk * 1.6 * (t * 1.4).sin();
+    // follow the horse up: trampoline launches, the sky road deck
+    let lift = h.air();
+    let mut desired = gv3(h.pos, lift) - f3 * dist + Vec3::Y * height + side3 * drunk * 1.6 * (t * 1.4).sin();
     if h.fall_t > 0.0 {
         desired += Vec3::Y * 5.0;
     }
@@ -3238,7 +3766,7 @@ fn camera_follow(
     let amt = shake.0.min(1.5) * 0.35 + rumble;
     let off = Vec3::new(rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0), rng.gen_range(-1.0..1.0)) * amt;
     shake.0 *= (-5.0 * dt).exp();
-    let target = gv3(h.pos, 1.8 - fast * 0.3) + f3 * (9.0 + fast * 5.0);
+    let target = gv3(h.pos, 1.8 - fast * 0.3 + lift) + f3 * (9.0 + fast * 5.0);
     *tr = Transform::from_translation(base).looking_at(target, Vec3::Y);
     tr.translation += off;
     // Lean into turns (and drift), sway when drunk.
@@ -3254,7 +3782,17 @@ fn camera_follow(
 }
 
 fn update_standings(mut race: ResMut<RaceState>, mut q: Query<(Entity, &mut Horse)>) {
-    let mut v: Vec<(Entity, Option<f32>, f32)> = q.iter().map(|(e, h)| (e, h.finished, h.progress)).collect();
+    // finished riders first (by time), then everyone still in it, then the eliminated (latest out first)
+    let dm = race.deathmatch;
+    let mut v: Vec<(Entity, Option<f32>, f32)> = q
+        .iter()
+        .map(|(e, h)| match h.eliminated {
+            Some(t) => (e, None, -1.0e7 + t),
+            // deathmatch: rank the living by points scored
+            None => (e, h.finished, if dm { h.score as f32 } else { h.progress }),
+        })
+        .collect();
+    race.alive = q.iter().filter(|(_, h)| h.eliminated.is_none()).count();
     v.sort_by(|a, b| match (a.1, b.1) {
         (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
         (Some(_), None) => std::cmp::Ordering::Less,
@@ -3278,14 +3816,17 @@ fn check_finish(
     mut net: ResMut<Net>,
     mut next: ResMut<NextState<GameState>>,
 ) {
-    let any_human_done = q.iter().any(|h| h.human && h.finished.is_some());
-    let all_humans_done = q.iter().filter(|h| h.human).all(|h| h.finished.is_some());
+    let done_h = |h: &Horse| h.finished.is_some() || h.eliminated.is_some();
+    let any_human_done = q.iter().any(|h| h.human && done_h(h));
+    let all_humans_done = q.iter().filter(|h| h.human).all(|h| done_h(h));
+    // deathmatch / eliminator: over when one rider is left standing
+    let last_one = (race.deathmatch || race.eliminator) && race.started && race.alive <= 1;
     if race.first_human_finish.is_none() && any_human_done {
         race.first_human_finish = Some(race.time);
     }
     // Multiplayer: stragglers get 30 s after the first human finishes.
     let grace_over = race.first_human_finish.is_some_and(|t| race.time - t > 30.0);
-    if race.finish_timer.is_none() && (all_humans_done || grace_over || race.time > 420.0) {
+    if race.finish_timer.is_none() && (all_humans_done || grace_over || last_one || race.time > 420.0) {
         race.finish_timer = Some(3.5);
     }
     let dt = time.delta_secs();
@@ -3310,7 +3851,7 @@ fn check_finish(
         .order
         .iter()
         .filter_map(|e| q.get(*e).ok())
-        .enumerate().map(|(i, h)| Standing { slot: if h.human { h.slot } else { 255 }, name: h.name.clone(), breed: h.breed, time: h.finished, is_player: h.is_player, score: h.score + PLACE_POINTS[i.min(5)] })
+        .enumerate().map(|(i, h)| Standing { slot: if h.human { h.slot } else { 255 }, name: h.name.clone(), breed: h.breed, time: h.finished, is_player: h.is_player, score: h.score + place_points(i) })
         .collect();
     net.race_over = Some(standings.clone());
     if let Some(me) = q.iter().find(|h| h.is_player) {
@@ -3326,7 +3867,11 @@ pub fn finish_run(run: &mut Run, race: &RaceState, mut standings: Vec<Standing>,
     }
     let place = standings.iter().position(|s| s.is_player).unwrap_or(NUM_RACERS - 1) + 1;
     // Points are what matter: finishing bonus + everything you scored by hurting rivals. Points -> cash.
-    let place_pts = PLACE_POINTS[place - 1];
+    let place_pts = place_points(place - 1);
+    // quick deathmatch from the menu is a single match
+    if run.deathmatch {
+        run.race_index = RACES_PER_RUN;
+    }
     let points = me.score + place_pts;
     let pm = place_pts / POINTS_PER_DOLLAR;
     // Everybody gets one skill point per race.
@@ -3335,7 +3880,8 @@ pub fn finish_run(run: &mut Run, race: &RaceState, mut standings: Vec<Standing>,
     let sponsor = 1.0 + 0.2 * run.levels[UP_SPONSOR] as f32;
     let total = ((points / POINTS_PER_DOLLAR) as f32 * sponsor) as i64;
     // No strikes in multiplayer: everybody plays the full series together.
-    let strike = !multiplayer && place == NUM_RACERS;
+    // bottom three of the field is a strike
+    let strike = !multiplayer && place > NUM_RACERS - 3;
     run.money += total as u32;
     run.skill_points += psp;
     if strike {
@@ -3369,7 +3915,7 @@ fn animate_pickups(time: Res<Time>, mut q: Query<(&Pickup, &mut Transform)>) {
         if p.kind == PickupKind::BoostPad {
             continue;
         }
-        tr.rotation = Quat::from_rotation_y(p.yaw + t * 2.0);
+        tr.rotation = Quat::from_rotation_y(p.yaw + t * if p.kind == PickupKind::ItemBox { 3.2 } else { 2.0 });
         tr.translation.y = p.base_y + ground(p.pos) + (t * 3.0 + p.pos.x).sin() * 0.2;
     }
 }
@@ -3450,6 +3996,10 @@ fn item_code(i: Option<Item>) -> u8 {
         Some(Item::GhostPepper(n)) => 12 + n.clamp(1, 3),
         Some(Item::MuleCurse) => 16,
         Some(Item::Ram) => 17,
+        Some(Item::Pegasus) => 18,
+        Some(Item::Firecracker) => 19,
+        Some(Item::Ufo) => 20,
+        Some(Item::WhoopieCushion) => 21,
     }
 }
 
@@ -3470,6 +4020,10 @@ fn item_from(c: u8) -> Option<Item> {
         13..=15 => Some(Item::GhostPepper(c - 12)),
         16 => Some(Item::MuleCurse),
         17 => Some(Item::Ram),
+        18 => Some(Item::Pegasus),
+        19 => Some(Item::Firecracker),
+        20 => Some(Item::Ufo),
+        21 => Some(Item::WhoopieCushion),
         _ => None,
     }
 }

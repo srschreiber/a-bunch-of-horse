@@ -27,7 +27,7 @@ pub struct ItemsPlugin;
 
 impl Plugin for ItemsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ItemUses>().add_systems(Startup, init_item_mats);
+        app.init_resource::<ItemUses>().add_systems(Startup, init_item_mats).add_systems(Update, ufo_strikes.run_if(in_state(GameState::Race)));
     }
 }
 
@@ -108,6 +108,14 @@ pub struct ItemMats {
     dynamite: Handle<StandardMaterial>,
     scorch: Handle<StandardMaterial>,
     flame: Handle<StandardMaterial>,
+    ufo_metal: Handle<StandardMaterial>,
+    ufo_glass: Handle<StandardMaterial>,
+    ufo_light: Handle<StandardMaterial>,
+    alien: Handle<StandardMaterial>,
+    beam: Handle<StandardMaterial>,
+    cow_white: Handle<StandardMaterial>,
+    cow_black: Handle<StandardMaterial>,
+    cow_pink: Handle<StandardMaterial>,
 }
 
 fn init_item_mats(mut commands: Commands, mut mats: ResMut<Assets<StandardMaterial>>, mut images: ResMut<Assets<Image>>) {
@@ -161,18 +169,56 @@ fn init_item_mats(mut commands: Commands, mut mats: ResMut<Assets<StandardMateri
             ..default()
         }),
         flame: mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.5, 0.1), emissive: LinearRgba::rgb(14.0, 4.0, 0.4), unlit: true, ..default() }),
+        ufo_metal: mats.add(StandardMaterial { base_color: Color::srgb(0.72, 0.74, 0.78), metallic: 0.9, perceptual_roughness: 0.25, ..default() }),
+        ufo_glass: mats.add(StandardMaterial { base_color: Color::srgba(0.6, 0.9, 1.0, 0.35), alpha_mode: AlphaMode::Blend, perceptual_roughness: 0.05, ..default() }),
+        ufo_light: mats.add(StandardMaterial { base_color: Color::srgb(0.4, 1.0, 0.4), emissive: LinearRgba::rgb(2.0, 9.0, 2.0), unlit: true, ..default() }),
+        alien: mats.add(lit(Color::srgb(0.45, 0.9, 0.35), 0.5)),
+        beam: mats.add(StandardMaterial { base_color: Color::srgba(0.7, 1.0, 0.5, 0.22), emissive: LinearRgba::rgb(0.6, 1.2, 0.4), alpha_mode: AlphaMode::Blend, unlit: true, cull_mode: None, ..default() }),
+        cow_white: mats.add(lit(Color::srgb(0.97, 0.97, 0.95), 0.8)),
+        cow_black: mats.add(lit(Color::srgb(0.07, 0.07, 0.07), 0.8)),
+        cow_pink: mats.add(lit(Color::srgb(0.95, 0.62, 0.66), 0.7)),
     });
 }
 
 // ============================================================ item roll
 
+static DEATHMATCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Deathmatch item boxes only hold things that hurt people.
+pub fn set_deathmatch(on: bool) {
+    DEATHMATCH.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Position-weighted item box: the further back you are, the bigger the toys.
 pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
+    if DEATHMATCH.load(std::sync::atomic::Ordering::Relaxed) {
+        let table: &[(Item, f32)] = &[
+            (Item::PoopBomb, 16.0),
+            (Item::Pigeon, 14.0),
+            (Item::Ram, 14.0),
+            (Item::Tornado, 12.0),
+            (Item::GhostPepper(3), 10.0),
+            (Item::BearTrap, 10.0),
+            (Item::Stampede, 8.0),
+            (Item::Ufo, 4.0),
+        ];
+        let total: f32 = table.iter().map(|x| x.1).sum();
+        let mut r = rng.gen::<f32>() * total;
+        for (it, w) in table {
+            if r < *w {
+                return *it;
+            }
+            r -= w;
+        }
+        return table[0].0;
+    }
+    // tables are written for a field of 6: map the real place onto that scale
+    let place = 1 + (place.max(1) - 1) * 6 / NUM_RACERS;
     // Debug: HORSE_ITEM_CYCLE=1 hands out the new items in turn (for testing them all).
     if std::env::var("HORSE_ITEM_CYCLE").is_ok() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        const ALL: [Item; 9] = [Item::Ram, Item::MuleCurse, Item::Stampede, Item::Tornado, Item::Lasso, Item::Pigeon, Item::GhostPepper(3), Item::Haybale, Item::Moonshine];
+        const ALL: [Item; 12] = [Item::Ufo, Item::Pegasus, Item::Firecracker, Item::Ram, Item::MuleCurse, Item::Stampede, Item::Tornado, Item::Lasso, Item::Pigeon, Item::GhostPepper(3), Item::Haybale, Item::Moonshine];
         return ALL[N.fetch_add(1, Ordering::Relaxed) % ALL.len()];
     }
     let lep_odds = match place {
@@ -184,40 +230,50 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
     if rng.gen::<f32>() < lep_odds {
         return Item::Leprechaun;
     }
+    // Up front you mostly get junk (and the odd whoopie cushion); the big, nasty stuff is rare and
+    // only really turns up for the riders at the very back.
     let table: &[(Item, f32)] = match place {
         0..=2 => &[
-            (Item::BearTrap, 18.0),
+            (Item::WhoopieCushion, 24.0),
             (Item::BeanCan, 14.0),
-            (Item::Haybale, 22.0),
-            (Item::Lasso, 16.0),
-            (Item::GoldenCarrot, 12.0),
-            (Item::PoopBomb, 12.0),
-            (Item::Tornado, 6.0),
-            (Item::Ram, 8.0),
+            (Item::Haybale, 16.0),
+            (Item::GoldenCarrot, 14.0),
+            (Item::BearTrap, 12.0),
+            (Item::PoopBomb, 6.0),
+            (Item::Lasso, 6.0),
+            (Item::Firecracker, 4.0),
+            (Item::Ram, 2.0),
         ],
         3..=4 => &[
-            (Item::Lasso, 18.0),
-            (Item::Tornado, 15.0),
-            (Item::GhostPepper(3), 15.0),
-            (Item::PoopBomb, 12.0),
-            (Item::GoldenCarrot, 10.0),
-            (Item::BeanCan, 8.0),
-            (Item::Moonshine, 10.0),
+            (Item::WhoopieCushion, 12.0),
+            (Item::GoldenCarrot, 13.0),
+            (Item::BeanCan, 10.0),
+            (Item::GhostPepper(3), 11.0),
+            (Item::Pegasus, 9.0),
+            (Item::Moonshine, 8.0),
+            (Item::Lasso, 8.0),
+            (Item::PoopBomb, 8.0),
+            (Item::Firecracker, 6.0),
+            (Item::Tornado, 5.0),
             (Item::Haybale, 6.0),
-            (Item::BearTrap, 6.0),
-            (Item::Ram, 14.0),
+            (Item::BearTrap, 5.0),
+            (Item::Ram, 4.0),
         ],
         _ => &[
-            (Item::GhostPepper(3), 16.0),
-            (Item::Moonshine, 15.0),
-            (Item::Tornado, 13.0),
-            (Item::Lasso, 12.0),
-            (Item::Stampede, 11.0),
-            (Item::Pigeon, 11.0),
-            (Item::GoldenCarrot, 8.0),
-            (Item::PoopBomb, 6.0),
-            (Item::Ram, 12.0),
-            (Item::MuleCurse, if place >= 6 { 12.0 } else { 7.0 }),
+            (Item::GhostPepper(3), 15.0),
+            (Item::Pegasus, 14.0),
+            (Item::Moonshine, 12.0),
+            (Item::GoldenCarrot, 11.0),
+            (Item::Lasso, 8.0),
+            (Item::Firecracker, 6.0),
+            (Item::Tornado, 5.0),
+            (Item::Ram, 5.0),
+            (Item::PoopBomb, 5.0),
+            (Item::WhoopieCushion, 5.0),
+            (Item::Pigeon, 4.0),
+            (Item::Stampede, 4.0),
+            (Item::MuleCurse, if place >= 6 { 4.0 } else { 2.0 }),
+            (Item::Ufo, if place >= 6 { 3.0 } else { 1.0 }),
         ],
     };
     let total: f32 = table.iter().map(|x| x.1).sum();
@@ -236,7 +292,21 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
 /// Runs right before horse_physics (after network inputs are applied).
 pub fn pre_physics(time: Res<Time>, mut q: Query<&mut Horse>) {
     let t = time.elapsed_secs();
+    let dt = time.delta_secs();
+    let mut rng = rand::thread_rng();
     for mut h in &mut q {
+        // Firecracker panic: the horse bolts and jinks left and right, whatever the rider wants.
+        if h.panic_t > 0.0 {
+            h.panic_swerve.0 -= dt;
+            if h.panic_swerve.0 <= 0.0 {
+                h.panic_swerve = (rng.gen_range(0.25..0.7), -h.panic_swerve.1.signum() * rng.gen_range(0.6..1.0));
+            }
+            h.ctl.steer = h.panic_swerve.1;
+            h.ctl.throttle = 1.0;
+            h.ctl.drift = false;
+            h.ctl.nitrous = false;
+            continue;
+        }
         if h.spin_t > 0.0 {
             h.ctl.steer = 0.0;
             h.ctl.drift = false;
@@ -353,10 +423,12 @@ pub fn apply_item_uses(
                 }
             }
             Item::Stampede => {
-                let n = 9;
+                // three bulls in random lanes: dodgeable
+                let n = 3;
                 let gap = who.iter().map(|w| w.prog).fold(me.prog, f32::max) - me.prog;
                 for k in 0..n {
-                    let lat = (-0.8 + 1.6 * k as f32 / (n - 1) as f32) * track.half_w + rng.gen_range(-1.0..1.0);
+                    let _ = k;
+                    let lat = rng.gen_range(-0.85..0.85) * track.half_w;
                     let s = me_s - 30.0 - rng.gen_range(0.0..18.0);
                     let (p, t) = track.point_at(s.rem_euclid(track.len));
                     let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Bull, gv3(p + normal(t) * lat, 0.0), heading_of(t));
@@ -387,7 +459,10 @@ pub fn apply_item_uses(
                 mh.speed += 16.0 * PACE;
                 mh.pad_t = mh.pad_t.max(1.1);
                 if n > 1 {
-                    mh.item = Some(Item::GhostPepper(n - 1));
+                    // (the bagged item, if it moved up, goes back in the bag)
+                    if let Some(cur) = mh.item.replace(Item::GhostPepper(n - 1)) {
+                        mh.item2 = Some(cur);
+                    }
                 }
                 let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Fire, gv3(me.pos - f * 4.0, 0.05), heading);
                 ent.owner = Some(e);
@@ -432,6 +507,71 @@ pub fn apply_item_uses(
                         callout.say_to(th.slot, "A DYNAMITE PIGEON IS COMING FOR YOU. JUMP WHEN IT DIVES!", RED, 2.5);
                     }
                 }
+            }
+            Item::WhoopieCushion => {
+                sfx.0.push((Sfx::Fart, me.pos));
+                if human {
+                    callout.say_to(slot, ["pffffbbbbt. (that's it. that's the item.)", "*thbbbbt*. nobody was hurt.", "the crowd is not laughing."][rng.gen_range(0..3)], WHITE, 1.6);
+                } else if rng.gen_bool(0.3) {
+                    feed.push(format!("{my_name} used a WHOOPIE CUSHION. it did nothing."));
+                }
+            }
+            Item::Pegasus => {
+                let Ok((_, mut mh)) = horses.get_mut(e) else { continue };
+                mh.wings_t = WINGS_TIME;
+                mh.speed += 9.0 * PACE;
+                if human {
+                    shake.add(slot, 0.6);
+                    callout.say_to(slot, "PEGASUS WINGS: HOOVES UP, YOU'RE FLYING", GOLD, 1.8);
+                } else {
+                    feed.push(format!("{my_name} sprouted WINGS. that's allowed apparently."));
+                }
+            }
+            Item::Ufo => {
+                // the leader (or 2nd, if that's you): a UFO is on its way with a cow
+                let tgt = who.iter().filter(|w| w.e != e && !w.down).min_by_key(|w| w.place).map(|w| (w.e, w.name.clone(), w.pos));
+                let Some((te, tname, tpos)) = tgt else { continue };
+                let start = gv3(me.pos - f * 30.0, 35.0);
+                spawn_ufo(&mut commands, &ma, &im, UfoStrike { owner: e, owner_name: my_name.clone(), target: te, t: 0.0, pos: start, aim: tpos, cow: None, cow_y: 0.0, cow_v: 0.0, landed: -1.0 });
+                feed.push(format!("{my_name} called in a UFO. it is carrying a cow. it is coming for {tname}"));
+                if human {
+                    callout.say_to(slot, format!("UFO INBOUND: one (1) cow for {}", tname.to_uppercase()), GOLD, 1.8);
+                }
+                if let Ok((_, th)) = horses.get(te) {
+                    if th.human {
+                        callout.say_to(th.slot, "...why is it getting dark? (LOOK UP)", RED, 2.2);
+                    }
+                }
+            }
+            Item::Firecracker => {
+                // BANG. Every horse within earshot loses its mind for a few seconds.
+                sfx.0.push((Sfx::Boom, me.pos));
+                let mut n = 0;
+                for (oe, mut oh) in &mut horses {
+                    if oe == e || oh.fall_t > 0.0 || oh.lep_t > 0.0 || oh.finished.is_some() || oh.pos.distance(me.pos) > 45.0 {
+                        continue;
+                    }
+                    n += 1;
+                    oh.panic_t = PANIC_TIME;
+                    oh.panic_swerve = (0.0, if rng.gen_bool(0.5) { 1.0 } else { -1.0 });
+                    oh.nitrous_on = false;
+                    oh.tag_hit(Some(e));
+                    if oh.human {
+                        shake.add(oh.slot, 1.2);
+                        callout.say_to(oh.slot, format!("BANG!! {my_name}'s FIRECRACKER: your horse has PANICKED"), RED, 2.0);
+                    }
+                }
+                for _ in 0..3 {
+                    let o = Vec2::new(rng.gen_range(-3.0..3.0), rng.gen_range(-3.0..3.0));
+                    let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Fire, gv3(me.pos + o - f * 2.0, 0.0), 0.0);
+                    ent.life = 0.6;
+                    spawn_visual(&mut commands, &ma, &im, ent);
+                }
+                if human {
+                    shake.add(slot, 0.9);
+                    callout.say_to(slot, format!("BANG!! {n} horse{} spooked", if n == 1 { "" } else { "s" }), GOLD, 1.5);
+                }
+                feed.push(format!("{my_name} lit an M-80. {n} horses panicked"));
             }
             Item::Moonshine => {
                 let Ok((_, mut mh)) = horses.get_mut(e) else { continue };
@@ -603,7 +743,7 @@ pub fn item_sim(
                     h.spin_t = if it.kind == FxKind::Tornado { 1.5 } else { 1.0 };
                     h.jump_t = JUMP_TIME;
                     let (keep, dmg) = if it.kind == FxKind::Tornado { (0.45, 12.0) } else { (0.25, 28.0) };
-                    let dmg = if h.buffalo_t > 0.0 { dmg * 0.4 } else { dmg };
+                    let dmg = if h.plowing() { dmg * 0.4 } else { dmg };
                     h.speed *= keep;
                     sfx.0.push((Sfx::Thud, h.pos));
                     debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 1.5), 10, 9.0);
@@ -647,7 +787,7 @@ pub fn item_sim(
                     let h = &mut *h;
                     gone = true;
                     sfx.0.push((Sfx::Thud, p2));
-                    if h.buffalo_t <= 0.0 && h.lep_t <= 0.0 {
+                    if !h.plowing() && h.lep_t <= 0.0 {
                         h.speed *= 0.5;
                         h.trap_t = h.trap_t.max(0.35);
                         if h.human {
@@ -1112,5 +1252,200 @@ pub fn client_items(
             ent.aux = s.aux;
             spawn_visual(&mut commands, &ma, &im, ent);
         }
+    }
+}
+
+// ============================================================ UFO cow delivery
+
+/// A saucer that chases the leader, then drops a gigantic cow on them (guided all the way down).
+#[derive(Component)]
+pub struct UfoStrike {
+    owner: Entity,
+    owner_name: String,
+    target: Entity,
+    t: f32,
+    pos: Vec3,
+    aim: Vec2,
+    cow: Option<Entity>,
+    cow_y: f32,
+    cow_v: f32,
+    /// seconds since the cow landed (-1 = still falling / not dropped)
+    landed: f32,
+}
+
+#[derive(Component)]
+struct UfoCow;
+
+#[derive(Component)]
+struct UfoBeam;
+
+const UFO_ARRIVE: f32 = 2.4;
+const COW_SCALE: f32 = 3.6;
+const SQUASH_R: f32 = 8.5;
+
+fn spawn_ufo(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, s: UfoStrike) {
+    let at = s.pos;
+    commands.spawn((Transform::from_translation(at), Visibility::default(), s, DespawnOnExit(GameState::Race))).with_children(|c| {
+        let sh = |c: &mut ChildSpawnerCommands, m: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
+            c.spawn((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), t));
+        };
+        // saucer + dome + a little alien inside, waving
+        sh(c, &ma.sphere, &im.ufo_metal, Transform::from_scale(Vec3::new(8.0, 1.4, 8.0)));
+        sh(c, &ma.sphere, &im.ufo_metal, Transform::from_xyz(0.0, -0.45, 0.0).with_scale(Vec3::new(4.0, 1.0, 4.0)));
+        sh(c, &ma.sphere, &im.alien, Transform::from_xyz(0.0, 1.0, 0.0).with_scale(Vec3::new(0.9, 1.1, 0.9)));
+        for s in [-1.0f32, 1.0] {
+            sh(c, &ma.sphere, &im.cow_black, Transform::from_xyz(0.22 * s, 1.15, 0.38).with_scale(Vec3::new(0.25, 0.35, 0.12)));
+            sh(c, &ma.capsule, &im.alien, Transform::from_xyz(0.15 * s, 1.75, 0.0).with_rotation(Quat::from_rotation_z(-0.4 * s)).with_scale(Vec3::new(0.06, 0.3, 0.06)));
+            sh(c, &ma.sphere, &im.ufo_light, Transform::from_xyz(0.3 * s, 2.05, 0.0).with_scale(Vec3::splat(0.14)));
+        }
+        sh(c, &ma.sphere, &im.ufo_glass, Transform::from_xyz(0.0, 0.8, 0.0).with_scale(Vec3::new(3.0, 2.6, 3.0)));
+        for k in 0..10 {
+            let a = k as f32 / 10.0 * TAU;
+            sh(c, &ma.sphere, &im.ufo_light, Transform::from_xyz(a.cos() * 3.7, -0.1, a.sin() * 3.7).with_scale(Vec3::splat(0.45)));
+        }
+        // tractor beam (shown while the cow is on its way down)
+        c.spawn((Mesh3d(ma.cone.clone()), MeshMaterial3d(im.beam.clone()), Transform::from_xyz(0.0, -11.0, 0.0).with_scale(Vec3::new(9.0, 21.0, 9.0)), Visibility::Hidden, UfoBeam));
+    });
+}
+
+fn spawn_cow(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, at: Vec3) -> Entity {
+    commands
+        .spawn((Transform::from_translation(at).with_scale(Vec3::splat(COW_SCALE)), Visibility::default(), UfoCow, DespawnOnExit(GameState::Race)))
+        .with_children(|c| {
+            let sh = |c: &mut ChildSpawnerCommands, m: &Handle<Mesh>, mat: &Handle<StandardMaterial>, t: Transform| {
+                c.spawn((Mesh3d(m.clone()), MeshMaterial3d(mat.clone()), t));
+            };
+            sh(c, &ma.sphere, &im.cow_white, Transform::from_xyz(0.0, 0.0, 0.0).with_scale(Vec3::new(1.4, 1.25, 2.4)));
+            sh(c, &ma.sphere, &im.cow_black, Transform::from_xyz(0.45, 0.2, 0.2).with_scale(Vec3::new(0.6, 0.6, 0.8)));
+            sh(c, &ma.sphere, &im.cow_black, Transform::from_xyz(-0.4, 0.0, -0.5).with_scale(Vec3::new(0.7, 0.6, 0.7)));
+            sh(c, &ma.sphere, &im.cow_white, Transform::from_xyz(0.0, 0.5, 1.35).with_scale(Vec3::new(0.8, 0.8, 0.95)));
+            sh(c, &ma.sphere, &im.cow_pink, Transform::from_xyz(0.0, 0.35, 1.8).with_scale(Vec3::new(0.6, 0.45, 0.35)));
+            sh(c, &ma.sphere, &im.cow_pink, Transform::from_xyz(0.0, -0.6, -0.4).with_scale(Vec3::new(0.5, 0.35, 0.5)));
+            for s in [-1.0f32, 1.0] {
+                // shocked eyes
+                sh(c, &ma.sphere, &im.cow_white, Transform::from_xyz(0.25 * s, 0.75, 1.75).with_scale(Vec3::splat(0.3)));
+                sh(c, &ma.sphere, &im.cow_black, Transform::from_xyz(0.25 * s, 0.78, 1.88).with_scale(Vec3::splat(0.1)));
+            }
+            // legs splayed out like a skydiver
+            for (x, z) in [(-0.4f32, 0.8f32), (0.4, 0.8), (-0.4, -0.8), (0.4, -0.8)] {
+                sh(c, &ma.capsule, &im.cow_white, Transform::from_xyz(x * 1.6, -0.3, z * 1.1).with_rotation(Quat::from_rotation_z(-x.signum() * 1.1) * Quat::from_rotation_x(z.signum() * 0.4)).with_scale(Vec3::new(0.3, 0.45, 0.3)));
+            }
+        })
+        .id()
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ufo_strikes(
+    mut commands: Commands,
+    time: Res<Time>,
+    ma: Res<ModelAssets>,
+    im: Res<ItemMats>,
+    mut race: ResMut<RaceState>,
+    mut callout: ResMut<Callout>,
+    mut feed: ResMut<Feed>,
+    mut shake: ResMut<CamShake>,
+    mut sfx: ResMut<SfxQueue>,
+    mut ufos: Query<(Entity, &mut UfoStrike, &mut Transform, &Children), Without<UfoCow>>,
+    mut cows: Query<&mut Transform, (With<UfoCow>, Without<UfoStrike>)>,
+    mut beams: Query<&mut Visibility, With<UfoBeam>>,
+    mut horses: Query<(Entity, &mut Horse)>,
+) {
+    let dt = time.delta_secs().min(0.05);
+    for (ue, mut u, mut tr, kids) in &mut ufos {
+        u.t += dt;
+        // keep tracking the target (it can't escape)
+        if let Ok((_, th)) = horses.get(u.target) {
+            u.aim = th.pos;
+        }
+        let tgt3 = gv3(u.aim, 22.0);
+        let t = u.t;
+        if u.cow.is_none() {
+            // swoop in, overshoot a little, settle over them
+            let k = (dt * if t < UFO_ARRIVE { 2.8 } else { 8.0 }).min(1.0);
+            u.pos = u.pos.lerp(tgt3, k);
+            if t >= UFO_ARRIVE {
+                let at = u.pos - Vec3::Y * 3.0;
+                u.cow = Some(spawn_cow(&mut commands, &ma, &im, at));
+                u.cow_y = at.y;
+                u.cow_v = 0.0;
+                for k in kids.iter() {
+                    if let Ok(mut v) = beams.get_mut(k) {
+                        *v = Visibility::Inherited;
+                    }
+                }
+            }
+        } else if u.landed < 0.0 {
+            u.pos = u.pos.lerp(tgt3, (dt * 10.0).min(1.0));
+            u.cow_v += 38.0 * dt;
+            u.cow_y -= u.cow_v * dt;
+            let ground_y = gv3(u.aim, 0.0).y;
+            if let Some(ce) = u.cow {
+                if let Ok(mut ct) = cows.get_mut(ce) {
+                    ct.translation = Vec3::new(u.aim.x, u.cow_y.max(ground_y + 1.2 * COW_SCALE * 0.6), u.aim.y);
+                    ct.rotate_y(dt * 5.0);
+                    ct.rotate_local_z(dt * 2.0);
+                }
+            }
+            if u.cow_y <= ground_y + 2.5 {
+                u.landed = 0.0;
+                // SPLAT: the target, and anyone close enough to be under a cow that size
+                let mut n = 0;
+                let (owner, oname) = (u.owner, u.owner_name.clone());
+                for (oe, mut oh) in &mut horses {
+                    if oh.finished.is_some() || oh.fall_t > 0.0 || (oe != u.target && oh.pos.distance(u.aim) > SQUASH_R) {
+                        continue;
+                    }
+                    n += 1;
+                    oh.tag_hit(Some(owner));
+                    oh.health = 0.0;
+                    oh.speed = 0.0;
+                    if oh.human {
+                        shake.add(oh.slot, 2.0);
+                        callout.say_to(oh.slot, ["FLATTENED BY A COW FROM SPACE", "MOO. (you are dead)", "the cow is fine. you are not."][rand::thread_rng().gen_range(0..3)], RED, 2.5);
+                    }
+                    let oh = &mut *oh;
+                    knock_down(oh, &mut race, &mut callout, &mut feed);
+                }
+                sfx.0.push((Sfx::Boom, u.aim));
+                sfx.0.push((Sfx::Thud, u.aim));
+                for _ in 0..5 {
+                    let o = Vec2::new(rand::thread_rng().gen_range(-5.0..5.0), rand::thread_rng().gen_range(-5.0..5.0));
+                    let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Fire, gv3(u.aim + o, 0.0), 0.0);
+                    ent.life = 0.5;
+                    spawn_visual(&mut commands, &ma, &im, ent);
+                }
+                feed.push(format!("COW DELIVERED. {n} flattened (courtesy of {oname})"));
+                if let Ok((_, oh)) = horses.get(owner) {
+                    if oh.human {
+                        callout.say_to(oh.slot, format!("DELIVERY COMPLETE: {n} flattened"), GOLD, 1.8);
+                    }
+                }
+                for k in kids.iter() {
+                    if let Ok(mut v) = beams.get_mut(k) {
+                        *v = Visibility::Hidden;
+                    }
+                }
+            }
+        } else {
+            // the cow sits there squashed for a bit; the UFO leaves in a hurry
+            u.landed += dt;
+            let l = u.landed;
+            if let Some(ce) = u.cow {
+                if let Ok(mut ct) = cows.get_mut(ce) {
+                    let squash = 1.0 - 0.35 * (l * 6.0).min(1.0) + 0.1 * (l * 18.0).sin() * (-l * 3.0).exp();
+                    ct.scale = Vec3::new(COW_SCALE * (2.0 - squash), COW_SCALE * squash, COW_SCALE * (2.0 - squash));
+                }
+            }
+            u.pos += Vec3::new(0.0, 30.0 * l, 12.0 * l) * dt;
+            if l > 3.0 {
+                if let Some(ce) = u.cow {
+                    commands.entity(ce).despawn();
+                }
+                commands.entity(ue).despawn();
+                continue;
+            }
+        }
+        tr.translation = u.pos;
+        tr.rotation = Quat::from_rotation_y(t * 4.0) * Quat::from_rotation_z((t * 3.0).sin() * 0.15) * Quat::from_rotation_x((t * 2.3).cos() * 0.1);
     }
 }

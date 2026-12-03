@@ -30,11 +30,13 @@ pub enum Species {
     Cow,
     /// Seahorse breed ("Seahorse" by Poly by Google, CC-BY 3.0, via poly.pizza). Not rigged: it hops.
     Seahorse,
+    /// Moose form: the stag, bigger and darker, with pale antlers.
+    Moose,
 }
 
-const N_SPECIES: usize = 6;
+const N_SPECIES: usize = 7;
 
-const FILES: [&str; N_SPECIES] = ["models/horse.glb", "models/donkey.glb", "models/stag.glb", "models/bull.glb", "models/cow.glb", "models/seahorse.glb"];
+const FILES: [&str; N_SPECIES] = ["models/horse.glb", "models/donkey.glb", "models/stag.glb", "models/bull.glb", "models/cow.glb", "models/seahorse.glb", "models/stag.glb"];
 /// Clip order in each animation graph.
 const CLIPS: [&str; 7] = ["Idle", "Walk", "Gallop", "Gallop_Jump", "Attack_Kick", "Death", "Eating"];
 const EATING: usize = 6;
@@ -166,6 +168,8 @@ fn attach_real(
             let tf = match sp {
                 Species::Bull => Transform::from_xyz(0.0, 0.0, -0.2).with_scale(Vec3::splat(0.95)),
                 Species::Cow => Transform::from_scale(Vec3::splat(0.8)),
+                // a moose is a stag that ate the other stags
+                Species::Moose => Transform::from_translation(FIT_OFFSET * 1.2).with_scale(Vec3::new(FIT_SCALE * 1.15, FIT_SCALE * 1.3, FIT_SCALE * 1.2)),
                 Species::Seahorse => seahorse_fit(),
                 _ => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE)),
             };
@@ -412,6 +416,17 @@ fn recolor(
                 "Main_Light" => new.base_color = Color::srgb(0.16, 0.13, 0.11),
                 "Muzzle" => new.base_color = Color::srgb(0.05, 0.045, 0.04),
                 "Horns" => new.base_color = Color::srgb(0.42, 0.38, 0.32),
+                _ => {}
+            }
+        }
+        if body.species == Species::Moose {
+            // dark brown hide, near-black legs and muzzle, bleached antlers
+            match name.0.as_str() {
+                "Main" => new.base_color = Color::srgb(0.2, 0.12, 0.07),
+                "Main_Light" => new.base_color = Color::srgb(0.32, 0.22, 0.13),
+                "Main_Dark" => new.base_color = Color::srgb(0.08, 0.06, 0.05),
+                "Muzzle" => new.base_color = Color::srgb(0.12, 0.09, 0.07),
+                "Horns" | "Antlers" | "Antler" => new.base_color = Color::srgb(0.85, 0.78, 0.62),
                 _ => {}
             }
         }

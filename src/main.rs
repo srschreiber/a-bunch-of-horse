@@ -7,6 +7,7 @@ mod gfx;
 mod hud;
 mod items;
 mod pad;
+mod props;
 mod menus;
 mod model;
 mod net;
@@ -119,7 +120,7 @@ fn main() {
         .init_resource::<model::ModelAssets>()
         .init_resource::<SkyMat>()
         .add_systems(Startup, (setup_global, time_scale))
-        .add_plugins((menus::MenusPlugin, race::RacePlugin, hud::HudPlugin, audio::AudioFxPlugin, net::NetPlugin, real::RealModelsPlugin, items::ItemsPlugin, speedfx::SpeedFxPlugin, pad::PadPlugin))
+        .add_plugins((menus::MenusPlugin, race::RacePlugin, hud::HudPlugin, audio::AudioFxPlugin, net::NetPlugin, real::RealModelsPlugin, items::ItemsPlugin, speedfx::SpeedFxPlugin, pad::PadPlugin, props::PropsPlugin))
         .init_resource::<catchphrase::Catchphrase>()
         .init_resource::<catchphrase::PhraseBank>()
         .add_systems(Update, (model::animate_parts, debug_shots, toggle_fullscreen, follow_sky, catchphrase::poll_catchphrase, catchphrase::sync_phrase_bank))

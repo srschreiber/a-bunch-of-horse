@@ -508,9 +508,9 @@ fn breed_role(b: Breed) -> &'static str {
 
 /// Breed stats normalised to 0..1 for the bars.
 fn breed_stats(b: Breed) -> [f32; 4] {
-    let i = b.info();
-    let n = |v: f32, lo: f32, hi: f32| ((v - lo) / (hi - lo)).clamp(0.05, 1.0);
-    [n(i.top_speed, 22.0, 32.0), n(i.accel, 5.0, 16.0), n(i.handling, 1.5, 3.3), n(i.health, 40.0, 160.0)]
+    // every breed rides the same now: all stats start at level 3 of 15, and you upgrade from there
+    let _ = b;
+    [BASE_LEVEL as f32 / 15.0; 4]
 }
 
 fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
@@ -581,13 +581,19 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
                 row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "HOST ONLINE", "H", false, OnlineButton(Intent::Host)));
                 row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "JOIN ONLINE", "J", false, OnlineButton(Intent::Join)));
                 row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "YOUR COWBOY", "C", false, RiderButton));
+                row.spawn(Node { flex_grow: 1.0, flex_direction: FlexDirection::Column, ..default() }).with_children(|c| action_button(c, f, "DEATHMATCH", "X", false, DeathmatchButton));
             });
             a.spawn((ft(&f.display, "W / S  OR  CLICK TO PICK A BREED   \u{2022}   YOUR RIDER IS LARGE. SO IS YOUR HORSE. THIS IS CANON.", 16.0, Color::srgba(1.0, 1.0, 1.0, 0.4)), Node { margin: UiRect::top(Val::Px(6.0)), ..default() }));
         });
     });
 }
 
+/// Quick play: one deathmatch in the arena.
+#[derive(Component)]
+struct DeathmatchButton;
+
 fn breed_input(
+    dm_btn: Query<&Interaction, (Changed<Interaction>, With<DeathmatchButton>)>,
     keys: Res<ButtonInput<KeyCode>>,
     mut sel: ResMut<MenuSel>,
     breeds: Query<(&Interaction, &BreedButton), Changed<Interaction>>,
@@ -644,6 +650,12 @@ fn breed_input(
             sel.dirty = true;
         }
     }
+    if keys.just_pressed(KeyCode::KeyX) || dm_btn.iter().any(|i| *i == Interaction::Pressed) {
+        *run = Run::fresh(BREEDS[sel.idx % n]);
+        run.deathmatch = true;
+        next.set(GameState::Race);
+        return;
+    }
     let go = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) || start.iter().any(|i| *i == Interaction::Pressed);
     if go {
         *run = Run::fresh(BREEDS[sel.idx % n]);
@@ -690,7 +702,7 @@ fn breed_refresh(
         n.width = Val::Percent(s[f.0] * 100.0);
     }
     for (v, mut t) in &mut values {
-        t.0 = format!("{}", (s[v.0] * 10.0).round() as i32);
+        t.0 = format!("{} / 15", (s[v.0] * 15.0).round() as i32);
     }
     for e in &show {
         commands.entity(e).despawn();
@@ -710,12 +722,14 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
         table += &format!("{mark} {:<5}{:<19}{:<13}{:<16}{:>6}\n", ordinal(i + 1), s.name, s.breed.info().name, t, s.score);
     }
     let caption = match r.player_place {
+        1 if run.deathmatch => "LAST ONE STANDING. The horse is now feared.",
         1 => "WINNER! The horse demands a statue.",
         2 => "2nd. Close enough to smell the winner (bad).",
         3 => "3rd. Podium! The horse cried a little.",
         4 => "4th. The horse is 'fine with it'.",
-        5 => "5th. At least you beat one (1) horse.",
-        _ => "LAST. The glue factory has left a voicemail.",
+        5..=7 => "Mid-pack. The horse has seen worse.",
+        p if p > crate::race::NUM_RACERS - 3 => "BACK OF THE PACK. The glue factory has left a voicemail.",
+        _ => "Lower mid-pack. At least you beat somebody.",
     };
     // Who scored the most points (that's what pays).
     let mut by_pts: Vec<&Standing> = r.standings.iter().collect();
@@ -1079,6 +1093,9 @@ fn shop_input(
             if let Some(w) = def.weapon {
                 run.weapon = if run.weapon == w { 0 } else { w };
                 sel.msg = format!("Now carrying: {}", WEAPON_NAMES[run.weapon as usize]);
+            } else if let Some(fm) = def.form {
+                run.form = if run.form == fm { FORM_NONE } else { fm };
+                sel.msg = format!("[Q] now turns you into: {}", FORM_NAMES[run.form as usize]);
             } else {
                 sel.msg = "Already yours. It looks great on you.".into();
             }
@@ -1092,6 +1109,9 @@ fn shop_input(
         run.owned[g] = true;
         if let Some(w) = def.weapon {
             run.weapon = w;
+        }
+        if let Some(fm) = def.form {
+            run.form = fm;
         }
         sel.msg = format!("Bought the {}!", def.name);
         return;
@@ -1182,9 +1202,9 @@ fn shop_refresh(
             let d = &GEAR[g];
             return if !run.owned[g] {
                 (format!("${}", d.price), if run.money >= d.price { ACCENT } else { Color::srgba(1.0, 0.4, 0.35, 1.0) }, Color::srgba(1.0, 0.79, 0.24, 0.15))
-            } else if d.weapon.is_some_and(|w| w == run.weapon) {
+            } else if d.weapon.is_some_and(|w| w == run.weapon) || d.form.is_some_and(|f| f == run.form) {
                 ("EQUIPPED".into(), green, Color::srgba(0.35, 0.85, 0.45, 0.18))
-            } else if d.weapon.is_some() {
+            } else if d.weapon.is_some() || d.form.is_some() {
                 ("EQUIP".into(), Color::WHITE, Color::srgba(1.0, 1.0, 1.0, 0.12))
             } else {
                 ("OWNED".into(), green, Color::srgba(0.35, 0.85, 0.45, 0.18))
@@ -1238,10 +1258,12 @@ fn shop_refresh(
     } else if cur < NUM_UPGRADES && run.levels[cur] >= UPGRADES[cur].max {
         (String::new(), false)
     } else if (ROW_GEAR0..ROW_NEXT).contains(&cur) && run.owned[cur - ROW_GEAR0] {
-        match GEAR[cur - ROW_GEAR0].weapon {
-            Some(w) if w == run.weapon => ("UNEQUIP".to_string(), true),
-            Some(_) => ("EQUIP".to_string(), true),
-            None => (String::new(), false),
+        let d = &GEAR[cur - ROW_GEAR0];
+        match (d.weapon, d.form) {
+            (Some(w), _) if w == run.weapon => ("UNEQUIP".to_string(), true),
+            (_, Some(f)) if f == run.form => ("UNEQUIP".to_string(), true),
+            (Some(_), _) | (_, Some(_)) => ("EQUIP".to_string(), true),
+            _ => (String::new(), false),
         }
     } else {
         (format!("BUY  {}", badge(cur).0), true)

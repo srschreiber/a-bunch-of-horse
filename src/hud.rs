@@ -13,7 +13,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, load_fonts)
             .add_systems(OnEnter(GameState::Race), (spawn_hud, spawn_points))
-            .add_systems(Update, (update_hud, update_spurs, update_points, hud_widgets, crosshair, flies_blur).run_if(in_state(GameState::Race)))
+            .add_systems(Update, (update_hud, update_spurs, update_points, hud_widgets, crosshair, flies_blur, minimap).run_if(in_state(GameState::Race)))
             .add_systems(OnExit(GameState::Race), clear_blur);
     }
 }
@@ -89,6 +89,23 @@ struct CrosshairText;
 
 #[derive(Component)]
 struct CrosshairDot;
+
+/// Minimap panel: filled in once the track exists (it's inserted by the race setup, after the HUD spawns).
+#[derive(Component)]
+struct MiniMap {
+    built: bool,
+    /// pixels per metre, and the world point at the panel's top-left
+    scale: f32,
+    origin: Vec2,
+}
+
+/// A horse's dot on the minimap.
+#[derive(Component)]
+struct MiniDot(Entity);
+
+/// Minimap size in pixels (square), and its inner padding.
+const MM: f32 = 230.0;
+const MM_PAD: f32 = 10.0;
 
 #[derive(Resource)]
 struct HudFonts {
@@ -186,8 +203,13 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
                     });
                 });
 
-            // ---------------- top-right: standings (top 3 + you)
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(30.0), top: Val::Px(28.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Px(320.0), ..default() })
+            // ---------------- top-right: minimap (track outline + every horse), standings below it
+            root.spawn((
+                Node { position_type: PositionType::Absolute, right: Val::Px(30.0), top: Val::Px(24.0), width: Val::Px(MM + 2.0 * MM_PAD), height: Val::Px(MM + 2.0 * MM_PAD), border_radius: BorderRadius::all(Val::Px(10.0)), ..default() },
+                BackgroundColor(PANEL),
+                MiniMap { built: false, scale: 1.0, origin: Vec2::ZERO },
+            ));
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(30.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 14.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Px(320.0), ..default() })
                 .with_children(|c| {
                     c.spawn(Node { margin: UiRect::bottom(Val::Px(2.0)), ..default() }).with_children(|t| {
                         t.spawn(tx(w, "STANDINGS", 20.0, Color::srgba(1.0, 0.9, 0.6, 0.9)));
@@ -317,7 +339,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>) {
             root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Px(6.0), justify_content: JustifyContent::Center, ..default() })
                 .with_children(|c| {
                     c.spawn((
-                        tx(d, "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q BUFFALO   C KICK   R RESET", 17.0, Color::srgba(1.0, 1.0, 1.0, 0.7)),
+                        tx(d, "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q TRANSFORM   C KICK   R RESET", 17.0, Color::srgba(1.0, 1.0, 1.0, 0.7)),
                         HintText,
                     ));
                 });
@@ -593,7 +615,15 @@ fn update_hud(
         let s = match kind {
             HudText::PlaceNum => my_place.to_string(),
             HudText::PlaceSuffix => suffix(my_place).to_string(),
-            HudText::Lap => format!("LAP {}/{}", (h.lap + 1).clamp(1, LAPS), LAPS),
+            HudText::Lap => {
+                if race.deathmatch {
+                    format!("ALIVE {}/{}", race.alive, NUM_RACERS)
+                } else if race.eliminator {
+                    format!("LAP {}/{}  OUT IN {:.0}", (h.lap + 1).clamp(1, LAPS), LAPS, race.elim_t.ceil().max(0.0))
+                } else {
+                    format!("LAP {}/{}", (h.lap + 1).clamp(1, LAPS), LAPS)
+                }
+            }
             HudText::Time => {
                 if shadow.is_some() || text.0.starts_with('/') {
                     continue;
@@ -604,7 +634,14 @@ fn update_hud(
             HudText::BoostTag => boost_tag.to_string(),
             HudText::ItemName => match spin_label {
                 Some(l) => l.replace(' ', "\n"),
-                None => h.item.map(|i| i.label().replace(' ', "\n")).unwrap_or_default(),
+                None => {
+                    let main = h.item.map(|i| i.label().replace(' ', "\n")).unwrap_or_default();
+                    // saddle bag: what's next
+                    match h.item2 {
+                        Some(n) => format!("{main}\n+ {}", n.label()),
+                        None => main,
+                    }
+                }
             },
             HudText::ChipTime(c) => chip_state(h, *c).2,
             HudText::StandNum(i) => slot_place(*i).map(|p| p.to_string()).unwrap_or_default(),
@@ -723,15 +760,101 @@ fn hud_widgets(
 
 }
 
+/// Top-down map of the course in the top-right corner: the dirt loop, shortcuts, the start line,
+/// and a dot per horse (you in gold and on top, the leader in red).
+fn minimap(
+    mut commands: Commands,
+    track: Option<Res<crate::track::Track>>,
+    mut maps: Query<(Entity, &mut MiniMap)>,
+    horses: Query<(Entity, &Horse)>,
+    mut dots: Query<(&MiniDot, &mut Node, &mut BackgroundColor, &mut BorderColor, &mut ZIndex)>,
+) {
+    let Some(track) = track else { return };
+    let Ok((panel, mut mm)) = maps.single_mut() else { return };
+    let to_px = |p: Vec2, mm: &MiniMap| (p - mm.origin) * mm.scale + Vec2::splat(MM_PAD);
+    if !mm.built {
+        mm.built = true;
+        let mut lo = Vec2::splat(f32::MAX);
+        let mut hi = Vec2::splat(f32::MIN);
+        for p in track.pts.iter().chain(track.branches.iter().flat_map(|b| b.pts.iter())) {
+            lo = lo.min(*p);
+            hi = hi.max(*p);
+        }
+        let size = (hi - lo).max(Vec2::splat(1.0));
+        mm.scale = MM / size.x.max(size.y);
+        // centre the shorter axis
+        mm.origin = lo - (Vec2::splat(MM / mm.scale) - size) * 0.5;
+        let n = track.pts.len();
+        let step = (n / 260).max(1);
+        commands.entity(panel).with_children(|c| {
+            // shortcuts first (under the main loop), dimmer
+            for b in &track.branches {
+                let col = match b.kind {
+                    crate::track::Shortcut::Highway => Color::srgba(0.55, 0.7, 1.0, 0.55),
+                    crate::track::Shortcut::GoatTrail => Color::srgba(0.6, 0.95, 0.5, 0.55),
+                    crate::track::Shortcut::SkyRoad => Color::srgba(0.85, 0.5, 1.0, 0.7),
+                };
+                for i in (0..b.pts.len()).step_by(step.max(2)) {
+                    let q = to_px(b.pts[i], &mm);
+                    c.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(q.x - 1.5), top: Val::Px(q.y - 1.5), width: Val::Px(3.0), height: Val::Px(3.0), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() }, BackgroundColor(col)));
+                }
+            }
+            for i in (0..n).step_by(step) {
+                let q = to_px(track.pts[i], &mm);
+                c.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(q.x - 2.5), top: Val::Px(q.y - 2.5), width: Val::Px(5.0), height: Val::Px(5.0), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() }, BackgroundColor(Color::srgba(1.0, 0.93, 0.8, 0.8))));
+            }
+            // start / finish: a chequered tick across the line
+            let q = to_px(track.pts[0], &mm);
+            c.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(q.x - 5.0), top: Val::Px(q.y - 5.0), width: Val::Px(10.0), height: Val::Px(10.0), border: UiRect::all(Val::Px(2.0)), ..default() }, BackgroundColor(Color::BLACK), BorderColor::all(Color::WHITE)));
+            for (e, _) in &horses {
+                c.spawn((
+                    Node { position_type: PositionType::Absolute, width: Val::Px(10.0), height: Val::Px(10.0), border: UiRect::all(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() },
+                    BackgroundColor(Color::WHITE),
+                    BorderColor::all(Color::BLACK),
+                    ZIndex(1),
+                    MiniDot(e),
+                ));
+            }
+        });
+        return;
+    }
+    for (dot, mut node, mut bg, mut bc, mut z) in &mut dots {
+        let Ok((_, h)) = horses.get(dot.0) else {
+            node.display = Display::None;
+            continue;
+        };
+        let q = to_px(h.pos, &mm);
+        let r = if h.is_player { 8.0 } else { 6.0 };
+        node.left = Val::Px(q.x - r);
+        node.top = Val::Px(q.y - r);
+        node.width = Val::Px(r * 2.0);
+        node.height = Val::Px(r * 2.0);
+        bg.0 = if h.is_player {
+            GOLD
+        } else if h.place == 1 {
+            Color::srgb(0.95, 0.25, 0.2)
+        } else if h.human {
+            Color::srgb(0.35, 0.7, 1.0)
+        } else {
+            Color::srgb(0.95, 0.95, 0.95)
+        };
+        *bc = BorderColor::all(if h.is_player { Color::WHITE } else { Color::srgba(0.0, 0.0, 0.0, 0.85) });
+        *z = ZIndex(if h.is_player { 3 } else { 2 });
+    }
+}
+
 /// Ability chip: (charge 0..1, ready, label).
 fn chip_state(h: &Horse, c: Chip) -> (f32, bool, String) {
     let st = h.stats;
     match c {
         Chip::Buffalo => {
-            if h.buffalo_t > 0.0 {
+            let name = ["", "BUFFALO", "RHINO", "T-REX", "MOOSE"][st.form as usize % 5];
+            if st.form == FORM_NONE {
+                (0.0, false, "LOCKED".into())
+            } else if h.buffalo_t > 0.0 {
                 (h.buffalo_t / st.buffalo_time, true, "PLOWING".into())
             } else if h.buffalo_cd <= 0.0 {
-                (1.0, true, "BUFFALO".into())
+                (1.0, true, name.into())
             } else {
                 (1.0 - h.buffalo_cd / st.buffalo_recharge, false, format!("{:.0}s", h.buffalo_cd.ceil()))
             }
@@ -785,8 +908,10 @@ fn crosshair(
     let Ok((camera, cam_tr)) = cam.single() else { return };
     let Ok((mut node, mut border, mut vis, kids)) = xh.single_mut() else { return };
     let targets: Vec<(Entity, Vec2, bool)> = horses.iter().map(|(e, o)| (e, o.pos, o.fall_t > 0.0)).collect();
-    let target = aim_target(me, h.pos, h.heading, &targets);
-    let f = Vec2::new(h.heading.sin(), h.heading.cos());
+    // the sights follow the mouse aim; the circle closes as the lock builds (see update_locks)
+    let target = h.lock.and_then(|le| targets.iter().find(|t| t.0 == le && !t.2).map(|t| (le, t.1))).or_else(|| aim_target(me, h.pos, h.heading + h.aim, &targets));
+    let a = h.heading + h.aim;
+    let f = Vec2::new(a.sin(), a.cos());
     let world = match target {
         Some((te, tp)) => {
             let sc = horses.get(te).map(|(_, o)| o.stats.scale).unwrap_or(1.0);
@@ -808,16 +933,26 @@ fn crosshair(
     node.left = Val::Px(p.x - XH * 0.5);
     node.top = Val::Px(p.y - XH * 0.5);
     let loaded = h.gun_cd <= 0.0;
-    let col = match (target.is_some(), loaded) {
+    let locked = h.lock_k >= 1.0 && target.is_some();
+    let col = match (locked, loaded) {
         (true, true) => Color::srgb(1.0, 0.15, 0.1),
         (true, false) => Color::srgb(1.0, 0.7, 0.3),
         (false, true) => Color::srgba(1.0, 1.0, 1.0, 0.55),
         (false, false) => Color::srgba(1.0, 1.0, 1.0, 0.3),
     };
     border.set_all(col);
-    let size = if target.is_some() && loaded { XH * (0.85 + 0.08 * (time.elapsed_secs() * 10.0).sin()) } else { XH };
+    // wide open with nothing in it; shrinking onto a target; pulsing once it's locked
+    let size = if locked {
+        XH * (0.85 + 0.08 * (time.elapsed_secs() * 10.0).sin())
+    } else if target.is_some() {
+        XH * (2.4 - 1.4 * h.lock_k)
+    } else {
+        XH * 2.4
+    };
     node.width = Val::Px(size);
     node.height = Val::Px(size);
+    node.left = Val::Px(p.x - size * 0.5);
+    node.top = Val::Px(p.y - size * 0.5);
     for k in kids.iter() {
         if let Ok(mut d) = dots.get_mut(k) {
             d.0 = col;
@@ -826,7 +961,8 @@ fn crosshair(
     for (mut t, mut c) in &mut label {
         let name = target.and_then(|(te, _)| horses.get(te).ok()).map(|(_, o)| o.name.clone());
         t.0 = match (name, loaded) {
-            (Some(n), true) => format!("{n}  [F] FIRE"),
+            (Some(n), true) if locked => format!("{n}  LOCKED  [F/LMB] FIRE"),
+            (Some(n), true) => format!("{n}  hold it... {:.0}%", h.lock_k * 100.0),
             (Some(n), false) => format!("{n}  reloading {:.1}s", h.gun_cd),
             (None, true) => String::new(),
             (None, false) => format!("reloading {:.1}s", h.gun_cd),
