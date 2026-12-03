@@ -120,6 +120,7 @@ fn back_height(b: Breed) -> f32 {
     match b {
         Breed::Donkey | Breed::Alpaca | Breed::Shiba | Breed::Raptor | Breed::Triceratops | Breed::Seahorse => 2.2,
         Breed::Deer => 2.38,
+        Breed::MiniHorse => 1.67,
         Breed::Bull | Breed::Costume => 2.15,
         _ => 2.62,
     }
@@ -133,6 +134,7 @@ fn sunk(b: Breed) -> f32 {
         Breed::Triceratops => 0.5,
         Breed::Raptor => 0.55,
         Breed::Shiba => 0.35,
+        Breed::MiniHorse => 0.95,
         _ => 0.0,
     }
 }
@@ -325,8 +327,8 @@ impl Builder<'_> {
 pub fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
     use rand::Rng;
     let mut rng = rand::thread_rng();
-    let plain = matches!(breed, Breed::Thoroughbred | Breed::Mustang | Breed::Clydesdale | Breed::MiniHorse | Breed::Long);
-    if matches!(breed, Breed::Greaser | Breed::Costume | Breed::Bull) {
+    let plain = matches!(breed, Breed::Thoroughbred | Breed::Mustang | Breed::Clydesdale | Breed::Long);
+    if matches!(breed, Breed::MiniHorse | Breed::Greaser | Breed::Costume | Breed::Bull) {
         return (coat, mane);
     }
     if plain && rng.gen_bool(0.45) {
@@ -362,7 +364,11 @@ pub fn spawn_horse_model(
 ) {
     let info = breed.info();
     // every horse its own shade (and some plain horses a different coat altogether)
-    let (coat_c, mane_c) = vary_coat(breed, info.coat, info.mane);
+    let (coat_c, mut mane_c) = vary_coat(breed, info.coat, info.mane);
+    if breed == Breed::MiniHorse && (look.shirt + look.hat) % 2 == 1 {
+        // half of them are white and green (the same ones on everybody's screen)
+        mane_c = Color::srgb(0.2, 0.85, 0.45);
+    }
     let coat = mat(mats, coat_c);
     let mane = mat(mats, mane_c);
     let dark = mat(mats, Color::srgb(0.08, 0.06, 0.05));

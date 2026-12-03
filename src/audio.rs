@@ -554,7 +554,10 @@ fn race_sounds(
         // carrot fully charged: crunch + rising two-note chime, so you know SHIFT is worth pressing
         if is_p && cur.carrot_full && !prev.carrot_full {
             play(&mut commands, &sounds.carrot, 0.6, 1.0);
-            announce(&mut commands, if rng.gen_bool(0.5) { "carrot" } else { "carrot2" }, true, &mut ann);
+            // (somebody small and excited, not the announcer)
+            if let Some(v) = sounds.voice.get(if rng.gen_bool(0.5) { "carrot" } else { "carrot2" }) {
+                play(&mut commands, v, 1.0, 1.0);
+            }
         }
         if is_p && cur.has_item && !prev.has_item {
             play(&mut commands, &sounds.bling, 0.45, 1.0);

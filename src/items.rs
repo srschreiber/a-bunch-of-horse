@@ -262,7 +262,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::BearTrap, 12.0),
             (Item::PoopBomb, 3.0),
             (Item::Lasso, 5.0),
-            (Item::Firecracker, 4.0),
+            (Item::Firecracker, 2.5),
             (Item::Ram, 2.0),
         ],
         3..=4 => &[
@@ -274,7 +274,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Moonshine, 8.0),
             (Item::Lasso, 8.0),
             (Item::PoopBomb, 4.0),
-            (Item::Firecracker, 6.0),
+            (Item::Firecracker, 4.0),
             (Item::Tornado, 5.0),
             (Item::Haybale, 3.0),
             (Item::BearTrap, 4.0),
@@ -287,7 +287,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Moonshine, 12.0),
             (Item::GoldenCarrot, 11.0),
             (Item::Lasso, 8.0),
-            (Item::Firecracker, 6.0),
+            (Item::Firecracker, 4.0),
             (Item::Tornado, 5.0),
             (Item::Ram, 5.0),
             (Item::PoopBomb, 5.0),
@@ -803,7 +803,7 @@ pub fn item_sim(
                 it.aux = it.age;
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
                 for (he, mut h) in &mut horses {
-                    if it.hit.contains(&he) || Some(he) == it.owner || h.safe() || h.fall_t > 0.0 || h.lep_t > 0.0 || h.pos.distance(p2) > 8.5 {
+                    if it.hit.contains(&he) || Some(he) == it.owner || h.safe() || h.fall_t > 0.0 || h.lep_t > 0.0 || h.pos.distance(p2) > 6.5 {
                         continue;
                     }
                     it.hit.push(he);

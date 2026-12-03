@@ -24,6 +24,8 @@ function Add-Clip($file, $voice, $text, $how) { [void]$jobs.Add(@{ file = $file;
 # Every line has to sound like assets/voice/shot.wav ("Fine shootin', partner."): several takes are recorded
 # and the closest one in pitch and tone is kept. shot itself is only re-recorded with -Only shot.
 $narrator = "An old cowboy narrator with a very deep, gravelly, warm bass voice and a thick Texas twang. Dry, deadpan and unhurried, but not slow. He has seen everything and is mildly amused. Say it exactly like you would say: Fine shootin', partner."
+# the carrot is announced by somebody else
+$squeaky = "A tiny cartoon farmhand with an extremely high-pitched, squeaky, helium voice and a country accent. Beside themselves with excitement about a carrot. Very quick."
 # how he says it
 $drawl = @{
     go = "Well now. Here we go, partner."; fall1 = "Aaand he's down, partner."; fall2 = "Now that's gonna leave a mark."
@@ -37,6 +39,7 @@ foreach ($m in [regex]::Matches($block, '(\w+)\s*=\s*"([^"]+)"')) {
     if ($id -eq "shot" -and $Only -notcontains "shot") { continue }
     $say = $m.Groups[2].Value
     if ($drawl[$id]) { $say = $drawl[$id] }
+    if ($id -like "carrot*") { Add-Clip $id "coral" $say $squeaky; continue }
     Add-Clip $id "onyx" $say $narrator
 }
 

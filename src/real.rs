@@ -244,6 +244,8 @@ fn attach_real(
                 Species::Seahorse => seahorse_fit(),
                 // the extra goes out the back
                 Species::Long => Transform::from_translation(FIT_OFFSET - Vec3::Z * crate::hair::LONG).with_scale(Vec3::splat(FIT_SCALE)),
+                // stubby: the rider's boots nearly touch the ground
+                _ if w.breed == Breed::MiniHorse => Transform::from_translation(FIT_OFFSET).with_scale(FIT_SCALE * Vec3::new(1.0, 0.64, 0.88)),
                 _ => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE)),
             };
             let mut body = c.spawn((WorldAssetRoot(rm.scenes[i].clone()), tf, RealBody { root: part.root, breed: w.breed, species: sp, coat: w.coat, mane: w.mane }));
@@ -457,7 +459,11 @@ fn recolor(
                 Breed::Mustang => (Pattern::Pinto, white),
                 Breed::Clydesdale => (Pattern::Socks { tall: true, blaze: true, hind_only: false }, white),
                 Breed::Thoroughbred => (Pattern::Socks { tall: false, blaze: false, hind_only: true }, white),
-                Breed::MiniHorse => (Pattern::Dapple, base * 1.5),
+                Breed::MiniHorse => {
+                    // white, with patches to match its hair
+                    let m = body.mane.to_linear();
+                    (Pattern::Pinto, Vec3::new(m.red, m.green, m.blue))
+                },
                 Breed::Giraffe => (Pattern::Giraffe, Vec3::new(0.72, 0.5, 0.25)),
                 Breed::Long => (Pattern::Socks { tall: false, blaze: true, hind_only: false }, white),
                 _ => (Pattern::Plain, base),

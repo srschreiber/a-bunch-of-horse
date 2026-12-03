@@ -245,7 +245,7 @@ const HURDLE_CLEAR: f32 = 0.5;
 /// Pegasus cruising height: 10 feet.
 pub const PEGASUS_ALT: f32 = 3.0;
 /// Seconds after a hit during which other rivals can't hit you.
-pub const MERCY: f32 = 10.0;
+pub const MERCY: f32 = 14.0;
 /// Pegasus Wings item: flight time.
 pub const WINGS_TIME: f32 = 6.0;
 /// Golden Carrot: seconds of being solid gold (fast, and nothing can hurt you).
@@ -2406,11 +2406,7 @@ fn horse_physics(
             if ctl.reset {
                 if h.human && !race.deathmatch { reset_to_last(h, &track) } else { reset_to_track(h, &track) }
             }
-            let was_full = h.energy >= st.max_energy;
             h.energy = (h.energy + st.energy_regen * dt).min(st.max_energy);
-            if h.human && !was_full && h.energy >= st.max_energy && !ctl.nitrous {
-                callout.say_to(h.slot, "CARROT 100% CHARGED  [SHIFT]", Color::srgb(1.0, 0.6, 0.15), 1.1);
-            }
             if !race.deathmatch {
                 h.health = (h.health + st.health_regen * dt).min(st.max_health);
             }

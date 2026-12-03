@@ -14,7 +14,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, load_fonts)
             .add_systems(OnEnter(GameState::Race), (spawn_hud, spawn_points))
-            .add_systems(Update, (update_hud, update_spurs, update_points, (hud_widgets, elim_banner, bag_slot), crosshair, flies_blur, minimap).run_if(in_state(GameState::Race)))
+            .add_systems(Update, (update_hud, (update_spurs, shouts), update_points, (hud_widgets, elim_banner, bag_slot), crosshair, flies_blur, minimap).run_if(in_state(GameState::Race)))
             .add_systems(OnExit(GameState::Race), clear_blur);
     }
 }
@@ -215,7 +215,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                 BackgroundColor(PANEL),
                 MiniMap { built: false, scale: 1.0, origin: Vec2::ZERO },
             ));
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(30.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 14.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Px(320.0), ..default() })
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(222.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 14.0), flex_direction: FlexDirection::Column, row_gap: Val::Px(5.0), width: Val::Px(280.0), ..default() })
                 .with_children(|c| {
                     c.spawn(Node { margin: UiRect::bottom(Val::Px(2.0)), ..default() }).with_children(|t| {
                         t.spawn((tx(w, "STANDINGS", 20.0, Color::srgba(1.0, 0.9, 0.6, 0.9)), HudText::StandHead));
@@ -344,12 +344,12 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                     });
                 });
 
-            // ---------------- either side of your horse: health and carrot, big enough to read without looking
-            root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: Val::Percent(37.0), justify_content: JustifyContent::Center, column_gap: Val::Px(380.0), ..default() }).with_children(|c| {
+            // ---------------- far right: health and carrot, big enough to read without looking
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(22.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 74.0), ..default() }).with_children(|c| {
                 for (label, kind, col_b) in [("HEALTH", BarFill::Health, Color::srgb(1.0, 0.5, 0.4)), ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.8, 0.4))] {
-                    c.spawn(Node { width: Val::Px(140.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(6.0), ..default() }).with_children(|m| {
+                    c.spawn(Node { width: Val::Px(86.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(6.0), ..default() }).with_children(|m| {
                         m.spawn((
-                            Node { width: Val::Px(38.0), height: Val::Px(270.0), border: UiRect::all(Val::Px(3.0)), padding: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::ColumnReverse, border_radius: BorderRadius::all(Val::Px(12.0)), ..default() },
+                            Node { width: Val::Px(46.0), height: Val::Px(232.0), border: UiRect::all(Val::Px(3.0)), padding: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::ColumnReverse, border_radius: BorderRadius::all(Val::Px(12.0)), ..default() },
                             BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.42)),
                             BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.45)),
                             MeterFrame(kind),
@@ -357,13 +357,19 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                         .with_children(|b| {
                             b.spawn((Node { width: Val::Percent(100.0), height: Val::Percent(50.0), border: UiRect::top(Val::Px(4.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() }, BackgroundColor(Color::NONE), BorderColor::all(col_b), kind));
                         });
-                        m.spawn((tx(d, label, 24.0, Color::WHITE), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
+                        m.spawn((tx(d, label, 17.0, Color::WHITE), TextLayout::new(Justify::Center, bevy::text::LineBreak::NoWrap), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
                     });
                 }
             });
 
+            // and over the carrot, when it's ready: which button
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(18.0), top: Val::Px(24.0 + MM + 2.0 * MM_PAD + 10.0), ..default() }).with_children(|c| {
+                shout(c, d, Shout::Carrot);
+            });
+
             // ---------------- under your horse: spur charges
             root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Percent(11.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(2.0), ..default() }).with_children(|c| {
+                c.spawn(Node { height: Val::Px(60.0), ..default() }).with_children(|c| shout(c, d, Shout::Spurs));
                 c.spawn(Node { column_gap: Val::Px(14.0), ..default() }).with_children(|r| {
                     for i in 0..(run.player_stats().spur_max as usize).min(5) {
                         spur_icon(r, i);
@@ -516,6 +522,46 @@ fn spur_icon(p: &mut ChildSpawnerCommands, i: usize) {
             });
         });
     });
+}
+
+/// "PRESS THIS": shown by whatever is fully charged.
+#[derive(Component, Clone, Copy, PartialEq)]
+enum Shout {
+    Carrot,
+    Spurs,
+}
+
+fn shout(c: &mut ChildSpawnerCommands, font: &Handle<Font>, what: Shout) {
+    c.spawn((
+        tx(font, "", 50.0, GOLD),
+        TextLayout::new(Justify::Center, bevy::text::LineBreak::NoWrap),
+        TextShadow { offset: Vec2::splat(3.0), color: Color::srgba(0.0, 0.0, 0.0, 0.85) },
+        UiTransform::default(),
+        what,
+    ));
+}
+
+/// PRESS LB (or SHIFT), PRESS B (or V), rattling about until you do.
+fn shouts(time: Res<Time>, race: Res<RaceState>, horses: Query<&Horse>, pads: Query<(), With<Gamepad>>, mut q: Query<(&Shout, &mut Text, &mut TextColor, &mut UiTransform)>) {
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let riding = race.started && h.fall_t <= 0.0 && h.finished.is_none() && h.eliminated.is_none();
+    let pad = !pads.is_empty();
+    for (what, mut text, mut color, mut tf) in &mut q {
+        let (full, words) = match what {
+            Shout::Carrot => (h.energy >= h.stats.max_energy && !h.nitrous_on, if pad { "PRESS LB" } else { "PRESS SHIFT" }),
+            Shout::Spurs => (h.spur_n >= h.stats.spur_max, if pad { "PRESS B" } else { "PRESS V" }),
+        };
+        let want = if riding && full { words } else { "" };
+        if text.0 != want {
+            text.0 = want.into();
+        }
+        if !want.is_empty() {
+            let t = time.elapsed_secs() + if *what == Shout::Spurs { 1.7 } else { 0.0 };
+            tf.translation = Val2::px(4.0 * (t * 53.0).sin(), 3.5 * (t * 67.0).cos());
+            tf.rotation = Rot2::radians(0.05 * (t * 41.0).sin());
+            color.0 = if (t * 7.0).sin() > 0.0 { GOLD } else { Color::srgb(1.0, 0.45, 0.1) };
+        }
+    }
 }
 
 /// The outline of one of the two big meters: flashes when there's something you should know.
