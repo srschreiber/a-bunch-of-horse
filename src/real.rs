@@ -1270,7 +1270,12 @@ fn limb(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
     }
     // feet planted, hips going round over them, hands on head
     let hips = hula(t);
+    // (air tricks: one straight line from hands to feet, the whole rider is turned over in pose_rider)
+    let kick = (t * 6.0).sin();
     let step = match kind {
+        BoneKind::UpperLeg(s) | BoneKind::LowerLeg(s) if a.trick == 1 => Vec3::new(s * 0.22, -1.0, s * 0.45 * kick),
+        BoneKind::UpperLeg(s) | BoneKind::LowerLeg(s) if a.trick == 2 => Vec3::new(s * 0.12, -1.0, s * 0.15 * kick),
+        BoneKind::UpperArm(s) | BoneKind::LowerArm(s) if a.trick > 0 => Vec3::new(s * 0.14, 1.0, 0.0),
         BoneKind::UpperLeg(s) => Vec3::new(s * 0.1 - hips.x, -1.0, 0.14 - hips.z),
         BoneKind::LowerLeg(s) => Vec3::new(s * 0.04 - hips.x, -1.0, -0.14 - hips.z),
         BoneKind::UpperArm(s) => Vec3::new(s, 0.45, -0.1),
@@ -1548,7 +1553,7 @@ fn pose_rider(
                 let ride = Quat::from_rotation_y(twist) * Quat::from_rotation_z(0.07 * a.stride().sin() * run) * Quat::from_rotation_x(pitch);
                 // shoulders stay put while the hips go round: the body leans back over them
                 let hips = hula(t);
-                ride.slerp(Quat::from_rotation_z(hips.x * 1.3) * Quat::from_rotation_x(-hips.z * 1.3), a.dance)
+                ride.slerp(if a.trick > 0 { Quat::IDENTITY } else { Quat::from_rotation_z(hips.x * 1.3) * Quat::from_rotation_x(-hips.z * 1.3) }, a.dance)
             }
             BoneKind::Head => {
                 let dazed = a.blind * (t * 11.0).sin() * 0.35;
@@ -1602,10 +1607,16 @@ fn pose_rider(
         let hop = if a.pop >= 0.0 { 0.0 } else if a.chariot { -0.12 * (a.stride() - 0.6).sin().abs() * (a.speed / 18.0).min(1.0) } else { rider_hop(a) };
         if let Ok(mut st) = tfs.get_mut(b.scene) {
             // dancing: up on their feet, turned side on
-            st.rotation = flip() * Quat::from_rotation_y(a.dance * std::f32::consts::FRAC_PI_2);
-            let stood = if a.chariot { 0.0 } else { 0.95 };
+            // (or turned over: hands on the horse's neck and feet in the air, or streaming out behind)
+            use std::f32::consts::{FRAC_PI_2, PI};
+            let (turn, stood, ahead) = match a.trick {
+                1 => (Quat::from_rotation_x(PI * a.dance), 2.05, 0.75),
+                2 => (Quat::from_rotation_x(FRAC_PI_2 * a.dance), 0.75, -0.75),
+                _ => (Quat::from_rotation_y(a.dance * FRAC_PI_2), if a.chariot { 0.0 } else { 0.95 }, 0.0),
+            };
+            st.rotation = flip() * turn;
             let hop = hop * (1.0 - a.dance) + stood * a.dance;
-            let round = st.rotation * hula(t) * a.dance;
+            let round = if a.trick > 0 { Vec3::Z * ahead } else { st.rotation * hula(t) } * a.dance;
             let target = SEAT + Vec3::Y * hop + round - st.rotation * (st.scale * Vec3::from(hips));
             st.translation = target;
         }

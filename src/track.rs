@@ -351,6 +351,83 @@ fn wrap_angle(a: f32) -> f32 {
     (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
+/// The big jump's own straight: the run-up, the ramp, the flight, and room to slow down afterwards.
+const RUN_UP: f32 = 240.0;
+const FLIGHT: f32 = 300.0;
+const LANDING: f32 = 230.0;
+
+/// Pull the stretch of the lap that suits it best out straight, for the big jump. Returns where it starts.
+fn straighten(pts: &mut Vec<Vec2>) -> Option<f32> {
+    let n = pts.len();
+    let total: f32 = (0..n).map(|i| pts[i].distance(pts[(i + 1) % n])).sum();
+    let d = total / n as f32;
+    let span = ((RUN_UP + RAMP_LEN + FLIGHT + LANDING) / d) as usize;
+    // corners where it joins the rest of the lap are rounded off over this many samples
+    let soft = (55.0 / d) as usize;
+    let dir = |pts: &[Vec2], i: usize| (pts[(i + 3) % n] - pts[(i + n - 3) % n]).normalize_or_zero();
+    let mut best: Option<(f32, usize, Vec<Vec2>)> = None;
+    let mut i = (230.0 / d) as usize;
+    while i + span + (230.0 / d) as usize <= n {
+        let j = i + span;
+        let (a, b) = (pts[i], pts[j]);
+        let along = (b - a).normalize_or_zero();
+        let kinks = [(along, dir(pts, i)), (along, dir(pts, j))].map(|(x, y)| x.angle_to(y).abs());
+        let moved = (i..j).map(|k| (pts[k] - a).perp_dot(along).abs()).fold(0.0, f32::max);
+        let score = kinks[0].max(kinks[1]) + 0.3 * (kinks[0] + kinks[1]) + moved / 250.0;
+        if best.as_ref().is_none_or(|b| score < b.0) {
+            let mut q = pts.clone();
+            for k in i..=j {
+                q[k] = a.lerp(b, (k - i) as f32 / span as f32);
+            }
+            // (well clear of the rest of the lap)
+            let gap = (i..j).step_by(6).flat_map(|k| (0..n).step_by(4).map(move |o| (k, o))).filter(|(k, o)| { let g = k.abs_diff(*o); g.min(n - g) as f32 * d > 160.0 }).map(|(k, o)| q[k].distance(q[o])).fold(f32::MAX, f32::min);
+            if gap > 85.0 {
+                for _ in 0..2 {
+                    let was = q.clone();
+                    for k in 0..n {
+                        let off = [i, j].iter().map(|e| k.abs_diff(*e)).min().unwrap();
+                        let w = soft.saturating_sub(off / 2);
+                        q[k] = (0..=2 * w).map(|m| was[(k + n + m - w) % n]).sum::<Vec2>() / (2 * w + 1) as f32;
+                    }
+                }
+                best = Some((score, i, q));
+            }
+        }
+        i += 4;
+    }
+    let (score, i, q) = best?;
+    // evenly spaced again
+    let mut cum = vec![0.0];
+    for k in 0..n {
+        cum.push(cum[k] + q[k].distance(q[(k + 1) % n]));
+    }
+    let len = cum[n];
+    *pts = (0..n)
+        .map(|k| {
+            let s = len * k as f32 / n as f32;
+            let i = cum.partition_point(|c| *c <= s).saturating_sub(1).min(n - 1);
+            q[i].lerp(q[(i + 1) % n], (s - cum[i]) / (cum[i + 1] - cum[i]).max(1e-4))
+        })
+        .collect();
+    println!("[horse] straight for the big jump from {:.0} m (score {score:.2}), tightest corner {:.0} m radius", cum[i], tightest(pts));
+    Some(cum[i])
+}
+
+/// Chariot roads: corners are averaged over this many metres either way.
+const EASE: f32 = 75.0;
+
+/// Radius of a loop's tightest corner.
+fn tightest(pts: &[Vec2]) -> f32 {
+    let n = pts.len();
+    let k = (n / 200).max(1);
+    (0..n)
+        .map(|i| {
+            let (a, b, c) = (pts[(i + n - k) % n], pts[i], pts[(i + k) % n]);
+            a.distance(b) / (b - a).angle_to(c - b).abs().max(1e-4)
+        })
+        .fold(f32::MAX, f32::min)
+}
+
 impl Track {
     pub fn generate(m: &MapDef) -> Self {
         let n = SAMPLES;
@@ -367,7 +444,17 @@ impl Track {
             let seg = (dcum[i + 1] - dcum[i]).max(1e-4);
             dense[i].lerp(dense[(i + 1) % dense.len()], (s - dcum[i]) / seg)
         };
-        let pts: Vec<Vec2> = (0..n).map(|k| at(start + total * k as f32 / n as f32)).collect();
+        let mut pts: Vec<Vec2> = (0..n).map(|k| at(start + total * k as f32 / n as f32)).collect();
+        if m.chariot {
+            // chariots don't do hairpins: iron the corners out
+            let before = tightest(&pts);
+            let w = (EASE / (total / n as f32)) as usize;
+            for _ in 0..2 {
+                pts = (0..n).map(|i| (0..=2 * w).map(|k| pts[(i + n + k - w) % n]).sum::<Vec2>() / (2 * w + 1) as f32).collect();
+            }
+            println!("[horse] chariot road: tightest corner {before:.0} m -> {:.0} m radius", tightest(&pts));
+        }
+        let jump = if m.arena || m.chariot { None } else { straighten(&mut pts) };
         let mut tan = Vec::with_capacity(n);
         let mut cum = Vec::with_capacity(n);
         let mut acc = 0.0;
@@ -465,17 +552,17 @@ impl Track {
         // the arena is open ground: the "track" is as wide as the whole field
         let hw = if m.arena { vec![66.0; n] } else { hw };
         let elev = if m.arena { vec![0.0; n] } else { elev };
-        let hw = if m.chariot { hw.iter().map(|w| w + 3.0).collect() } else { hw };
+        let hw = if m.chariot { hw.iter().map(|w| w + 9.0).collect() } else { hw };
         let plain = m.arena || m.chariot;
         let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None, run: 0.0, flight: 0.0, tunnel: None, crossings: vec![] };
+        if let Some(s) = jump {
+            (track.ramp, track.run, track.flight) = (Some((s + RUN_UP, RAMP_LEN)), RUN_UP - 20.0, FLIGHT);
+        }
         if !plain {
             track.build_branches();
         }
         track.publish_ground();
         track.lift_sky_roads();
-        if !plain {
-            track.place_ramp();
-        }
         if !m.arena && !m.cloud {
             crate::rail::place(&mut track);
         }
@@ -489,7 +576,8 @@ impl Track {
         // widest the dirt gets: shortcuts must clear it everywhere
         let hw = self.hw.iter().cloned().fold(0.0f32, f32::max);
         let step = 8;
-        let mut taken: Vec<(f32, f32)> = vec![];
+        // (no shortcuts anywhere near the big jump)
+        let mut taken: Vec<(f32, f32)> = self.ramp.iter().map(|(r, l)| (r - self.run, r + l + self.flight + LANDING - 60.0)).collect();
         let clear = |pts: &[Vec2], track: &Track| -> bool {
             let mut cum = 0.0;
             let total: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
@@ -696,56 +784,18 @@ impl Track {
         }
     }
 
-    /// Find a long, straight run for the big-air ramp: the ramp itself plus a long landing that stays
-    /// straight, clear of the start line and the shortcut mouths.
-    fn place_ramp(&mut self) {
-        let n = self.n();
-        let (len, landing) = (RAMP_LEN, 260.0);
-        let mut best: Option<(f32, f32)> = None;
-        let mut s = 260.0;
-        while s + len + landing < self.len - 200.0 {
-            let busy = self.branches.iter().any(|b| [b.s_a, b.s_b].iter().any(|m| s < m + 60.0 && s + len + landing > m - 60.0));
-            if !busy {
-                let i0 = self.cum.partition_point(|&c| c <= s).min(n - 1);
-                let i1 = self.cum.partition_point(|&c| c <= s + len + landing).min(n - 1);
-                let mut turn = 0.0;
-                for k in i0..i1 {
-                    turn += wrap_angle(heading_of(self.tan[k + 1]) - heading_of(self.tan[k])).abs();
-                }
-                // (a long clear run-up is worth a bit of a bend)
-                let score = if turn < 0.9 { turn - self.clear_run(s, -1.0, 320.0) / 250.0 } else { 9.0 + turn };
-                if best.map_or(true, |(t, _)| score < t) {
-                    best = Some((score, s));
-                }
-            }
-            s += 20.0;
-        }
-        if let Some((score, s0)) = best {
-            if std::env::var("HORSE_AUTOPLAY").is_ok() {
-                println!("[horse] best ramp spot: {s0:.0} score {score:.2}");
-            }
-            if score < 9.0 {
-                self.ramp = Some((s0, len));
-                self.run = self.clear_run(s0, -1.0, 320.0);
-                self.flight = self.clear_run(s0 + len, 1.0, 440.0).max(260.0) - 30.0;
-                println!("[horse] ramp at {:.0} m, boosters for {:.0} m, room to fly {:.0} m", s0, self.run, self.flight);
-            }
-        }
+    /// Is this part of the big jump's straight? (From the first booster to where you've slowed down again.)
+    pub fn jumping(&self, s: f32) -> bool {
+        self.ramp.is_some_and(|(r, l)| s > r - self.run - 20.0 && s < r + l + self.flight + LANDING - 30.0)
     }
 
-    /// How far the road goes on from here (dir 1 = ahead, -1 = back) without bending much or meeting a shortcut.
-    fn clear_run(&self, s: f32, dir: f32, most: f32) -> f32 {
-        let h0 = heading_of(self.point_at(s).1);
-        let mut d = 0.0;
-        while d < most {
-            let q = s + dir * (d + 10.0);
-            let bent = wrap_angle(heading_of(self.point_at(q).1) - h0).abs();
-            if q < 200.0 || q > self.len - 120.0 || bent > 0.85 || self.branches.iter().any(|b| (q - b.s_a).abs() < 50.0 || (q - b.s_b).abs() < 50.0) {
-                break;
-            }
-            d += 10.0;
+    /// Where the row of hurdles goes.
+    pub fn hurdle_s(&self) -> f32 {
+        let mut s = self.len * 0.55;
+        while self.jumping(s - 40.0) || self.jumping(s + 40.0) {
+            s += 10.0;
         }
-        d
+        s
     }
 
     /// Height of the ramp's surface above the track at distance s (0 off the ramp): a ski-jump curve.

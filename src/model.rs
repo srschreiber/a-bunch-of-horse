@@ -218,6 +218,8 @@ pub struct HorseAnim {
     pub cheer: f32,
     /// Stood up on the saddle, side on, hands on head, hips going round.
     pub dance: f32,
+    /// Or an air trick instead (Horse.trick).
+    pub trick: u8,
     /// Pulling a chariot: which way that points (world), and how far off the horse's line it has swung.
     pub chariot: bool,
     pub tow_h: f32,
@@ -874,7 +876,7 @@ fn body_pose(a: &HorseAnim, t: f32) -> Transform {
         tr.translation += pivot - r * pivot;
         tr.rotation = r * tr.rotation;
     }
-    tr.scale = Vec3::new(1.0 + 0.5 * a.squash, 1.0 - a.squash, 1.0 + 0.5 * a.squash) * (1.0 + 0.45 * a.buffalo);
+    tr.scale = Vec3::new(1.0 + 0.5 * a.squash, 1.0 - a.squash, 1.0 + 0.5 * a.squash) * (1.0 + 0.74 * a.buffalo);
     tr
 }
 

@@ -186,6 +186,9 @@ pub struct Control {
 
 /// How long a dance on the saddle goes on.
 const DANCE_TIME: f32 = 4.0;
+/// The same in the air: 1 is a handstand on the horse's neck, 2 is flying along behind it, holding on.
+const TRICK_TIME: f32 = 1.3;
+const TRICKS: u8 = 2;
 /// Style: extra cash for each finished dance, and how many count.
 pub const STYLE_CASH: f32 = 0.02;
 const STYLE_MAX: u8 = 5;
@@ -235,8 +238,10 @@ const SPUR_BONUS: f32 = 0.2;
 /// Chariot races: the carrot comes with rockets.
 const ROCKET_BONUS: f32 = 0.2;
 /// How much faster chariot races are than plain ones (deathmatch chariots go at horse speed).
-const CHARIOT_PACE: f32 = 2.2;
+const CHARIOT_PACE: f32 = 1.87;
 /// Carrot-on-a-stick boost: energy burned per second, energy needed to start (see HorseStats::carrot_power).
+/// How hard a transformed horse throws whoever it hits.
+const PLOW_TOSS: f32 = 34.0;
 /// The boosters before the big jump keep adding up: this much of your gallop by the lip.
 const SURGE: f32 = 1.2;
 const CARROT_DRAIN: f32 = 38.0;
@@ -260,8 +265,6 @@ pub const LAUNCH_PEAK: f32 = 15.0;
 /// Firecracker: how long the horses within earshot panic.
 pub const PANIC_TIME: f32 = 3.0;
 const HURDLE_DAMAGE: f32 = 18.0;
-/// Where the hurdle rows sit, as fractions of the lap.
-const HURDLE_ROWS: [f32; 1] = [0.55];
 
 /// A cow grazing on the racing line. Jump it or go around; hit it and it's knocked over (stays down) and you hurt.
 #[derive(Component)]
@@ -474,6 +477,8 @@ pub struct Horse {
     pub gold_t: f32,
     /// Dancing on the saddle.
     pub dance_t: f32,
+    /// Which air trick (0 is the ordinary dance).
+    pub trick: u8,
     /// Dances finished without being interrupted: each is worth a bit more cash.
     pub style: u8,
     /// Where the gun points, relative to the horse's heading (the mouse swings it).
@@ -1132,6 +1137,7 @@ fn setup_race(
                     wings_t: 0.0,
                     gold_t: 0.0,
                     dance_t: 0.0,
+                    trick: 0,
                     style: 0,
                     aim: 0.0,
                     nod: 0.0,
@@ -1345,14 +1351,14 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
 fn spawn_cows(commands: &mut Commands, track: &Track) {
     // Seeded like the pickups so networked peers see the same cows.
     let mut rng = rand::rngs::StdRng::seed_from_u64((track.len * 7.0) as u64 + 3);
-    let hurdle_s: Vec<f32> = HURDLE_ROWS.iter().map(|f| f * track.len).collect();
+    let hurdle_s: Vec<f32> = vec![track.hurdle_s()];
     let mut placed: Vec<f32> = vec![];
     let mut index = 0;
     let mut tries = 0;
     while index < 2 && tries < 200 {
         tries += 1;
         let s = rng.gen_range(0.1..0.95) * track.len;
-        if hurdle_s.iter().chain(placed.iter()).any(|h| (h - s).abs() < 45.0) {
+        if track.jumping(s) || hurdle_s.iter().chain(placed.iter()).any(|h| (h - s).abs() < 45.0) {
             continue;
         }
         placed.push(s);
@@ -1388,8 +1394,7 @@ fn spawn_hurdles(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
     let red = mats.add(StandardMaterial { base_color: Color::srgb(0.85, 0.1, 0.08), perceptual_roughness: 0.5, ..default() });
     let mut index = 0;
     // A few rows per lap, deterministic so every networked peer agrees.
-    for frac in HURDLE_ROWS {
-        let s = track.len * frac;
+    for s in [track.hurdle_s()] {
         // spans the dirt only: you can swing wide round it on the grass, at the grass's price
         let hw = track.hw_s(s);
         let sections = ((2.0 * hw) / 3.4).ceil().max(1.0) as usize;
@@ -1710,7 +1715,7 @@ fn hide_eliminated(race: Res<RaceState>, cam: Query<&Transform, (With<MainCamera
         });
         // somebody riding right through the camera: get them out of the way
         let d = (tr.translation + Vec3::Y * (2.0 + h.air())).distance(eye);
-        let near = if h.plowing() { 6.2 } else { 4.4 } + if *vis == Visibility::Hidden { 0.7 } else { 0.0 };
+        let near = if h.plowing() { 7.2 } else { 4.4 } + if *vis == Visibility::Hidden { 0.7 } else { 0.0 };
         // or poking a giant carrot into it
         let carrot = h.nitrous_on && (tr.translation + v3(fwd(h.heading), 0.0) * 4.5 + Vec3::Y * (4.5 + h.air())).distance(eye) < 4.0;
         let want = if gone || (!h.is_player && (d < near || carrot || blocks)) { Visibility::Hidden } else { Visibility::Inherited };
@@ -2126,6 +2131,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         }
         // showing off when there's nobody near enough to punish it
         c.dance = h.place <= 2 && !race.deathmatch && rng.gen::<f32>() < dt * 0.04;
+        // (nobody can resist showing off over the big jump)
+        c.dance |= h.launch_t > TRICK_TIME + 0.2 && h.on.is_none() && rng.gen::<f32>() < dt * 1.5;
         if race.deathmatch {
             let (steer, throttle) = hunt(me_i, h.pos, h.heading, h.speed, h.health / h.stats.max_health, h.item.is_none(), sk, b, &others, &hunted, &pickups, dt, &mut rng);
             c.steer = steer;
@@ -2508,7 +2515,22 @@ fn horse_physics(
             }
 
             // ---- dancing on the saddle: for no reason
-            if ctl.dance && h.dance_t <= 0.0 {
+            let aloft = h.launch_t > 0.0 || h.flying();
+            if h.dance_t <= 0.0 && !aloft {
+                h.trick = 0;
+            }
+            if ctl.dance && h.dance_t <= 0.0 && aloft {
+                h.trick = h.trick % TRICKS + 1;
+                h.dance_t = TRICK_TIME;
+                if h.human {
+                    callout.say_to(h.slot, ["HANDSTAND!!", "SUPERCOWBOY!!"][h.trick as usize - 1], GOLD, 1.0);
+                }
+            } else if h.trick > 0 && h.dance_t > 0.0 && !aloft {
+                h.dance_t = 0.0;
+                if h.human {
+                    callout.say_to(h.slot, "landed on your face. no style.", WHITE, 1.1);
+                }
+            } else if ctl.dance && h.dance_t <= 0.0 {
                 h.dance_t = DANCE_TIME;
                 if h.human {
                     callout.say_to(h.slot, pick(&["DANCE BREAK", "hips don't neigh", "this is not helping", "the horse is embarrassed"]), GOLD, 1.2);
@@ -2710,10 +2732,6 @@ fn horse_physics(
         if h.mule_t > 0.0 {
             cap = cap.min(st.top_speed * 0.78);
         }
-        // it's hard to gallop with somebody's hips going round on top of you
-        if h.dance_t > 0.0 {
-            cap *= 0.7;
-        }
         // grass off the dirt: a real speed tax
         cap *= 1.0 - OFFROAD_SLOW * h.offroad;
         cap *= PACE;
@@ -2748,7 +2766,7 @@ fn horse_physics(
                 } else if h.launch_t <= 0.0 || h.on.is_some() {
                     // momentum: what a boost gave you bleeds away slowly (slower still in a well-handled drift)
                     let keep = if h.drifting { 1.0 - 0.3 - 0.5 * ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0) } else { 1.0 };
-                    let fast = slowed || h.dance_t > 0.0 || h.offroad > 0.3 || h.mule_t > 0.0 || h.speed > COAST * st.top_speed * PACE * if race.chariot && !race.deathmatch { CHARIOT_PACE } else { 1.0 };
+                    let fast = slowed || h.offroad > 0.3 || h.mule_t > 0.0 || h.speed > COAST * st.top_speed * PACE * if race.chariot && !race.deathmatch { CHARIOT_PACE } else { 1.0 };
                     let drop = if fast { 18.0 } else { (0.8 + 0.2 * (h.speed - target)) * keep };
                     h.speed = (h.speed - drop * dt).max(target);
                 }
@@ -3245,8 +3263,8 @@ fn horse_collisions(
             continue;
         }
         // Each horse is two circles, chest and rump, so a long horse is solid along its whole body.
-        let ra = 0.8 * a.stats.scale * if a.plowing() || a.lep_t > 0.0 { 1.6 } else { 1.0 };
-        let rb = 0.8 * b.stats.scale * if b.plowing() || b.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let ra = 0.8 * a.stats.scale * if a.plowing() { 1.95 } else if a.lep_t > 0.0 { 1.6 } else { 1.0 };
+        let rb = 0.8 * b.stats.scale * if b.plowing() { 1.95 } else if b.lep_t > 0.0 { 1.6 } else { 1.0 };
         let (fa, fb) = (fwd(a.heading) * 0.95 * a.stats.scale, fwd(b.heading) * 0.95 * b.stats.scale);
         let mut best: Option<(Vec2, f32)> = None;
         // (and in a chariot race the chariot is a third one)
@@ -3296,9 +3314,18 @@ fn horse_collisions(
                 victim.speed *= 0.5;
                 victim.trap_t = 0.7;
                 victim.tag_hit(Some(pe));
-                victim.health -= 15.0 * victim.stats.armor[1];
                 let side = if ab { nrm } else { -nrm };
                 victim.pos += side * 3.5;
+                if plow.plowing() {
+                    // sent flying: up, sideways, and some way down the road
+                    victim.health -= 30.0 * victim.stats.armor[1];
+                    victim.shove += side * PLOW_TOSS + fwd(plow.heading) * 0.4 * PLOW_TOSS;
+                    victim.jump_t = JUMP_TIME;
+                    victim.bumped_by = Some(pe);
+                    victim.bumped_t = 2.5;
+                } else {
+                    victim.health -= 15.0 * victim.stats.armor[1];
+                }
                 debris_burst(&mut commands, &fx, &ma, gv3(victim.pos, 2.0), 12, 10.0);
                 if victim.human {
                     shake.add(victim.slot, 1.2);
@@ -3691,7 +3718,7 @@ fn guns(
             if e == b.owner || h.fall_t > 0.0 || h.invuln_t > 0.0 || h.safe() {
                 continue;
             }
-            let r = 1.3 * h.stats.scale * if h.plowing() { 1.6 } else { 1.0 };
+            let r = 1.3 * h.stats.scale * if h.plowing() { 1.95 } else { 1.0 };
             let a = Vec2::new(from.x, from.z);
             let s = Vec2::new(step.x, step.z);
             let t = ((h.pos - a).dot(s) / s.length_squared().max(1e-4)).clamp(0.0, 1.0);
@@ -4104,6 +4131,9 @@ fn sync_anim(time: Res<Time>, race: Res<RaceState>, auto: Res<AutoPlay>, mut q: 
         a.hurt += (flag(h.trap_t > 0.0 || h.spin_t > 0.0) - a.hurt) * k(10.0);
         // (whoever wins can't help themselves)
         let dancing = h.dance_t > 0.0 || h.finished.is_some() && h.place == 1;
+        if h.dance_t > 0.0 || a.dance < 0.02 {
+            a.trick = if h.dance_t > 0.0 { h.trick } else { 0 };
+        }
         a.dance += (flag(dancing && h.fall_t <= 0.0) - a.dance) * k(7.0);
         a.cheer += (flag(h.finished.is_some() && h.place <= 3) - a.cheer) * k(5.0);
         a.lean += (lean - a.lean) * k(6.0);
@@ -4668,6 +4698,7 @@ pub struct HorseSnapExtra {
     pub rev: f32,
     pub wings_t: f32,
     pub dance_t: f32,
+    pub trick: u8,
     pub gold_t: f32,
     pub launch: [f32; 4],
     pub deck: f32,
@@ -4840,6 +4871,7 @@ impl Horse {
                 wings_t: self.wings_t,
                 gold_t: self.gold_t,
                 dance_t: self.dance_t,
+                trick: self.trick,
                 style: self.style,
                 launch: [self.launch_t, self.launch_dur, self.launch_peak, self.launch_base],
                 deck: self.deck,
@@ -4938,6 +4970,7 @@ impl Horse {
         self.wings_t = x.wings_t;
         self.gold_t = x.gold_t;
         self.dance_t = x.dance_t;
+        self.trick = x.trick;
         self.style = x.style;
         [self.launch_t, self.launch_dur, self.launch_peak, self.launch_base] = x.launch;
         self.deck = x.deck;

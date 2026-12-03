@@ -568,6 +568,10 @@ fn big_air_ramp(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut A
         s += 10.0;
         row += 1;
     }
+    // somebody has parked a balloon where you're about to be
+    let (at, _) = track.point_at(s0 + len + 115.0);
+    let (env, band) = (col(mats, Color::srgb(0.9, 0.15, 0.12), 0.6), col(mats, Color::srgb(1.0, 0.8, 0.15), 0.6));
+    balloon(commands, k, &env, &band, Balloon { c: at, r: 0.0, h: track.elev_s(s0 + len + 115.0) + 3.6, w: 0.0, phase: 0.0 });
     // flags on the lip, scaffold legs underneath it
     let (lp, lt) = track.point_at(s0 + len);
     let ly = track.elev_s(s0 + len);
@@ -982,7 +986,7 @@ fn drift_balloons(time: Res<Time>, mut q: Query<(&Balloon, &mut Transform)>) {
     for (b, mut tr) in &mut q {
         let a = b.phase + b.w * t;
         let p = b.c + Vec2::from_angle(a) * b.r;
-        tr.translation = v3(p, b.h + 3.0 * (t * 0.25 + b.phase).sin());
+        tr.translation = v3(p, b.h + if b.r > 0.0 { 3.0 } else { 0.6 } * (t * 0.25 + b.phase).sin());
         tr.rotation = Quat::from_rotation_z(0.03 * (t * 0.4 + b.phase).sin()) * Quat::from_rotation_y(t * 0.05 + b.phase);
     }
 }

@@ -372,6 +372,10 @@ fn spin_showroom(preview: Res<FormPreview>, run: Res<Run>, time: Res<Time>, mut 
             a.form = f;
             a.buffalo = 1.0;
         }
+        // HORSE_TRICK=<n>: hold that air trick (screenshots)
+        if let Some(n) = std::env::var("HORSE_TRICK").ok().and_then(|v| v.parse::<u8>().ok()) {
+            (a.trick, a.dance) = (n, 1.0);
+        }
         if std::env::var("HORSE_CARROT").is_ok() {
             a.carrot = 1.0;
             a.carrot_len = 1.0;
