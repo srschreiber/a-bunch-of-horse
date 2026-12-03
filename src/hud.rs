@@ -247,7 +247,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                 });
 
             // ---------------- left-middle: event feed
-            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(36.0), top: Val::Percent(38.5), max_width: Val::Px(520.0), ..default() })
+            root.spawn(Node { position_type: PositionType::Absolute, left: Val::Px(36.0), top: Val::Percent(38.5), max_width: Val::Px(440.0), ..default() })
                 .with_children(|c| {
                     c.spawn((tx(d, "", 22.0, Color::srgba(1.0, 0.95, 0.85, 0.85)), HudText::Feed));
                 });
@@ -341,23 +341,42 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                                     });
                             }
                         });
-                        // Spur charges: a row of little spur rowels (star wheel on a shank).
-                        col.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }).with_children(|r| {
-                            r.spawn((tx(d, if chariot { "WHIP  [V]" } else { "SPURS  [V]" }, 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)), Node { width: Val::Px(104.0), ..default() }));
-                            for i in 0..5 {
-                                spur_icon(r, i);
-                            }
-                        });
                     });
                 });
+
+            // ---------------- either side of your horse: health and carrot, big enough to read without looking
+            root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), top: Val::Percent(37.0), justify_content: JustifyContent::Center, column_gap: Val::Px(380.0), ..default() }).with_children(|c| {
+                for (label, kind, col_b) in [("HEALTH", BarFill::Health, Color::srgb(1.0, 0.5, 0.4)), ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.8, 0.4))] {
+                    c.spawn(Node { width: Val::Px(140.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(6.0), ..default() }).with_children(|m| {
+                        m.spawn((
+                            Node { width: Val::Px(38.0), height: Val::Px(270.0), border: UiRect::all(Val::Px(3.0)), padding: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::ColumnReverse, border_radius: BorderRadius::all(Val::Px(12.0)), ..default() },
+                            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.42)),
+                            BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.45)),
+                            MeterFrame(kind),
+                        ))
+                        .with_children(|b| {
+                            b.spawn((Node { width: Val::Percent(100.0), height: Val::Percent(50.0), border: UiRect::top(Val::Px(4.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() }, BackgroundColor(Color::NONE), BorderColor::all(col_b), kind));
+                        });
+                        m.spawn((tx(d, label, 24.0, Color::WHITE), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
+                    });
+                }
+            });
+
+            // ---------------- under your horse: spur charges
+            root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Percent(11.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(2.0), ..default() }).with_children(|c| {
+                c.spawn(Node { column_gap: Val::Px(14.0), ..default() }).with_children(|r| {
+                    for i in 0..(run.player_stats().spur_max as usize).min(5) {
+                        spur_icon(r, i);
+                    }
+                });
+                c.spawn((tx(d, if chariot { "WHIP  [V]" } else { "SPURS  [V]" }, 24.0, Color::WHITE), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
+            });
 
             // ---------------- bottom-right: tachometer + speed
             root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(36.0), bottom: Val::Px(26.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, ..default() })
                 .with_children(|c| {
                     shadowed(c, d, HudText::BoostTag, "", 30.0, GOLD, Justify::Right);
                     for (label, kind, col_a, col_b) in [
-                        ("HEALTH", BarFill::Health, Color::srgb(0.95, 0.22, 0.2), Color::srgb(1.0, 0.45, 0.35)),
-                        ("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.5, 0.08), Color::srgb(1.0, 0.75, 0.35)),
                         ("NERVES", BarFill::Fear, Color::srgb(0.55, 0.35, 0.9), Color::srgb(0.85, 0.55, 1.0)),
                     ] {
                         c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), margin: UiRect::bottom(Val::Px(5.0)), ..default() }).with_children(|r| {
@@ -471,23 +490,23 @@ fn update_points(
 
 /// One spur icon: a shank bar into a spiked wheel. `SpurPip(i)` tints it; `SpurFill(i)` shows recharge.
 fn spur_icon(p: &mut ChildSpawnerCommands, i: usize) {
-    p.spawn(Node { width: Val::Px(46.0), height: Val::Px(34.0), align_items: AlignItems::Center, ..default() }).with_children(|s| {
+    p.spawn(Node { width: Val::Px(87.4), height: Val::Px(64.6), align_items: AlignItems::Center, ..default() }).with_children(|s| {
         // shank (the strap end)
-        s.spawn((Node { width: Val::Px(18.0), height: Val::Px(6.0), border_radius: BorderRadius::all(Val::Px(3.0)), ..default() }, BackgroundColor(Color::WHITE), SpurPip(i)));
+        s.spawn((Node { width: Val::Px(34.2), height: Val::Px(11.4), border_radius: BorderRadius::all(Val::Px(5.7)), ..default() }, BackgroundColor(Color::WHITE), SpurPip(i)));
         // rowel
-        s.spawn(Node { width: Val::Px(28.0), height: Val::Px(28.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() }).with_children(|w| {
+        s.spawn(Node { width: Val::Px(53.2), height: Val::Px(53.2), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() }).with_children(|w| {
             // spikes: four bars through the centre at 0/45/90/135 degrees
             for k in 0..4 {
                 let ang = k as f32 * std::f32::consts::FRAC_PI_4;
                 w.spawn((
-                    Node { position_type: PositionType::Absolute, width: Val::Px(28.0), height: Val::Px(4.0), border_radius: BorderRadius::all(Val::Px(2.0)), ..default() },
+                    Node { position_type: PositionType::Absolute, width: Val::Px(53.2), height: Val::Px(7.6), border_radius: BorderRadius::all(Val::Px(3.8)), ..default() },
                     UiTransform::from_rotation(Rot2::radians(ang)),
                     BackgroundColor(Color::WHITE),
                     SpurPip(i),
                 ));
             }
             w.spawn((
-                Node { width: Val::Px(16.0), height: Val::Px(16.0), border: UiRect::all(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Percent(50.0)), overflow: Overflow::clip(), ..default() },
+                Node { width: Val::Px(30.4), height: Val::Px(30.4), border: UiRect::all(Val::Px(5.7)), border_radius: BorderRadius::all(Val::Percent(50.0)), overflow: Overflow::clip(), ..default() },
                 BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
                 BorderColor::all(Color::WHITE),
                 SpurRing(i),
@@ -498,6 +517,10 @@ fn spur_icon(p: &mut ChildSpawnerCommands, i: usize) {
         });
     });
 }
+
+/// The outline of one of the two big meters: flashes when there's something you should know.
+#[derive(Component)]
+struct MeterFrame(BarFill);
 
 #[derive(Component)]
 struct SpurPip(usize);
@@ -583,7 +606,8 @@ fn update_hud(
     feed: Res<Feed>,
     horses: Query<&Horse>,
     mut texts: Query<(&HudText, &mut Text, &mut TextColor, Option<&Shadow>)>,
-    mut bars: Query<(&BarFill, &mut Node)>,
+    mut bars: Query<(&BarFill, &mut Node, &mut BackgroundColor)>,
+    mut frames: Query<(&MeterFrame, &mut BorderColor), Without<BarFill>>,
     mut hint: Query<&mut TextColor, (With<HintText>, Without<HudText>, Without<BlindText>)>,
     mut blind: Query<&mut bevy::ui::BackgroundGradient, With<BlindOverlay>>,
     mut blind_text: Query<&mut TextColor, (With<BlindText>, Without<HudText>, Without<HintText>)>,
@@ -639,13 +663,28 @@ fn update_hud(
         c.0 = Color::srgba(1.0, 1.0, 1.0, a);
     }
 
-    for (kind, mut node) in &mut bars {
-        let f = match kind {
-            BarFill::Health => h.health / st.max_health,
-            BarFill::Energy => h.energy / st.max_energy,
-            BarFill::Fear => h.fear.clamp(0.0, 1.0),
+    let beat = 0.5 + 0.5 * (time.elapsed_secs() * 9.0).sin();
+    let hurting = h.health < 0.35 * st.max_health;
+    let carrot_up = h.energy >= st.max_energy;
+    for (kind, mut node, mut bg) in &mut bars {
+        match kind {
+            BarFill::Health => {
+                node.height = Val::Percent((h.health / st.max_health * 100.0).clamp(0.0, 100.0));
+                bg.0 = if hurting { Color::srgb(1.0, 0.1 + 0.5 * beat, 0.1 + 0.4 * beat) } else { Color::srgb(0.92, 0.2, 0.18) };
+            }
+            BarFill::Energy => {
+                node.height = Val::Percent((h.energy / st.max_energy * 100.0).clamp(0.0, 100.0));
+                bg.0 = if carrot_up { Color::srgb(1.0, 0.55 + 0.25 * beat, 0.05 + 0.1 * beat) } else { Color::srgb(0.95, 0.45, 0.06) };
+            }
+            BarFill::Fear => node.width = Val::Percent((h.fear * 100.0).clamp(0.0, 100.0)),
+        }
+    }
+    for (f, mut bc) in &mut frames {
+        let on = match f.0 {
+            BarFill::Health => hurting,
+            _ => carrot_up,
         };
-        node.width = Val::Percent((f * 100.0).clamp(0.0, 100.0));
+        bc.set_all(if on { Color::srgba(1.0, 1.0, 1.0, 0.5 + 0.5 * beat) } else { Color::srgba(1.0, 1.0, 1.0, 0.4) });
     }
 
     let mph = h.speed.max(0.0) * 2.4;

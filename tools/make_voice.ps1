@@ -25,6 +25,8 @@ $lines = [ordered]@{
     finish   = "And that's a finish."
     kick     = "Never stand behind a horse."
     bunch    = "Well now. That's a bunch of horse."
+    carrot   = "Carrot's ready, partner."
+    carrot2  = "That carrot's good to go."
 }
 
 $voiceDir = Join-Path $PSScriptRoot "..\assets\voice"
