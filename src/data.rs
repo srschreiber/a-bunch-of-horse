@@ -723,10 +723,17 @@ pub enum GameMode {
     Race,
     /// A normal race, but every 15 s whoever is in last place is knocked out.
     Eliminator,
-    /// The arena: guns and nasty items, last one standing wins.
+    /// The arena: chariots, guns and nasty items, last one standing wins.
     Deathmatch,
     /// Everyone pulls a chariot, very fast: whips for spurs, rockets for carrots, no transformations.
     Chariot,
+}
+
+impl GameMode {
+    /// Deathmatches are fought in chariots too.
+    pub fn chariots(self) -> bool {
+        matches!(self, GameMode::Chariot | GameMode::Deathmatch)
+    }
 }
 
 /// The deathmatch arena: the Dust Bowl, a big round field of dirt (see track::ARENA_R). The loop here is only used to lay things out.

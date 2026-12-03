@@ -153,7 +153,7 @@ fn shadowed(p: &mut ChildSpawnerCommands, font: &Handle<Font>, kind: HudText, s:
 }
 
 fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::icons::Icons>, run: Res<Run>, net: Res<crate::net::Net>) {
-    let chariot = run.mode(net.active()) == GameMode::Chariot;
+    let chariot = run.mode(net.active()).chariots();
     let d = &fonts.display;
     let w = &fonts.western;
     // Fart blindness overlay (behind everything else)

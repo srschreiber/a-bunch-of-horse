@@ -228,8 +228,8 @@ const REAR_GOOD: f32 = 0.25;
 const CARROT_BONUS: f32 = 26.0;
 /// Chariot races: the carrot comes with rockets.
 const ROCKET_BONUS: f32 = 46.0;
-/// How much faster chariot races are than plain ones.
-const CHARIOT_PACE: f32 = 1.6;
+/// How much faster chariot races are than plain ones (deathmatch chariots go at horse speed).
+const CHARIOT_PACE: f32 = 2.2;
 const CARROT_DRAIN: f32 = 38.0;
 const CARROT_MIN: f32 = 15.0;
 /// Leprechaun top-speed bonus (buffalo is +6, butt rocket +48).
@@ -547,7 +547,7 @@ pub struct RaceState {
     pub alive: usize,
     /// Cloud Nine: everyone flies, and fast.
     pub cloud: bool,
-    /// Chariot race (see GameMode::Chariot).
+    /// Everyone's in a chariot (see GameMode::chariots).
     pub chariot: bool,
     /// Eliminator: last place is knocked out every ELIM_EVERY seconds.
     pub eliminator: bool,
@@ -912,7 +912,7 @@ fn setup_race(
 ) {
     let mode = run.mode(net.active());
     let dm = mode == GameMode::Deathmatch;
-    let chariot = mode == GameMode::Chariot;
+    let chariot = mode.chariots();
     let mut map = if dm { arena_map() } else { map_for(if run.solo.is_some() { run.seed as usize } else { run.race_index }) };
     map.chariot = chariot;
     crate::items::set_deathmatch(dm);
@@ -966,9 +966,12 @@ fn setup_race(
         let is_player = r.human && r.slot == local_slot;
         let (breed, mut stats, name, shirt) = (r.breed, r.stats, r.name.clone(), r.look);
         if chariot {
-            stats.accel *= 1.8;
-            stats.handling *= 1.4;
             stats.form = FORM_NONE;
+            // (deathmatch chariots go at horse speed)
+            if !dm {
+                stats.accel *= 2.6;
+                stats.handling *= 1.75;
+            }
         }
         let heading = heading_of(t);
         let idx = track.nearest_global(pos);
@@ -1117,10 +1120,10 @@ fn setup_race(
     };
     if mode == GameMode::Eliminator {
         callout.say(format!("ELIMINATION ROUND! last place is OUT every {} seconds", ELIM_EVERY as i32), RED, 3.5);
-    } else if chariot {
+    } else if chariot && !dm {
         callout.say("CHARIOT RACE! [V] whip  [SHIFT] carrot and rockets", GOLD, 3.5);
     } else if dm {
-        callout.say("DEATHMATCH: last one standing wins. grab guns, hurt people.", WHITE, 2.6);
+        callout.say("CHARIOT DEATHMATCH: last one standing wins. grab guns, hurt people.", WHITE, 2.6);
     } else {
         callout.say(format!("RACE {} / {}: {}", run.race_index + 1, RACES_PER_RUN, map.name), WHITE, 2.0);
     }
@@ -2370,7 +2373,7 @@ fn horse_physics(
                 }
                 h.spur_n -= 1;
                 h.spur_t = 1.4;
-                h.speed += if chain { 9.5 } else { 8.0 } * st.spur_power * PACE * if race.chariot { CHARIOT_PACE } else { 1.0 };
+                h.speed += if chain { 9.5 } else { 8.0 } * st.spur_power * PACE * if race.chariot && !race.deathmatch { CHARIOT_PACE } else { 1.0 };
                 spur_fx(&mut commands, &fx, &ma, h.pos, h.heading);
                 if h.human {
                     shake.add(h.slot, if chain { 0.4 } else { 0.25 });
@@ -2511,7 +2514,7 @@ fn horse_physics(
             bonus += 11.0 * st.spur_power;
         }
         if h.nitrous_on {
-            bonus += if race.chariot { ROCKET_BONUS } else { CARROT_BONUS };
+            bonus += if race.chariot && !race.deathmatch { ROCKET_BONUS } else { CARROT_BONUS };
         }
         if h.fart_t > 0.0 {
             bonus += 18.0;
@@ -2552,7 +2555,7 @@ fn horse_physics(
         // grass off the dirt: a real speed tax
         cap *= 1.0 - OFFROAD_SLOW * h.offroad;
         cap *= PACE;
-        if race.chariot {
+        if race.chariot && !race.deathmatch {
             cap *= CHARIOT_PACE;
         } else if race.cloud {
             cap *= 1.45;
