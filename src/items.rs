@@ -46,6 +46,7 @@ pub enum FxKind {
     Bale,
     Pigeon,
     Ram,
+    Crackers,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -63,7 +64,7 @@ pub struct ItemEnt {
     pub kind: FxKind,
     pub pos: Vec3,
     pub yaw: f32,
-    /// Rope: owner roster idx * 16 + target roster idx. Others: free.
+    /// Rope: owner roster idx * 32 + target roster idx. Others: free.
     pub aux: f32,
     owner: Option<Entity>,
     target: Option<Entity>,
@@ -96,7 +97,7 @@ pub struct ItemPart {
 pub struct ItemMats {
     twister: Handle<StandardMaterial>,
     twister2: Handle<StandardMaterial>,
-    rope: Handle<StandardMaterial>,
+    pub(crate) rope: Handle<StandardMaterial>,
     hay: Handle<StandardMaterial>,
     twine: Handle<StandardMaterial>,
     straw: Handle<StandardMaterial>,
@@ -107,7 +108,7 @@ pub struct ItemMats {
     pigeon: Handle<StandardMaterial>,
     pigeon_dark: Handle<StandardMaterial>,
     beak: Handle<StandardMaterial>,
-    dynamite: Handle<StandardMaterial>,
+    pub(crate) dynamite: Handle<StandardMaterial>,
     scorch: Handle<StandardMaterial>,
     flame: Handle<StandardMaterial>,
     ufo_metal: Handle<StandardMaterial>,
@@ -236,7 +237,9 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
         const ALL: [Item; 12] = [Item::Ufo, Item::Pegasus, Item::Firecracker, Item::Ram, Item::MuleCurse, Item::Stampede, Item::Tornado, Item::Lasso, Item::Pigeon, Item::GhostPepper(3), Item::Haybale, Item::Moonshine];
-        return ALL[N.fetch_add(1, Ordering::Relaxed) % ALL.len()];
+        // (HORSE_ITEM_CYCLE=c2: always that one)
+        let only = std::env::var("HORSE_ITEM_CYCLE").ok().and_then(|s| s.strip_prefix('c')?.parse::<usize>().ok());
+        return ALL[only.unwrap_or_else(|| N.fetch_add(1, Ordering::Relaxed)) % ALL.len()];
     }
     let lep_odds = match place {
         0..=3 => 0.0,
@@ -413,7 +416,7 @@ pub fn apply_item_uses(
                         feed.push(format!("{my_name} lassoed {tname}"));
                         let mid = (me.pos + t.pos) * 0.5;
                         let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Rope, gv3(mid, 1.8), 0.0);
-                        ent.aux = (me.roster * 16 + troster) as f32;
+                        ent.aux = (me.roster * 32 + troster) as f32;
                         ent.life = 0.9;
                         spawn_visual(&mut commands, &ma, &im, ent);
                         if let Ok((_, mut th)) = horses.get_mut(te) {
@@ -588,17 +591,16 @@ pub fn apply_item_uses(
                         callout.say_to(oh.slot, format!("BANG!! {my_name}'s FIRECRACKER: your horse has PANICKED"), RED, 2.0);
                     }
                 }
-                for _ in 0..3 {
-                    let o = Vec2::new(rng.gen_range(-3.0..3.0), rng.gen_range(-3.0..3.0));
-                    let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Fire, gv3(me.pos + o - f * 2.0, 0.0), 0.0);
-                    ent.life = 0.6;
-                    spawn_visual(&mut commands, &ma, &im, ent);
-                }
+                // the rest of the string lies in the road and goes off for ages
+                let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Crackers, gv3(me.pos - f * 5.0, 0.0), heading);
+                ent.owner = Some(e);
+                ent.life = crate::crackers::BURN;
+                spawn_visual(&mut commands, &ma, &im, ent);
                 if human {
                     shake.add(slot, 0.9);
                     callout.say_to(slot, format!("BANG!! {n} horse{} spooked", if n == 1 { "" } else { "s" }), GOLD, 1.5);
                 }
-                feed.push(format!("{my_name} lit an M-80. {n} horses panicked"));
+                feed.push(format!("{my_name} lit the firecrackers. {n} horses panicked"));
             }
             Item::Moonshine => {
                 let Ok((_, mut mh)) = horses.get_mut(e) else { continue };
@@ -790,6 +792,27 @@ pub fn item_sim(
                     hurt(h, it.owner, dmg, &mut race, &mut callout, &mut feed);
                 }
             }
+            FxKind::Crackers => {
+                it.aux = it.age;
+                let p2 = Vec2::new(it.pos.x, it.pos.z);
+                for (he, mut h) in &mut horses {
+                    if it.hit.contains(&he) || Some(he) == it.owner && it.age < 2.0 || h.safe() || h.fall_t > 0.0 || h.lep_t > 0.0 || h.pos.distance(p2) > 7.0 {
+                        continue;
+                    }
+                    it.hit.push(he);
+                    h.panic_t = h.panic_t.max(1.4);
+                    h.fear = 0.9;
+                    h.jump_t = JUMP_TIME;
+                    h.speed *= 0.8;
+                    if h.human {
+                        shake.add(h.slot, 0.9);
+                        callout.say_to(h.slot, "POP POP POP POP POP", ORANGE, 1.2);
+                    }
+                }
+                if gone {
+                    sfx.0.push((Sfx::Boom, p2));
+                }
+            }
             FxKind::Fire => {
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
                 for (he, mut h) in &mut horses {
@@ -938,6 +961,7 @@ pub fn item_sim(
 fn end_fx(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, sfx: &mut SfxQueue, kind: FxKind, pos: Vec3, rng: &mut impl Rng) {
     let p2 = Vec2::new(pos.x, pos.z);
     match kind {
+        FxKind::Crackers => crate::crackers::blast(commands, fx, ma, pos + Vec3::Y, 1.2),
         FxKind::Pigeon => {
             poop_blast_fx(commands, fx, ma, p2);
             debris_burst(commands, fx, ma, pos, 16, 12.0);
@@ -1024,6 +1048,9 @@ pub fn spawn_visual(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, en
                     }
                 }
             });
+        }
+        FxKind::Crackers => {
+            ec.with_children(|c| crate::crackers::string(c, ma, im));
         }
         FxKind::Fire => {
             ec.with_children(|c| {
@@ -1163,8 +1190,8 @@ pub fn item_visuals(
     for (it, mut tr, anim) in &mut ents {
         match it.kind {
             FxKind::Rope => {
-                let a = (it.aux as usize) / 16;
-                let b = (it.aux as usize) % 16;
+                let a = (it.aux as usize) / 32;
+                let b = (it.aux as usize) % 32;
                 let pa = horses.iter().find(|h| h.roster_idx == a).map(|h| gv3(h.pos, 1.9));
                 let pb = horses.iter().find(|h| h.roster_idx == b).map(|h| gv3(h.pos, 1.7));
                 if let (Some(pa), Some(pb)) = (pa, pb) {

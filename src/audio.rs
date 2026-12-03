@@ -32,7 +32,7 @@ impl Plugin for AudioFxPlugin {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Sfx {
     Boom,
     Snap,
@@ -44,8 +44,33 @@ pub enum Sfx {
 }
 
 /// Sounds requested by gameplay code that can't be inferred from horse state.
+/// The first list is the simulation's: online, the host plays it and sends it to everyone (a client's own
+/// guesses are ignored). The second is only ever heard on this machine.
 #[derive(Resource, Default)]
-pub struct SfxQueue(pub Vec<(Sfx, Vec2)>);
+pub struct SfxQueue(pub Vec<(Sfx, Vec2)>, pub Vec<(Sfx, Vec2)>, pub SfxLog);
+
+#[derive(Default)]
+pub struct SfxLog {
+    next: u32,
+    /// Host: the last moment's sounds, repeated in every snapshot so a lost packet can't swallow one.
+    recent: Vec<(u32, Sfx, Vec2, f32)>,
+    /// Client: the newest one already heard.
+    heard: u32,
+}
+
+impl SfxQueue {
+    pub fn to_send(&self) -> Vec<(u32, Sfx, [f32; 2])> {
+        self.2.recent.iter().map(|(i, k, p, _)| (*i, *k, p.to_array())).collect()
+    }
+    pub fn receive(&mut self, list: &[(u32, Sfx, [f32; 2])]) {
+        for (i, k, p) in list {
+            if *i > self.2.heard {
+                self.1.push((*k, Vec2::from_array(*p)));
+            }
+        }
+        self.2.heard = list.iter().map(|x| x.0).fold(self.2.heard, u32::max);
+    }
+}
 
 #[derive(Resource, Default)]
 struct Announcer {
@@ -344,7 +369,7 @@ struct RaceAudioState {
 
 fn reset_race_audio(mut ann: ResMut<Announcer>, mut q: ResMut<SfxQueue>) {
     ann.cooldown = 0.0;
-    q.0.clear();
+    *q = SfxQueue(vec![], vec![], SfxLog { next: q.2.next, ..default() });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -357,6 +382,7 @@ fn race_sounds(
     mut ann: ResMut<Announcer>,
     horses: Query<(Entity, &Horse, &HorseAnim)>,
     mut st: Local<RaceAudioState>,
+    net: Res<crate::net::Net>,
 ) {
     let dt = time.delta_secs();
     ann.cooldown -= dt;
@@ -400,6 +426,7 @@ fn race_sounds(
     }
 
     let player = horses.iter().find(|(_, h, _)| h.is_player).map(|(e, h, a)| (e, h.pos, h.place, a.phase, h.speed));
+    let log = std::env::var_os("HORSE_SNDLOG").is_some();
     let Some((pe, ppos, pplace, _, _)) = player else { return };
     let mut rng = rand::thread_rng();
 
@@ -428,6 +455,30 @@ fn race_sounds(
         };
         let Some(prev) = st.snaps.insert(e, cur) else { continue };
         let pitch = 1.0 / h.stats.scale.sqrt();
+        if log {
+            // for comparing what each player in an online race hears
+            for (what, yes) in [
+                ("spur", cur.spur_t > prev.spur_t + 0.5),
+                ("fart", cur.fart_t > prev.fart_t + 0.5),
+                ("gun", race.started && cur.gun_cd > prev.gun_cd + 1.0),
+                ("hurt", cur.trap_t > prev.trap_t + 0.25),
+                ("fall", cur.fall_t > 0.0 && prev.fall_t <= 0.0),
+                ("rocket", cur.rocket_t > prev.rocket_t + 0.5),
+                ("transform", cur.buffalo_t > prev.buffalo_t + 0.5),
+                ("kick", cur.kick_anim <= 0.78 && prev.kick_anim > 0.78),
+                ("mule", cur.mule_t > prev.mule_t + 0.5),
+                ("flies", cur.flies_t > prev.flies_t + 0.5),
+                ("pad", cur.pad_t > prev.pad_t + 0.3),
+                ("gas", cur.gas > prev.gas + 5.0),
+                ("item", cur.has_item && !prev.has_item),
+                ("lap", cur.lap > prev.lap),
+                ("finish", cur.finished && !prev.finished),
+            ] {
+                if yes {
+                    println!("[snd] {what}");
+                }
+            }
+        }
 
         if cur.spur_t > prev.spur_t + 0.5 {
             play(&mut commands, &sounds.whip, 0.6 * att, rng.gen_range(0.9..1.1));
@@ -438,7 +489,7 @@ fn race_sounds(
         if cur.fart_t > prev.fart_t + 0.5 {
             play(&mut commands, &rnd(&sounds.farts), 0.9 * att, rng.gen_range(0.8..1.2));
         }
-        if cur.gun_cd > prev.gun_cd + 1.0 {
+        if race.started && cur.gun_cd > prev.gun_cd + 1.0 {
             play(&mut commands, &rnd(&sounds.gun), 0.85 * att.max(if d < 150.0 { 0.25 } else { 0.0 }), rng.gen_range(0.9..1.1));
             if rng.gen_bool(0.4) {
                 play(&mut commands, &sounds.ricochet, 0.4 * att, rng.gen_range(0.9..1.2));
@@ -540,7 +591,22 @@ fn race_sounds(
         }
     }
 
-    for (kind, at) in queue.0.drain(..) {
+    let now = time.elapsed_secs();
+    let q = &mut *queue;
+    let mut heard = std::mem::take(&mut q.1);
+    if net.is_client() {
+        q.0.clear();
+    }
+    q.2.recent.retain(|r| now - r.3 < 0.4);
+    for (kind, at) in q.0.drain(..) {
+        q.2.next += 1;
+        q.2.recent.push((q.2.next, kind, at, now));
+        heard.push((kind, at));
+    }
+    for (kind, at) in heard {
+        if log {
+            println!("[snd] {kind:?}");
+        }
         let d = at.distance(ppos);
         let att = (1.0 - d / 120.0).clamp(0.15, 1.0);
         match kind {
@@ -554,6 +620,7 @@ fn race_sounds(
             Sfx::Snap => play(&mut commands, &sounds.snap, 0.8 * att, rng.gen_range(0.95..1.05)),
             Sfx::Fart => play(&mut commands, &rnd(&sounds.farts), 1.0 * att, rng.gen_range(0.85..1.3)),
             Sfx::Thud => play(&mut commands, &sounds.thud, 0.7 * att, 1.0),
+            Sfx::Bunch if d > 9.0 => {} // somebody else's hurdle
             Sfx::Bunch => announce(&mut commands, "bunch", true, &mut ann),
         }
     }

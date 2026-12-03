@@ -148,7 +148,7 @@ enum Mood {
 /// Somebody. Feet at the origin of `t`.
 fn person(c: &mut C, t: Transform, mood: Mood) {
     let mut rng = rand::thread_rng();
-    let look = RiderLook { skin: rng.gen_range(0..5), shirt: rng.gen_range(0..8), pants: rng.gen_range(0..8), hair: rng.gen_range(0..5), hat: rng.gen_range(0..4), hat_color: rng.gen_range(0..8), stache: rng.gen_range(0..4), bandana: rng.gen_range(0..4), body: 0 };
+    let look = RiderLook { skin: rng.gen_range(0..5), shirt: rng.gen_range(0..8), pants: rng.gen_range(0..8), hair: rng.gen_range(0..5), hat: rng.gen_range(0..4), hat_color: rng.gen_range(0..8), stache: rng.gen_range(0..4), bandana: rng.gen_range(0..4), ..default() };
     let anim = HorseAnim {
         pop: if mood == Mood::Panic { 0.5 } else { -1.0 },
         cheer: if mood == Mood::Wave { 1.0 } else { 0.0 },

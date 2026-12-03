@@ -430,21 +430,25 @@ pub const SKIN_TONES: [[f32; 3]; 7] = [
     [0.98, 0.84, 0.72], [0.94, 0.74, 0.58], [0.85, 0.62, 0.44], [0.7, 0.48, 0.32], [0.52, 0.34, 0.22], [0.36, 0.23, 0.15], [0.55, 0.85, 0.45],
 ];
 pub const SKIN_NAMES: [&str; 7] = ["Pale", "Fair", "Tan", "Olive", "Brown", "Deep", "Sick (green)"];
-pub const CLOTH: [[f32; 3]; 12] = [
+pub const CLOTH: [[f32; 3]; 16] = [
     [0.85, 0.12, 0.1], [0.15, 0.4, 0.85], [0.95, 0.78, 0.15], [0.55, 0.22, 0.72], [0.1, 0.62, 0.45], [0.95, 0.45, 0.1],
     [0.93, 0.92, 0.88], [0.12, 0.12, 0.13], [0.45, 0.3, 0.18], [0.2, 0.28, 0.5], [0.9, 0.45, 0.65], [0.4, 0.5, 0.25],
+    [0.5, 0.95, 0.15], [0.45, 0.8, 0.95], [0.4, 0.04, 0.1], [0.85, 0.62, 0.15],
 ];
-pub const CLOTH_NAMES: [&str; 12] = ["Red", "Blue", "Yellow", "Purple", "Teal", "Orange", "White", "Black", "Brown", "Denim", "Pink", "Olive"];
-pub const HAIR_COLORS: [[f32; 3]; 7] = [
-    [0.06, 0.04, 0.03], [0.28, 0.16, 0.08], [0.55, 0.36, 0.18], [0.85, 0.68, 0.38], [0.62, 0.2, 0.08], [0.7, 0.7, 0.72], [0.2, 0.5, 0.95],
+pub const CLOTH_NAMES: [&str; 16] = ["Red", "Blue", "Yellow", "Purple", "Teal", "Orange", "White", "Black", "Brown", "Denim", "Pink", "Olive", "Hazard lime", "Sky", "Wine", "Gold-ish"];
+pub const HAIR_COLORS: [[f32; 3]; 10] = [
+    [0.06, 0.04, 0.03], [0.28, 0.16, 0.08], [0.55, 0.36, 0.18], [0.85, 0.68, 0.38], [0.62, 0.2, 0.08], [0.7, 0.7, 0.72], [0.2, 0.5, 0.95], [0.95, 0.95, 0.92], [0.95, 0.3, 0.6], [0.3, 0.8, 0.2],
 ];
-pub const HAIR_NAMES: [&str; 7] = ["Black", "Dark brown", "Brown", "Blond", "Ginger", "Grey", "Blue (bold)"];
+pub const HAIR_NAMES: [&str; 10] = ["Black", "Dark brown", "Brown", "Blond", "Ginger", "Grey", "Blue (bold)", "White", "Pink (bolder)", "Green (why)"];
 pub const HAT_COLORS: [[f32; 3]; 7] = [
     [0.42, 0.26, 0.12], [0.22, 0.14, 0.08], [0.08, 0.08, 0.09], [0.9, 0.88, 0.82], [0.75, 0.6, 0.38], [0.5, 0.1, 0.1], [0.9, 0.3, 0.65],
 ];
 pub const HAT_COLOR_NAMES: [&str; 7] = ["Saddle", "Chocolate", "Black", "Cream", "Straw", "Oxblood", "Rodeo pink"];
-pub const HATS: [&str; 6] = ["Cowboy hat", "Ten-gallon", "Bowler", "Top hat", "Sombrero", "No hat"];
-pub const STACHES: [&str; 5] = ["Clean shaven", "Handlebar", "Walrus", "Big beard", "Chevron"];
+pub const HATS: [&str; 16] = ["Cowboy hat", "Ten-gallon", "Bowler", "Top hat", "Sombrero", "No hat", "Traffic cone", "Propeller beanie", "Viking helmet", "Crown", "Chef's hat", "Fez", "Bucket", "Party hat", "Halo", "Saucepan"];
+pub const STACHES: [&str; 8] = ["Clean shaven", "Handlebar", "Walrus", "Big beard", "Chevron", "Mutton chops", "Goatee", "Wizard beard"];
+pub const FACES: [&str; 8] = ["Just a face", "Sunglasses", "Eyepatch", "Monocle", "3D glasses", "Clown nose", "Very large nose", "Ski goggles"];
+pub const BACKS: [&str; 7] = ["Nothing", "Cape", "Guitar", "Angel wings", "Jetpack (empty)", "Turtle shell", "Two swords"];
+pub const HEADS: [&str; 4] = ["Regular", "Large", "Enormous", "Tiny"];
 
 /// What your cowboy looks like. Indices into the palettes above.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
@@ -461,18 +465,25 @@ pub struct RiderLook {
     /// 0 = cowboy, 1 = cowgirl (which rider model).
     #[serde(default)]
     pub body: u8,
+    /// What's on the face, on the back, and how big the head is.
+    #[serde(default)]
+    pub face: u8,
+    #[serde(default)]
+    pub back: u8,
+    #[serde(default)]
+    pub head: u8,
 }
 
 pub const BODIES: [&str; 2] = ["Cowboy", "Cowgirl"];
 
 impl Default for RiderLook {
     fn default() -> Self {
-        RiderLook { skin: 1, shirt: 0, pants: 9, hair: 1, hat: 0, hat_color: 0, stache: 1, bandana: 1, body: 0 }
+        RiderLook { skin: 1, shirt: 0, pants: 9, hair: 1, hat: 0, hat_color: 0, stache: 1, bandana: 1, body: 0, face: 0, back: 0, head: 0 }
     }
 }
 
 /// The customisation menu's rows: (label, number of choices).
-pub const LOOK_ROWS: [(&str, usize); 9] = [
+pub const LOOK_ROWS: [(&str, usize); 12] = [
     ("Body", BODIES.len()),
     ("Skin", SKIN_TONES.len()),
     ("Shirt", CLOTH.len()),
@@ -482,6 +493,9 @@ pub const LOOK_ROWS: [(&str, usize); 9] = [
     ("Hat colour", HAT_COLORS.len()),
     ("Moustache", STACHES.len()),
     ("Bandana", CLOTH.len() + 1),
+    ("Face", FACES.len()),
+    ("On your back", BACKS.len()),
+    ("Head", HEADS.len()),
 ];
 
 fn rgb(c: [f32; 3]) -> Color {
@@ -490,10 +504,10 @@ fn rgb(c: [f32; 3]) -> Color {
 
 impl RiderLook {
     pub fn get(&self, row: usize) -> u8 {
-        [self.body, self.skin, self.shirt, self.pants, self.hair, self.hat, self.hat_color, self.stache, self.bandana][row]
+        [self.body, self.skin, self.shirt, self.pants, self.hair, self.hat, self.hat_color, self.stache, self.bandana, self.face, self.back, self.head][row]
     }
     pub fn set(&mut self, row: usize, v: u8) {
-        let f = [&mut self.body, &mut self.skin, &mut self.shirt, &mut self.pants, &mut self.hair, &mut self.hat, &mut self.hat_color, &mut self.stache, &mut self.bandana];
+        let f = [&mut self.body, &mut self.skin, &mut self.shirt, &mut self.pants, &mut self.hair, &mut self.hat, &mut self.hat_color, &mut self.stache, &mut self.bandana, &mut self.face, &mut self.back, &mut self.head];
         *f.into_iter().nth(row).unwrap() = v;
     }
     pub fn value_name(&self, row: usize) -> String {
@@ -506,6 +520,9 @@ impl RiderLook {
             5 => HATS[v].into(),
             6 => HAT_COLOR_NAMES[v].into(),
             7 => STACHES[v].into(),
+            9 => FACES[v].into(),
+            10 => BACKS[v].into(),
+            11 => HEADS[v].into(),
             _ => if v == 0 { "None".into() } else { CLOTH_NAMES[v - 1].into() },
         }
     }
@@ -529,6 +546,16 @@ impl RiderLook {
         if l.hair == 6 && rng.gen_bool(0.6) {
             l.hair = rng.gen_range(0..6);
         }
+        // most people's heads are the usual size, with nothing strapped to them
+        if rng.gen_bool(0.8) {
+            l.head = 0;
+        }
+        if rng.gen_bool(0.65) {
+            l.face = 0;
+        }
+        if rng.gen_bool(0.65) {
+            l.back = 0;
+        }
         // cowgirls mostly skip the handlebar moustache
         if l.body == 1 && rng.gen_bool(0.85) {
             l.stache = 0;
@@ -550,6 +577,9 @@ impl RiderLook {
     pub fn hat_c(&self) -> Color {
         rgb(HAT_COLORS[self.hat_color as usize % HAT_COLORS.len()])
     }
+    pub fn head_size(&self) -> f32 {
+        [1.0, 1.35, 1.9, 0.65][self.head as usize % HEADS.len()]
+    }
     pub fn bandana_c(&self) -> Option<Color> {
         (self.bandana > 0).then(|| rgb(CLOTH[(self.bandana as usize - 1) % CLOTH.len()]))
     }
@@ -559,7 +589,11 @@ impl RiderLook {
         base.join("Horse").join("rider.bin")
     }
     pub fn load() -> Self {
-        std::fs::read(Self::path()).ok().and_then(|b| bincode::deserialize::<RiderLook>(&b).ok()).map(|l| l.sanitized()).unwrap_or_default()
+        std::fs::read(Self::path()).ok().map(|mut b| {
+            // older saves are shorter: whatever's missing is 0
+            b.extend([0; 16]);
+            b
+        }).and_then(|b| bincode::deserialize::<RiderLook>(&b).ok()).map(|l| l.sanitized()).unwrap_or_default()
     }
     pub fn save(&self) {
         let p = Self::path();
@@ -621,7 +655,7 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     UpgradeDef { name: "Top Speed", desc: "Faster flat-out. Every horse starts at 60% of its breed's top speed; max it to go past 100%.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Health", desc: "More max health. Takes more hits to knock you off.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Spur Power", desc: "Each spur kicks harder.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Handling", desc: "Sharper steering and drifting.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Handling", desc: "Sharper steering. Drifts are tighter and keep your speed.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Transformation", desc: "Your [Q] transformation lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef {

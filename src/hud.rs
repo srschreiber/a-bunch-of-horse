@@ -587,6 +587,7 @@ fn update_hud(
     mut blind: Query<&mut bevy::ui::BackgroundGradient, With<BlindOverlay>>,
     mut blind_text: Query<&mut TextColor, (With<BlindText>, Without<HudText>, Without<HintText>)>,
     mut roulette: Local<(bool, f32)>,
+    pads: Query<(), With<Gamepad>>,
 ) {
     callout.t -= time.delta_secs();
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
@@ -720,7 +721,8 @@ fn update_hud(
                     } else {
                         color.0 = callout.color.with_alpha(a);
                     }
-                    callout.text.to_uppercase()
+                    let s = callout.text.to_uppercase();
+                    if pads.is_empty() { s } else { s.replace("[SHIFT]", "[LB]").replace("[V]", "[B]").replace("PRESS SPACE", "PRESS A") }
                 } else {
                     String::new()
                 }

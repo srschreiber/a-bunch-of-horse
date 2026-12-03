@@ -16,6 +16,8 @@ pub struct PadPlugin;
 impl Plugin for PadPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreUpdate, menu_keys.after(InputSystems))
+            .add_systems(PostUpdate, labels)
+            .add_systems(Update, ghost_pad.run_if(|| std::env::var("HORSE_PAD").is_ok()))
             .add_systems(Update, rumble.run_if(in_state(GameState::Race)));
     }
 }
@@ -101,11 +103,41 @@ pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
     })
 }
 
+/// Which key each button is, in the menus.
+const MENU: [(GamepadButton, KeyCode); 13] = [
+    (GamepadButton::DPadUp, KeyCode::ArrowUp),
+    (GamepadButton::DPadDown, KeyCode::ArrowDown),
+    (GamepadButton::DPadLeft, KeyCode::ArrowLeft),
+    (GamepadButton::DPadRight, KeyCode::ArrowRight),
+    (GamepadButton::South, KeyCode::Enter),
+    (GamepadButton::Start, KeyCode::Enter),
+    (GamepadButton::East, KeyCode::Escape),
+    (GamepadButton::West, KeyCode::KeyC),
+    (GamepadButton::North, KeyCode::KeyH),
+    (GamepadButton::LeftTrigger, KeyCode::KeyR),
+    (GamepadButton::RightTrigger, KeyCode::KeyX),
+    (GamepadButton::RightTrigger2, KeyCode::KeyV),
+    (GamepadButton::Select, KeyCode::KeyJ),
+];
+
 /// Menus: press the matching keys so menu code sees `just_pressed` this frame.
-fn menu_keys(pads: Query<&Gamepad>, state: Res<State<GameState>>, mut keys: ResMut<ButtonInput<KeyCode>>, mut stick: Local<(i8, i8)>) {
+fn menu_keys(pads: Query<&Gamepad>, state: Res<State<GameState>>, time: Res<Time>, mut keys: ResMut<ButtonInput<KeyCode>>, mut stick: Local<(i8, i8)>, mut start: Local<f32>) {
     if *state.get() == GameState::Race {
         // in a race only the taunt goes through the keyboard path (D-pad left = T)
         for g in &pads {
+            // (a menu button let go after the race began still has to come back up)
+            for (b, k) in MENU {
+                if g.just_released(b) {
+                    keys.release(k);
+                }
+            }
+            // hold Start to leave
+            *start = if g.pressed(GamepadButton::Start) { *start + time.delta_secs() } else { 0.0 };
+            if *start > 0.8 && *start < 5.0 {
+                *start = 5.0;
+                keys.release(KeyCode::Escape);
+                keys.press(KeyCode::Escape);
+            }
             if g.just_pressed(GamepadButton::DPadLeft) {
                 keys.press(KeyCode::KeyT);
             }
@@ -116,22 +148,10 @@ fn menu_keys(pads: Query<&Gamepad>, state: Res<State<GameState>>, mut keys: ResM
         return;
     }
     for g in &pads {
-        let map = [
-            (GamepadButton::DPadUp, KeyCode::ArrowUp),
-            (GamepadButton::DPadDown, KeyCode::ArrowDown),
-            (GamepadButton::DPadLeft, KeyCode::ArrowLeft),
-            (GamepadButton::DPadRight, KeyCode::ArrowRight),
-            (GamepadButton::South, KeyCode::Enter),
-            (GamepadButton::Start, KeyCode::Enter),
-            (GamepadButton::East, KeyCode::Escape),
-            (GamepadButton::West, KeyCode::KeyC),
-            (GamepadButton::North, KeyCode::KeyH),
-            (GamepadButton::LeftTrigger, KeyCode::KeyR),
-            (GamepadButton::RightTrigger, KeyCode::KeyX),
-            (GamepadButton::RightTrigger2, KeyCode::KeyV),
-            (GamepadButton::Select, KeyCode::KeyJ),
-        ];
-        for (b, k) in map {
+        if g.just_released(GamepadButton::DPadLeft) {
+            keys.release(KeyCode::KeyT);
+        }
+        for (b, k) in MENU {
             if g.just_pressed(b) {
                 keys.press(k);
             }
@@ -154,5 +174,69 @@ fn menu_keys(pads: Query<&Gamepad>, state: Res<State<GameState>>, mut keys: ResM
             }
         }
         *stick = now;
+    }
+}
+
+/// A key's name on screen, and what it says with a controller plugged in.
+#[derive(Component)]
+struct Label {
+    key: &'static str,
+    pad: &'static str,
+}
+
+const RACE_LABELS: [(&str, &str); 7] =
+    [("Q", "UP"), ("C", "DOWN"), ("F", "X"), ("ITEM  [E]", "ITEM  [Y]"), ("SPURS  [V]", "SPURS  [B]"), ("WHIP  [V]", "WHIP  [B]"), ("CARROT [SHIFT]", "CARROT [LB]")];
+const MENU_LABELS: [(&str, &str); 7] = [("ENTER", "A"), ("H", "Y"), ("J", "VIEW"), ("C", "X"), ("R", "LB"), ("X", "RB"), ("V", "RT")];
+
+/// Buttons instead of keys while there's a controller.
+fn labels(mut commands: Commands, pads: Query<(), With<Gamepad>>, state: Res<State<GameState>>, fresh: Query<(Entity, &Text), (Added<Text>, Without<Label>)>, mut all: Query<(&Label, &mut Text)>) {
+    let table = if *state.get() == GameState::Race { &RACE_LABELS } else { &MENU_LABELS };
+    for (e, t) in &fresh {
+        if let Some((key, pad)) = table.iter().find(|(k, _)| *k == t.0) {
+            commands.entity(e).try_insert(Label { key, pad });
+        }
+    }
+    let on = !pads.is_empty();
+    for (l, mut t) in &mut all {
+        let want = if on { l.pad } else { l.key };
+        if t.0 != want && (t.0 == l.key || t.0 == l.pad) {
+            t.0 = want.into();
+        }
+    }
+}
+
+/// HORSE_PAD=1: an imaginary controller that starts a race and tries every button.
+fn ghost_pad(time: Res<Time>, state: Res<State<GameState>>, mut pad: Local<Option<Entity>>, mut commands: Commands, mut out: MessageWriter<bevy::input::gamepad::RawGamepadEvent>, mut plug: MessageWriter<bevy::input::gamepad::GamepadConnectionEvent>, mut since: Local<(f32, usize)>) {
+    use bevy::input::gamepad::*;
+    let e = *pad.get_or_insert_with(|| {
+        let e = commands.spawn_empty().id();
+        plug.write(GamepadConnectionEvent::new(e, GamepadConnection::Connected { name: "ghost".into(), vendor_id: None, product_id: None }));
+        e
+    });
+    let mut press = |b: GamepadButton, v: f32| {
+        out.write(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(e, b, v)));
+    };
+    since.0 += time.delta_secs();
+    if *state.get() != GameState::Race {
+        // down, up, then A
+        let k = (since.0 / 1.5) as usize;
+        if k != since.1 {
+            since.1 = k;
+            press([GamepadButton::DPadRight, GamepadButton::South][k % 2], 1.0);
+        } else if since.0 % 1.5 > 0.2 {
+            press([GamepadButton::DPadRight, GamepadButton::South][k % 2], 0.0);
+        }
+        return;
+    }
+    use GamepadButton::*;
+    const TRY: [GamepadButton; 10] = [South, East, West, North, DPadUp, DPadDown, DPadLeft, DPadRight, LeftTrigger, RightTrigger];
+    press(RightTrigger2, 1.0);
+    let k = since.0 as usize;
+    if k != since.1 {
+        since.1 = k;
+        println!("[horse] pad: {:?}", TRY[k % TRY.len()]);
+        press(TRY[k % TRY.len()], 1.0);
+    } else if since.0.fract() > 0.6 {
+        press(TRY[k % TRY.len()], 0.0);
     }
 }

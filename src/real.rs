@@ -623,7 +623,7 @@ const RUMP: Vec3 = Vec3::new(0.0, 1.72, -0.95);
 
 /// Whoever's in there isn't the rider.
 pub fn costume_look(rider: &RiderLook) -> RiderLook {
-    RiderLook { body: 0, skin: rider.skin.wrapping_add(2), hat: 99, ..*rider }
+    RiderLook { body: 0, skin: rider.skin.wrapping_add(2), hat: 99, face: 0, back: 0, ..*rider }
 }
 /// The Man model already faces +Z like the horse. Poses are written in the rider's frame (+Z forward,
 /// +X left) and converted to the model's frame with this (identity for this model).
@@ -677,6 +677,7 @@ struct RiderBone {
     kind: BoneKind,
     passenger: bool,
     costume: bool,
+    head: f32,
     /// The clip's (static) rotation for this bone, captured once; poses are applied on top of it.
     base: Option<Quat>,
     seen: u8,
@@ -765,7 +766,7 @@ fn tag_bones(
         let Some(scene) = find_up_entity(e, &parents, &riders) else { continue };
         let Ok(body) = riders.get(scene) else { continue };
         if let Ok(mut ec) = commands.get_entity(e) {
-            ec.try_insert(RiderBone { root: body.root, scene, kind, passenger: body.passenger, costume: body.costume.is_some(), base: None, seen: 0, on_shin: None });
+            ec.try_insert(RiderBone { root: body.root, scene, kind, passenger: body.passenger, costume: body.costume.is_some(), head: if body.costume.is_some() { 1.0 } else { body.look.head_size() }, base: None, seen: 0, on_shin: None });
         }
     }
 }
@@ -825,7 +826,7 @@ fn dress_rider(
     tfs: Query<&mut Transform>,
 ) {
     for (e, bone) in &bones {
-        if !matches!(bone.kind, BoneKind::Head | BoneKind::PalmR | BoneKind::LowerLeg(_) | BoneKind::Body) {
+        if !matches!(bone.kind, BoneKind::Head | BoneKind::PalmR | BoneKind::LowerLeg(_) | BoneKind::Body | BoneKind::Torso) {
             continue;
         }
         let Ok(body) = riders.get(bone.scene) else { continue };
@@ -890,9 +891,69 @@ fn dress_rider(
                     });
                 });
             }
+            BoneKind::Torso => {
+                commands.entity(e).insert(Dressed);
+                if body.costume.is_some() || l.back == 0 {
+                    continue;
+                }
+                let cloth = mats.add(StandardMaterial { base_color: l.bandana_c().unwrap_or(Color::srgb(0.75, 0.02, 0.05)), perceptual_roughness: 0.85, cull_mode: None, double_sided: true, ..default() });
+                let white = m(&mut mats, Color::srgb(0.96, 0.96, 0.94), 0.8);
+                let green = m(&mut mats, Color::srgb(0.2, 0.42, 0.14), 0.55);
+                let red = m(&mut mats, Color::srgb(0.8, 0.06, 0.04), 0.4);
+                let a = anchor(e, bone.scene, Vec3::ZERO, unit, &parents, &tfs);
+                let q = |x: f32, y: f32, z: f32| Quat::from_euler(EulerRot::XYZ, x, y, z);
+                // (between the shoulder blades is about 0, 0.95, -0.42)
+                commands.entity(e).with_children(|c| {
+                    c.spawn((a, Visibility::default())).with_children(|c| match l.back {
+                        1 => p(c, &ma.cape, &cloth, t(0.0, 1.3, -0.42, 0.75, 1.5, 1.6).with_rotation(q(0.75, 0.0, 0.0))),
+                        2 => {
+                            let r = q(0.0, 0.0, 0.75);
+                            p(c, &ma.cyl, &wood, t(-0.35, 0.35, -0.6, 0.95, 0.24, 0.95).with_rotation(q(std::f32::consts::FRAC_PI_2, 0.0, 0.0)));
+                            p(c, &ma.cyl, &wood, t(0.1, 0.83, -0.6, 0.72, 0.24, 0.72).with_rotation(q(std::f32::consts::FRAC_PI_2, 0.0, 0.0)));
+                            p(c, &ma.cyl, &band, t(-0.02, 0.7, -0.74, 0.28, 0.03, 0.28).with_rotation(q(std::f32::consts::FRAC_PI_2, 0.0, 0.0)));
+                            p(c, &ma.cube, &band, t(0.75, 1.5, -0.6, 0.15, 1.5, 0.1).with_rotation(r.inverse()));
+                            p(c, &ma.cube, &wood, t(1.3, 2.1, -0.6, 0.24, 0.35, 0.12).with_rotation(r.inverse()));
+                        }
+                        3 => {
+                            for s in [-1.0f32, 1.0] {
+                                for k in 0..7 {
+                                    let u = k as f32 / 6.0;
+                                    p(c, &ma.sphere, &white, t(s * (0.3 + 1.15 * u), 1.35 + 0.45 * (u * 2.6).sin() - 0.5 * u, -0.55 - 0.25 * u, 0.4, 1.35 - 0.6 * u, 0.12).with_rotation(q(0.0, 0.0, s * (0.15 + 0.75 * u))));
+                                }
+                            }
+                        }
+                        4 => {
+                            for s in [-1.0f32, 1.0] {
+                                p(c, &ma.cyl, &metal, t(s * 0.3, 0.8, -0.72, 0.48, 1.1, 0.48));
+                                p(c, &ma.sphere, &red, t(s * 0.3, 1.35, -0.72, 0.48, 0.6, 0.48));
+                                p(c, &ma.cone, &band, t(s * 0.3, 0.15, -0.72, 0.5, 0.35, 0.5));
+                            }
+                        }
+                        5 => {
+                            p(c, &ma.sphere, &green, t(0.0, 0.8, -0.5, 1.45, 1.75, 1.0));
+                            for (x, y) in [(0.0f32, 0.8f32), (-0.38, 1.15), (0.38, 1.15), (-0.38, 0.45), (0.38, 0.45)] {
+                                p(c, &ma.sphere, &wood, t(x, y, -0.88 + 0.5 * x.abs(), 0.42, 0.42, 0.22));
+                            }
+                        }
+                        _ => {
+                            for s in [-1.0f32, 1.0] {
+                                let r = q(0.0, 0.0, s * 0.6);
+                                p(c, &ma.cube, &band, t(0.0, 0.75, -0.55 - 0.06 * s, 0.14, 1.9, 0.07).with_rotation(r));
+                                p(c, &ma.cube, &red, Transform { translation: Vec3::new(0.0, 0.75, -0.55 - 0.06 * s) + r * Vec3::Y * 1.2, rotation: r, scale: Vec3::new(0.11, 0.5, 0.11) });
+                                p(c, &ma.cube, &metal, Transform { translation: Vec3::new(0.0, 0.75, -0.55 - 0.06 * s) + r * Vec3::Y * 0.95, rotation: r, scale: Vec3::new(0.34, 0.05, 0.16) });
+                            }
+                        }
+                    });
+                });
+            }
             BoneKind::Head => {
                 // Accessory space: head centre at origin, head ~1 unit tall, +Z = face.
                 let a = anchor(e, bone.scene, Vec3::Y * unit * 0.12, unit, &parents, &tfs);
+                let red = m(&mut mats, Color::srgb(0.85, 0.05, 0.05), 0.45);
+                let white = m(&mut mats, Color::srgb(0.96, 0.96, 0.94), 0.5);
+                let shade = m(&mut mats, Color::srgb(0.015, 0.015, 0.02), 0.12);
+                let gold = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.75, 0.2), metallic: 1.0, perceptual_roughness: 0.22, ..default() });
+                let glow = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.95, 0.6), emissive: LinearRgba::rgb(9.0, 7.5, 2.5), ..default() });
                 let bandana = l.bandana_c().map(|c| m(&mut mats, c, 0.9));
                 commands.entity(e).insert(Dressed).with_children(|c| {
                     c.spawn((a, Visibility::default())).with_children(|c| {
@@ -921,9 +982,118 @@ fn dress_rider(
                                 p(c, &ma.cyl, &hat, t(0.0, 0.44, 0.0, 3.4, 0.04, 3.4));
                                 p(c, &torus, &hat, t(0.0, 0.5, 0.0, 3.4, 1.0, 3.4));
                             }
+                            6 => {
+                                let (orange, white) = (m(&mut mats, Color::srgb(1.0, 0.35, 0.03), 0.5), m(&mut mats, Color::srgb(0.96, 0.96, 0.94), 0.5));
+                                p(c, &ma.cube, &orange, t(0.0, 0.42, 0.0, 1.25, 0.07, 1.25));
+                                p(c, &ma.cone, &orange, t(0.0, 1.15, 0.0, 0.98, 1.45, 0.98));
+                                p(c, &ma.cyl, &white, t(0.0, 0.92, 0.0, 0.69, 0.16, 0.69));
+                            }
+                            7 => {
+                                p(c, &ma.sphere, &hat, t(0.0, 0.36, 0.0, 0.96, 0.72, 1.02));
+                                p(c, &ma.cyl, &metal, t(0.0, 0.8, 0.0, 0.05, 0.25, 0.05));
+                                for r in [0.4f32, 0.4 + std::f32::consts::FRAC_PI_2] {
+                                    p(c, &ma.cube, &red, t(0.0, 0.92, 0.0, 1.3, 0.03, 0.14).with_rotation(Quat::from_rotation_y(r)));
+                                }
+                            }
+                            8 => {
+                                let bone = m(&mut mats, Color::srgb(0.93, 0.89, 0.76), 0.5);
+                                p(c, &ma.sphere, &metal, t(0.0, 0.34, 0.0, 1.02, 0.85, 1.08));
+                                p(c, &ma.cyl, &wood, t(0.0, 0.3, 0.0, 1.05, 0.12, 1.1));
+                                for s in [-1.0f32, 1.0] {
+                                    p(c, &ma.cone, &bone, t(s * 0.62, 0.58, 0.0, 0.24, 0.5, 0.24).with_rotation(Quat::from_rotation_z(-s * 1.05)));
+                                    p(c, &ma.cone, &bone, t(s * 0.88, 0.9, 0.0, 0.17, 0.5, 0.17).with_rotation(Quat::from_rotation_z(-s * 0.25)));
+                                }
+                            }
+                            9 => {
+                                p(c, &ma.cyl, &gold, t(0.0, 0.5, 0.0, 0.96, 0.26, 1.0));
+                                for k in 0..8 {
+                                    let w = k as f32 * std::f32::consts::FRAC_PI_4;
+                                    p(c, &ma.cone, &gold, t(w.cos() * 0.4, 0.78, w.sin() * 0.42, 0.22, 0.42, 0.22));
+                                    p(c, &ma.sphere, &red, t(w.cos() * 0.48, 0.5, w.sin() * 0.5, 0.09, 0.09, 0.09));
+                                }
+                            }
+                            10 => {
+                                let white = m(&mut mats, Color::srgb(0.97, 0.97, 0.95), 0.9);
+                                p(c, &ma.cyl, &white, t(0.0, 0.62, 0.0, 0.86, 0.55, 0.9));
+                                for k in 0..7 {
+                                    let w = k as f32 * 0.8976;
+                                    p(c, &ma.sphere, &white, t(w.cos() * 0.36, 1.08, w.sin() * 0.36, 0.62, 0.55, 0.62));
+                                }
+                                p(c, &ma.sphere, &white, t(0.0, 1.2, 0.0, 0.75, 0.6, 0.75));
+                            }
+                            11 => {
+                                p(c, &ma.cyl, &red, t(0.0, 0.72, 0.0, 0.72, 0.6, 0.72));
+                                p(c, &ma.cyl, &band, t(0.22, 1.03, 0.0, 0.5, 0.03, 0.03));
+                                p(c, &ma.cyl, &gold, t(0.45, 0.85, 0.0, 0.09, 0.36, 0.09));
+                            }
+                            12 => {
+                                p(c, &ma.cyl, &metal, t(0.0, 0.5, 0.0, 1.04, 0.95, 1.08));
+                                p(c, &torus, &metal, t(0.0, 0.05, 0.0, 1.12, 0.9, 1.16));
+                                p(c, &torus, &band, t(0.0, 0.1, 0.08, 1.2, 0.35, 1.2).with_rotation(Quat::from_rotation_x(1.25)));
+                            }
+                            13 => {
+                                let (a, b) = (m(&mut mats, Color::srgb(0.95, 0.2, 0.6), 0.4), m(&mut mats, Color::srgb(0.2, 0.8, 0.9), 0.4));
+                                p(c, &ma.cone, &a, t(0.0, 0.95, 0.0, 0.72, 1.15, 0.72));
+                                p(c, &ma.cyl, &b, t(0.0, 0.66, 0.0, 0.57, 0.1, 0.57));
+                                p(c, &ma.cyl, &b, t(0.0, 0.96, 0.0, 0.38, 0.1, 0.38));
+                                p(c, &ma.sphere, &gold, t(0.0, 1.55, 0.0, 0.24, 0.24, 0.24));
+                            }
+                            14 => p(c, &torus, &glow, t(0.0, 1.05, -0.05, 0.95, 0.8, 0.95)),
+                            15 => {
+                                p(c, &ma.cyl, &metal, t(0.0, 0.55, 0.0, 1.05, 0.5, 1.08));
+                                p(c, &ma.cube, &band, t(0.95, 0.72, 0.0, 1.0, 0.1, 0.16));
+                            }
+                            _ => {}
+                        }
+                        match l.face {
+                            1 => {
+                                for s in [-1.0f32, 1.0] {
+                                    p(c, &ma.sphere, &shade, t(s * 0.17, 0.05, 0.42, 0.32, 0.24, 0.1));
+                                    p(c, &ma.cube, &shade, t(s * 0.43, 0.08, 0.2, 0.03, 0.05, 0.55));
+                                }
+                                p(c, &ma.cube, &shade, t(0.0, 0.09, 0.48, 0.2, 0.05, 0.05));
+                            }
+                            2 => {
+                                p(c, &ma.sphere, &shade, t(0.16, 0.05, 0.39, 0.28, 0.26, 0.12));
+                                p(c, &torus, &band, t(0.0, 0.1, 0.0, 0.97, 0.3, 1.03).with_rotation(Quat::from_rotation_z(0.25)));
+                            }
+                            3 => {
+                                p(c, &torus, &gold, t(0.17, 0.05, 0.44, 0.32, 0.32, 0.32).with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)));
+                                p(c, &ma.cyl, &gold, t(0.33, -0.22, 0.45, 0.02, 0.45, 0.02));
+                            }
+                            4 => {
+                                let (r, b) = (m(&mut mats, Color::srgb(0.9, 0.05, 0.05), 0.2), m(&mut mats, Color::srgb(0.05, 0.3, 0.95), 0.2));
+                                for (s, lens) in [(-1.0f32, &r), (1.0, &b)] {
+                                    p(c, &ma.cube, &white, t(s * 0.22, 0.06, 0.47, 0.42, 0.3, 0.05));
+                                    p(c, &ma.cube, lens, t(s * 0.22, 0.06, 0.49, 0.32, 0.2, 0.05));
+                                    p(c, &ma.cube, &white, t(s * 0.44, 0.1, 0.2, 0.03, 0.06, 0.55));
+                                }
+                            }
+                            5 => p(c, &ma.sphere, &red, t(0.0, -0.06, 0.56, 0.3, 0.3, 0.3)),
+                            6 => {
+                                let skin = m(&mut mats, l.skin_c(), 0.55);
+                                p(c, &ma.sphere, &skin, t(0.0, -0.08, 0.68, 0.26, 0.28, 0.85));
+                            }
+                            7 => {
+                                p(c, &ma.cube, &red, t(0.0, 0.06, 0.4, 0.88, 0.36, 0.2));
+                                p(c, &ma.sphere, &gold, t(0.0, 0.06, 0.49, 0.78, 0.28, 0.14));
+                                p(c, &torus, &band, t(0.0, 0.06, 0.0, 0.98, 0.8, 1.02));
+                            }
                             _ => {}
                         }
                         match l.stache {
+                            5 => {
+                                for s in [-1.0f32, 1.0] {
+                                    p(c, &ma.sphere, &hair, t(s * 0.38, -0.18, 0.16, 0.2, 0.6, 0.42));
+                                }
+                            }
+                            6 => p(c, &ma.cone, &hair, t(0.0, -0.5, 0.36, 0.26, 0.4, 0.2).with_rotation(Quat::from_rotation_x(std::f32::consts::PI))),
+                            7 => {
+                                p(c, &ma.sphere, &hair, t(0.0, -0.21, 0.44, 0.5, 0.15, 0.16));
+                                p(c, &ma.sphere, &hair, t(0.0, -0.45, 0.28, 0.8, 0.6, 0.5));
+                                p(c, &ma.cone, &hair, t(0.0, -1.2, 0.42, 0.7, 1.5, 0.35).with_rotation(Quat::from_rotation_x(std::f32::consts::PI)));
+                            }
+
                             1 => {
                                 p(c, &ma.sphere, &hair, t(0.0, -0.18, 0.46, 0.34, 0.09, 0.12));
                                 for s in [-1.0f32, 1.0] {
@@ -1000,21 +1170,35 @@ fn dress_rider(
                 commands.entity(e).insert(Dressed).with_children(|c| {
                     c.spawn((a, Visibility::default(), InHand { root: bone.root, scene: bone.scene })).with_children(|c| {
                         // +Z is down the barrel
-                        c.spawn((Transform::default(), Visibility::Hidden, Held(0))).with_children(|c| {
-                            p(c, &ma.cyl, &metal, t(0.0, 0.16, 0.55, 0.13, 1.0, 0.13).with_rotation(along));
-                            p(c, &ma.cyl, &brass, t(0.0, 0.16, 1.02, 0.17, 0.08, 0.17).with_rotation(along));
-                            p(c, &ma.cube, &wood, t(0.0, 0.08, 0.3, 0.14, 0.12, 0.7));
-                            p(c, &ma.cube, &wood, t(0.0, -0.08, -0.06, 0.14, 0.42, 0.18).with_rotation(Quat::from_rotation_x(0.35)));
-                            p(c, &ma.cube, &metal, t(0.0, 0.28, 0.02, 0.05, 0.14, 0.12));
-                        });
-                        c.spawn((Transform::default(), Visibility::Hidden, Held(1))).with_children(|c| {
-                            for x in [-0.08f32, 0.08] {
-                                p(c, &ma.cyl, &metal, t(x, 0.16, 0.85, 0.15, 1.6, 0.15).with_rotation(along));
+                        c.spawn((Transform::from_scale(Vec3::splat(1.35)), Visibility::Hidden, Held(0))).with_children(|c| {
+                            // a revolver the size of a dog
+                            p(c, &ma.cyl, &metal, t(0.0, 0.46, 1.7, 0.36, 2.3, 0.36).with_rotation(along));
+                            p(c, &ma.cyl, &band, t(0.0, 0.46, 2.83, 0.24, 0.08, 0.24).with_rotation(along));
+                            p(c, &ma.cyl, &brass, t(0.0, 0.46, 2.72, 0.46, 0.2, 0.46).with_rotation(along));
+                            p(c, &ma.cube, &metal, t(0.0, 0.2, 1.4, 0.16, 0.16, 1.6));
+                            p(c, &ma.cube, &brass, t(0.0, 0.72, 2.68, 0.07, 0.2, 0.2));
+                            p(c, &ma.cyl, &steel, t(0.0, 0.42, 0.42, 0.66, 0.66, 0.66).with_rotation(along));
+                            for k in 0..6 {
+                                let q = k as f32 * 1.047;
+                                p(c, &ma.cyl, &brass, t(q.cos() * 0.21, 0.42 + q.sin() * 0.21, 0.42, 0.17, 0.72, 0.17).with_rotation(along));
                             }
-                            p(c, &ma.cube, &wood, t(0.0, 0.05, 0.55, 0.24, 0.12, 0.6));
-                            p(c, &ma.cube, &wood, t(0.0, -0.06, -0.35, 0.16, 0.26, 0.8).with_rotation(Quat::from_rotation_x(-0.2)));
+                            p(c, &ma.cube, &metal, t(0.0, 0.4, -0.08, 0.26, 0.6, 0.34));
+                            p(c, &ma.cube, &metal, t(0.0, 0.8, -0.2, 0.1, 0.34, 0.16).with_rotation(Quat::from_rotation_x(-0.5)));
+                            p(c, &ma.cube, &wood, t(0.0, -0.12, -0.1, 0.18, 0.66, 0.26).with_rotation(Quat::from_rotation_x(0.35)));
                         });
-                        c.spawn((Transform::default(), Visibility::Hidden, Held(2))).with_children(|c| {
+                        c.spawn((Transform::from_scale(Vec3::splat(1.35)), Visibility::Hidden, Held(1))).with_children(|c| {
+                            // two drainpipes and a plank
+                            for x in [-0.2f32, 0.2] {
+                                p(c, &ma.cyl, &metal, t(x, 0.44, 1.9, 0.38, 3.2, 0.38).with_rotation(along));
+                                p(c, &ma.cyl, &brass, t(x, 0.44, 3.45, 0.48, 0.18, 0.48).with_rotation(along));
+                                p(c, &ma.cyl, &band, t(x, 0.44, 3.56, 0.28, 0.06, 0.28).with_rotation(along));
+                                p(c, &ma.cube, &metal, t(x * 0.6, 0.72, 0.2, 0.1, 0.3, 0.16).with_rotation(Quat::from_rotation_x(-0.5)));
+                            }
+                            p(c, &ma.cube, &wood, t(0.0, 0.16, 1.5, 0.56, 0.26, 1.3));
+                            p(c, &ma.cube, &metal, t(0.0, 0.36, 0.2, 0.6, 0.5, 0.5));
+                            p(c, &ma.cube, &wood, t(0.0, -0.02, -0.45, 0.22, 0.4, 1.1).with_rotation(Quat::from_rotation_x(-0.25)));
+                        });
+                        c.spawn((Transform::from_scale(Vec3::new(1.5, 1.5, 1.5)), Visibility::Hidden, Held(2))).with_children(|c| {
                             for k in 0..6 {
                                 let z = 0.3 + 0.3 * k as f32;
                                 let bend = 0.02 * (k * k) as f32;
@@ -1023,7 +1207,7 @@ fn dress_rider(
                             p(c, &ma.cyl, &brass, t(0.0, 0.05, 0.12, 0.34, 0.05, 0.34).with_rotation(along));
                             p(c, &ma.cyl, &wood, t(0.0, 0.0, -0.06, 0.1, 0.36, 0.1).with_rotation(along));
                         });
-                        c.spawn((Transform::default(), Visibility::Hidden, Held(3))).with_children(|c| {
+                        c.spawn((Transform::from_scale(Vec3::splat(2.0)), Visibility::Hidden, Held(3))).with_children(|c| {
                             for (x, y) in [(-0.08f32, 0.0f32), (0.08, 0.0), (0.0, 0.14)] {
                                 p(c, &ma.cyl, &red, t(x, y, 0.1, 0.16, 0.7, 0.16).with_rotation(along));
                             }
@@ -1031,20 +1215,22 @@ fn dress_rider(
                             p(c, &ma.cyl, &band, t(0.0, 0.06, 0.55, 0.03, 0.25, 0.03).with_rotation(along));
                             p(c, &ma.sphere, &hot, t(0.0, 0.06, 0.68, 0.1, 0.1, 0.1));
                         });
-                        c.spawn((Transform::default(), Visibility::Hidden, Held(4))).with_children(|c| {
+                        c.spawn((Transform::from_scale(Vec3::splat(2.0)), Visibility::Hidden, Held(4))).with_children(|c| {
                             p(c, &ma.cyl, &metal, t(0.0, 0.05, 0.1, 0.28, 0.5, 0.28).with_rotation(along));
                             p(c, &ma.cyl, &steel, t(0.0, 0.05, 0.1, 0.3, 0.1, 0.3).with_rotation(along));
                             p(c, &ma.cyl, &brass, t(0.0, 0.05, 0.4, 0.14, 0.14, 0.14).with_rotation(along));
                             p(c, &torus, &steel, t(0.14, 0.12, 0.42, 0.2, 0.2, 0.2));
                         });
-                        c.spawn((t(0.0, 0.16, 1.15, 1.0, 1.0, 1.0), Visibility::Hidden, Held(FLASH))).with_children(|c| {
+                        for (w, z) in [(0u8, 3.9f32), (1, 4.9)] {
+                            c.spawn((t(0.0, 0.6, z, 2.6, 2.6, 2.6), Visibility::Hidden, Held(FLASH + w))).with_children(|c| {
                             p(c, &ma.sphere, &hot, t(0.0, 0.0, 0.1, 0.45, 0.45, 0.45));
                             p(c, &ma.cone, &hot, t(0.0, 0.0, 0.6, 0.5, 1.2, 0.5).with_rotation(along));
                             for k in 0..5 {
                                 let r = Quat::from_rotation_z(k as f32 * 1.257);
                                 p(c, &ma.cone, &hot, Transform::from_translation(r * Vec3::Y * 0.4 + Vec3::Z * 0.2).with_rotation(r).with_scale(Vec3::new(0.16, 0.8, 0.16)));
                             }
-                        });
+                            });
+                        }
                     });
                 });
             }
@@ -1258,6 +1444,9 @@ fn pose_rider(
         let Some(base) = b.base else { continue };
         if let Ok(mut tr) = tfs.get_mut(e) {
             tr.rotation = base;
+            if b.kind == BoneKind::Head {
+                tr.scale = Vec3::splat(b.head);
+            }
         }
         order.push((
             match b.kind {
@@ -1364,7 +1553,7 @@ fn pose_rider(
             let Ok((h, mut vis)) = held.get_mut(*k) else { continue };
             let gone = a.weapon >= 3 && (a.reload > 0.1 || a.shoot > 0.0 && a.shoot < 0.72);
             let show = match h.0 {
-                FLASH => a.weapon < 2 && a.shoot > 0.82,
+                w if w >= FLASH => a.weapon == w - FLASH && a.shoot > 0.82,
                 w => w == a.weapon && !gone,
             };
             vis.set_if_neq(if show { Visibility::Inherited } else { Visibility::Hidden });

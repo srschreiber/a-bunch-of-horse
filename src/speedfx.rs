@@ -256,7 +256,7 @@ fn boom(
                 bevy::light::NotShadowCaster,
                 DespawnOnExit(GameState::Race),
             ));
-            sfx.0.push((Sfx::Boom, p.pos));
+            sfx.1.push((Sfx::Boom, p.pos));
             shake.add(p.slot, 1.1);
         }
     }

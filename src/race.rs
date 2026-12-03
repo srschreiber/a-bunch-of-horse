@@ -160,7 +160,7 @@ impl Item {
             Item::MuleCurse => "MULE CURSE",
             Item::Ram => "BATTERING RAM",
             Item::Pegasus => "PEGASUS WINGS",
-            Item::Firecracker => "M-80 FIRECRACKER",
+            Item::Firecracker => "FIRECRACKERS",
             Item::Ufo => "UFO (COW DELIVERY)",
             Item::WhoopieCushion => "WHOOPIE CUSHION",
         }
@@ -706,6 +706,8 @@ pub struct FxAssets {
     pub(crate) fire: Handle<StandardMaterial>,
     pub(crate) smoke: Handle<StandardMaterial>,
     pub(crate) spark2: Handle<StandardMaterial>,
+    /// White-hot flash.
+    pub(crate) hot: Handle<StandardMaterial>,
     pub(crate) poop: Handle<StandardMaterial>,
     pub(crate) fly: Handle<StandardMaterial>,
     pub(crate) clods: Vec<Handle<StandardMaterial>>,
@@ -744,6 +746,7 @@ fn init_fx(mut commands: Commands, mut mats: ResMut<Assets<StandardMaterial>>) {
         smoke: mats.add(unlit(Color::srgba(0.85, 0.85, 0.85, 0.6))),
         poop: mats.add(StandardMaterial { base_color: Color::srgb(0.36, 0.22, 0.1), perceptual_roughness: 0.3, ..default() }),
         fly: mats.add(StandardMaterial { base_color: Color::srgb(0.02, 0.02, 0.02), unlit: true, ..default() }),
+        hot: mats.add(StandardMaterial { base_color: Color::srgb(1.0, 0.95, 0.8), emissive: LinearRgba::rgb(30.0, 24.0, 12.0), unlit: true, ..default() }),
         spark2: mats.add(StandardMaterial {
             base_color: Color::srgb(0.3, 0.6, 1.0),
             emissive: LinearRgba::rgb(1.0, 4.0, 12.0),
@@ -784,6 +787,7 @@ fn soft_fx(fx: Res<FxAssets>, mut soft: ResMut<crate::gfx::Soft>, mut mats: ResM
     add(&fx.cloud2, 0.68, 0.7, 0.2, 0.7, 0.0);
     add(&fx.stink, 0.7, 0.9, 0.2, 0.8, 0.0);
     add(&fx.fire, 1.0, 0.5, 0.1, 1.0, 2.2);
+    add(&fx.hot, 1.0, 0.93, 0.7, 1.0, 5.0);
 }
 
 fn pick<'a>(xs: &[&'a str]) -> &'a str {
@@ -2115,14 +2119,14 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                 }
             }
         }
-        c.buffalo = h.buffalo_cd <= 0.0 && (local_auto && std::env::var("HORSE_FORM").is_ok() || rng.gen::<f32>() < dt * if race.deathmatch { 0.3 } else { 0.03 });
+        c.buffalo = h.buffalo_cd <= 0.0 && (local_auto && std::env::var("HORSE_FORM").is_ok() || rng.gen::<f32>() < dt * if race.deathmatch { 0.3 } else { 0.016 });
         // AI holds fire for the opening seconds: the pack is bunched up and humans start at the back.
         let opening = race.time < 5.0;
         c.shoot = !opening
             && h.gun_cd <= 0.0
             // AI riders wait for the lock-on circle to close too (sharp ones don't wait for long: see lock_time)
             && (h.lock_k >= 1.0 || h.stats.weapon == 2)
-            && rng.gen::<f32>() < dt * if race.deathmatch { 4.0 } else { 0.1 }
+            && rng.gen::<f32>() < dt * if race.deathmatch { 4.0 } else { 0.045 }
             && others.iter().any(|(p, down)| {
                 let d = *p - h.pos;
                 let (lo, hi, cone) = match h.stats.weapon {
@@ -2135,7 +2139,7 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         c.kick = !opening
             && h.stats.kick_recharge > 0.0
             && h.kick_cd <= 0.0
-            && rng.gen::<f32>() < dt * if race.deathmatch { 3.0 } else { 0.13 }
+            && rng.gen::<f32>() < dt * if race.deathmatch { 3.0 } else { 0.06 }
             && progs.iter().any(|&o| {
                 let g = h.progress - o;
                 g > 1.0 && g < 9.0
@@ -2605,7 +2609,9 @@ fn horse_physics(
                     h.speed += st.accel * PACE * if boosting { 3.0 } else { 1.0 } * hill * dt;
                     h.speed = h.speed.min(target);
                 } else {
-                    h.speed = (h.speed - if slowed { 40.0 } else { 14.0 } * dt).max(target);
+                    // leftover boost speed lasts longer in a well-handled drift
+                    let keep = if h.drifting { 1.0 - 0.3 - 0.5 * ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0) } else { 1.0 };
+                    h.speed = (h.speed - if slowed { 40.0 } else { 14.0 * keep } * dt).max(target);
                 }
             } else if throttle < 0.0 {
                 h.speed = (h.speed - BRAKE_DECEL * dt).max(-6.0);
@@ -2653,7 +2659,8 @@ fn horse_physics(
             let dq = ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0);
             let steer = if h.drifting {
                 h.drift_t += dt * st.drift_charge.max(0.5);
-                h.speed -= (3.0 + 6.0 * (1.0 - dq)) * dt;
+                // good handling carries its speed through the slide
+                h.speed -= (0.5 + 6.0 * (1.0 - dq).powf(1.5)) * dt;
                 // Steer into the drift to pivot hard (tight hairpins); counter-steer to widen it.
                 turn *= 0.95 + 1.0 * dq;
                 (h.drift_dir * (0.18 + 0.35 * dq) + ctl.steer * (0.6 + 0.3 * dq)).clamp(-1.5, 1.5)
@@ -3411,7 +3418,7 @@ fn guns(
         let f = fwd(h.heading);
         let side = Vec2::new(-f.y, f.x);
         // Gun is in the rider's right hand.
-        let muzzle2 = h.pos + f * 1.6 * h.stats.scale - side * 0.5 * h.stats.scale;
+        let muzzle2 = h.pos + f * 2.6 * h.stats.scale - side * 0.5 * h.stats.scale;
         let muzzle = gv3(muzzle2 + Vec2::ZERO, 3.1 * h.stats.scale + h.air());
         // Locked on (the circle closed): the shot goes where the target is. Not locked: straight down the
         // sights, with a little wobble. It can still hit, if you're lined up.
@@ -3660,10 +3667,10 @@ fn flies_and_poop(
         };
         match kind {
             3 => {
-                poop_blast_fx(&mut commands, &fx, &ma, p2);
+                crate::crackers::blast(&mut commands, &fx, &ma, gv3(p2, 1.0), 1.0);
                 debris_burst(&mut commands, &fx, &ma, gv3(p2, 1.0), 26, 16.0);
             }
-            4 => debris_burst(&mut commands, &fx, &ma, gv3(p2, 1.5), 18, 12.0),
+            4 => crate::crackers::blast(&mut commands, &fx, &ma, gv3(p2, 1.0), 0.6),
             _ => {
                 poop_blast_fx(&mut commands, &fx, &ma, p2);
                 spawn_cloud(&mut commands, &fx, &ma, pp.owner, p2, 5.0, 3.0, 1.6);
@@ -4222,7 +4229,10 @@ fn camera_follow(
     race: Res<RaceState>,
 ) {
     let dt = time.delta_secs().min(0.05);
-    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let Some(me) = horses.iter().find(|h| h.is_player) else { return };
+    // knocked out: after a moment to take it in, watch whoever's winning
+    let out = me.eliminated.is_some_and(|t| race.time - t > 3.5);
+    let h = if out { horses.iter().filter(|h| h.eliminated.is_none() && h.finished.is_none()).min_by_key(|h| h.place).unwrap_or(me) } else { me };
     let Ok((mut tr, mut proj)) = cam.single_mut() else { return };
     // mouse look: yaw (around the horse), pitch (higher / lower), idle time
     let grabbed = cursor.single().is_ok_and(|c| c.grab_mode != bevy::window::CursorGrabMode::None);
@@ -4522,7 +4532,8 @@ pub struct Snapshot {
     pub horses: Vec<HorseSnap>,
     pub traps: Vec<(u32, [f32; 2])>,
     pub bullets: Vec<(u32, [f32; 3], [f32; 3])>,
-    pub poops: Vec<(u32, [f32; 3], [f32; 3])>,
+    /// The last number: what was thrown (0 = poop, 3 = dynamite, 4 = flashbang).
+    pub poops: Vec<(u32, [f32; 3], [f32; 3], u8)>,
     /// Bitmask (by pickup index) of eaten pickups.
     pub eaten: Vec<u8>,
     /// Bitmask (by hurdle index) of knocked-over hurdle sections.
@@ -4538,6 +4549,8 @@ pub struct Snapshot {
     /// UFO cow deliveries: (id, saucer position, cow position if dropped, seconds since the cow landed).
     #[serde(default)]
     pub ufos: Vec<(u32, [f32; 3], Option<[f32; 3]>, f32)>,
+    /// Sounds from the last moment, numbered.
+    pub sounds: Vec<(u32, Sfx, [f32; 2])>,
 }
 
 fn item_code(i: Option<Item>) -> u8 {
@@ -4764,7 +4777,7 @@ pub fn host_snapshot(
     horses: Query<&Horse>,
     traps: Query<&Trap>,
     bullets: Query<&Bullet>,
-    poops: Query<&Poop>,
+    poops: Query<(&Poop, Option<&Thrown>)>,
     pickups: Query<&Pickup>,
     hurdles: Query<&Hurdle>,
     cows: Query<&RoadCow>,
@@ -4772,6 +4785,7 @@ pub fn host_snapshot(
     mut timer: Local<f32>,
     item_ents: Query<&crate::items::ItemEnt>,
     ufos: Query<&crate::items::UfoStrike>,
+    sfx: Res<SfxQueue>,
 ) {
     if !net.is_host() {
         return;
@@ -4797,7 +4811,7 @@ pub fn host_snapshot(
         horses: hs.into_iter().map(|x| x.1).collect(),
         traps: traps.iter().map(|t| (t.id, t.pos.to_array())).collect(),
         bullets: bullets.iter().map(|b| (b.id, b.pos.to_array(), b.vel.to_array())).collect(),
-        poops: poops.iter().map(|p| (p.id, p.pos.to_array(), p.vel.to_array())).collect(),
+        poops: poops.iter().map(|(p, k)| (p.id, p.pos.to_array(), p.vel.to_array(), k.map_or(0, |k| k.0))).collect(),
         eaten,
         hurdles_down: {
             let n = hurdles.iter().map(|h| h.index + 1).max().unwrap_or(0);
@@ -4812,6 +4826,7 @@ pub fn host_snapshot(
         items: item_ents.iter().map(|i| i.snap()).collect(),
         elim_t: race.elim_t,
         ufos: ufos.iter().map(|u| u.snap()).collect(),
+        sounds: sfx.to_send(),
     });
     shake.2 = [0.0; 8];
 }
@@ -4877,7 +4892,7 @@ pub fn client_apply_snapshot(
     mut horses: Query<(Entity, &mut Horse)>,
     traps: Query<(Entity, &Trap)>,
     mut bullets: Query<(Entity, &mut Bullet, &mut Transform), Without<Poop>>,
-    mut poops: Query<(Entity, &mut Poop, &mut Transform), Without<Bullet>>,
+    mut poops: Query<(Entity, &mut Poop, &mut Transform, Option<&Thrown>), Without<Bullet>>,
     mut pickups: Query<(&mut Pickup, &mut Visibility)>,
     mut hurdles: Query<&mut Hurdle>,
     mut cows: Query<(&mut RoadCow, &mut HorseAnim), Without<Horse>>,
@@ -4899,6 +4914,9 @@ pub fn client_apply_snapshot(
         // keep the track index current (camera, AI autoplay and audio use it)
         let i = track.nearest(h.pos, h.idx);
         h.idx = i;
+        if let Some(br) = h.on.and_then(|b| track.branches.get(b)) {
+            h.bidx = br.nearest(h.pos, h.bidx);
+        }
     }
     for (_, mut b, mut tr) in &mut bullets {
         let v = b.vel;
@@ -4906,7 +4924,7 @@ pub fn client_apply_snapshot(
         tr.translation = b.pos;
     }
     let t = time.elapsed_secs();
-    for (_, mut p, mut tr) in &mut poops {
+    for (_, mut p, mut tr, _) in &mut poops {
         p.vel.y -= 32.0 * dt;
         let v = p.vel;
         p.pos += v * dt;
@@ -4922,6 +4940,7 @@ pub fn client_apply_snapshot(
     shake.0 += snap.shake[(net.local_slot() as usize).min(7)];
     net.item_snap = Some(snap.items.clone());
     net.ufo_snap = Some(snap.ufos.clone());
+    sfx.receive(&snap.sounds);
     let mut by_idx: Vec<Entity> = vec![Entity::PLACEHOLDER; snap.horses.len()];
     for (e, mut h) in &mut horses {
         let Some(s) = snap.horses.get(h.roster_idx) else { continue };
@@ -4948,7 +4967,6 @@ pub fn client_apply_snapshot(
     for (e, tr) in &traps {
         if !snap.traps.iter().any(|(id, _)| *id == tr.id) {
             commands.entity(e).despawn();
-            sfx.0.push((Sfx::Snap, tr.pos));
             debris_burst(&mut commands, &fx, &ma, gv3(tr.pos, 0.5), 6, 6.0);
         }
     }
@@ -4976,24 +4994,29 @@ pub fn client_apply_snapshot(
         }
     }
     // poops
-    for (e, mut pp, _) in &mut poops {
+    for (e, mut pp, _, thrown) in &mut poops {
         match snap.poops.iter().find(|x| x.0 == pp.id) {
-            Some((_, p, v)) => {
+            Some((_, p, v, _)) => {
                 pp.pos = Vec3::from_array(*p);
                 pp.vel = Vec3::from_array(*v);
             }
             None => {
                 let p2 = Vec2::new(pp.pos.x, pp.pos.z);
                 commands.entity(e).despawn();
-                sfx.0.push((Sfx::Boom, p2));
-                poop_blast_fx(&mut commands, &fx, &ma, p2);
-                spawn_cloud(&mut commands, &fx, &ma, owner, p2, 5.0, 3.0, 0.0);
+                match thrown.map_or(0, |k| k.0) {
+                    3 => crate::crackers::blast(&mut commands, &fx, &ma, gv3(p2, 1.0), 1.0),
+                    4 => crate::crackers::blast(&mut commands, &fx, &ma, gv3(p2, 1.0), 0.6),
+                    _ => {
+                        poop_blast_fx(&mut commands, &fx, &ma, p2);
+                        spawn_cloud(&mut commands, &fx, &ma, owner, p2, 5.0, 3.0, 0.0);
+                    }
+                }
             }
         }
     }
-    for (id, p, v) in &snap.poops {
-        if !poops.iter().any(|(_, pp, _)| pp.id == *id) {
-            spawn_poop(&mut commands, &fx, &ma, *id, owner, Vec3::from_array(*p), Vec3::from_array(*v), None, 0);
+    for (id, p, v, kind) in &snap.poops {
+        if !poops.iter().any(|(_, pp, ..)| pp.id == *id) {
+            spawn_poop(&mut commands, &fx, &ma, *id, owner, Vec3::from_array(*p), Vec3::from_array(*v), None, *kind);
         }
     }
     // pickups
@@ -5007,7 +5030,6 @@ pub fn client_apply_snapshot(
         if down && !hd.down {
             hd.down = true;
             debris_burst(&mut commands, &fx, &ma, gv3(hd.pos, 0.8), 8, 7.0);
-            sfx.0.push((Sfx::Snap, hd.pos));
         }
     }
     for (mut cow, mut anim) in &mut cows {
@@ -5061,7 +5083,7 @@ fn hurdle_hits(
             h.trap_t = h.trap_t.max(0.45 * ow);
             debris_burst(&mut commands, &fx, &ma, gv3(hd.pos, 0.8), 10, 8.0);
             sfx.0.push((Sfx::Snap, hd.pos));
-            if h.is_player {
+            if h.human {
                 sfx.0.push((Sfx::Bunch, hd.pos));
             }
             if h.human {
@@ -5125,7 +5147,7 @@ fn cow_hits(
             h.trap_t = h.trap_t.max(0.6 * ow);
             debris_burst(&mut commands, &fx, &ma, gv3(cow.pos, 1.2), 14, 9.0);
             sfx.0.push((Sfx::Boom, cow.pos));
-            if h.is_player {
+            if h.human {
                 sfx.0.push((Sfx::Bunch, cow.pos));
             }
             if h.human {

@@ -80,7 +80,7 @@ pub struct Shout {
     pub taunt: Option<u8>,
 }
 
-const VERSION: u32 = 15;
+const VERSION: u32 = 17;
 
 #[derive(Resource, Default)]
 pub struct Net {

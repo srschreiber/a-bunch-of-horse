@@ -592,7 +592,7 @@ fn setup_breed_select(mut commands: Commands, fonts: Res<MenuFonts>) {
                     BreedButton(i),
                 ))
                 .with_children(|c| {
-                    c.spawn(ft(&f.display, b.info().name.to_uppercase(), 23.0, Color::WHITE));
+                    c.spawn(ft(&f.display, b.info().name.to_uppercase(), 23.0 * (10.0 / b.info().name.len() as f32).min(1.0), Color::WHITE));
                 });
             }
         });
@@ -1490,6 +1490,11 @@ fn rider_input(
         if *demo_t > 2.0 {
             *demo_t = 0.0;
             run.look = RiderLook::random(&mut rand::thread_rng());
+            // ("all": one of everything, in turn)
+            if std::env::var("HORSE_RIDER_DEMO").as_deref() == Ok("all") {
+                let n = (time.elapsed_secs() / 2.0) as u8;
+                run.look = RiderLook { hat: 5 + n % 11, face: n % 8, back: n % 7, head: [0, 0, 1, 2, 3][n as usize % 5], stache: n % 8, ..run.look }.sanitized();
+            }
             sel.dirty = true;
         }
         return;
