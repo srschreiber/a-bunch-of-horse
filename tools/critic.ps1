@@ -3,7 +3,7 @@
 #   powershell -ExecutionPolicy Bypass -File tools\critic.ps1 -Minutes 6 -Scale 4 -Out C:\temp\critic1
 #
 # Reads the [horse] log lines the game prints under HORSE_AUTOPLAY:
-#   RESULT (one per horse per race), rear start, hurdle knocked, cow hit, wall hit, item used.
+#   RESULT (one per horse per race), launch, hurdle knocked, cow hit, wall hit, item used.
 # "roster" is the AI's skill rank (0 = weakest rival, 4 = strongest; the player is the last index).
 
 param(
@@ -76,8 +76,8 @@ $pw = $res | Group-Object Race | ForEach-Object { $_.Group | Sort-Object Combat 
 $count = { param($pat) @($lines | Where-Object { $_ -match $pat }).Count }
 "hurdles knocked: {0:N1}   cows hit: {1:N1}   wall hits: {2:N1}   wall wipeouts: {3:N1}" -f ((& $count 'hurdle knocked') / $nRaces), ((& $count 'cow hit:') / $nRaces), ((& $count 'wall hit:') / $nRaces), ((& $count 'wipeout=true') / $nRaces)
 
-"`n-- Rearing start --"
-$lines | Where-Object { $_ -match 'rear start' } | ForEach-Object { if ($_ -match ': off=([-\d.]+) (.*)$') { $matches[2].Split('.')[0].Split('!')[0] } } | Group-Object | ForEach-Object { "{0,-22} {1}" -f $_.Name, $_.Count }
+"`n-- Launch --"
+$lines | Where-Object { $_ -match '\] launch ' } | ForEach-Object { if ($_ -match ': rev=([\d.]+) (.*)$') { $matches[2].Split('.')[0].Split('!')[0] } } | Group-Object | ForEach-Object { "{0,-22} {1}" -f $_.Name, $_.Count }
 
 "`n-- Items: what gets used, and by whom (place when used) --"
 $items = foreach ($l in $lines) { if ($l -match 'item used: .* (\w+) place=(\d+)') { [pscustomobject]@{ Item = $matches[1]; Place = [int]$matches[2] } } }

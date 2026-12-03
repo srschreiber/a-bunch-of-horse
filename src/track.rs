@@ -36,6 +36,12 @@ pub struct Track {
     pub branches: Vec<Branch>,
     /// Big-air ski jump on a long straight: (start s, length). Boosters up the ramp, a long flight off the lip.
     pub ramp: Option<(f32, f32)>,
+    /// The boosters before it: how long the run-up is. And how far you can fly off the lip before the road bends away.
+    pub run: f32,
+    pub flight: f32,
+    /// Where the road goes through the rock: (from, to).
+    pub tunnel: Option<(f32, f32)>,
+    pub crossings: Vec<crate::rail::Crossing>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -461,7 +467,7 @@ impl Track {
         let elev = if m.arena { vec![0.0; n] } else { elev };
         let hw = if m.chariot { hw.iter().map(|w| w + 3.0).collect() } else { hw };
         let plain = m.arena || m.chariot;
-        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None };
+        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None, run: 0.0, flight: 0.0, tunnel: None, crossings: vec![] };
         if !plain {
             track.build_branches();
         }
@@ -469,6 +475,9 @@ impl Track {
         track.lift_sky_roads();
         if !plain {
             track.place_ramp();
+        }
+        if !m.arena && !m.cloud {
+            crate::rail::place(&mut track);
         }
         track
     }
@@ -695,7 +704,7 @@ impl Track {
         let mut best: Option<(f32, f32)> = None;
         let mut s = 260.0;
         while s + len + landing < self.len - 200.0 {
-            let busy = self.branches.iter().any(|b| s < b.s_b + 60.0 && s + len + landing > b.s_a - 60.0);
+            let busy = self.branches.iter().any(|b| [b.s_a, b.s_b].iter().any(|m| s < m + 60.0 && s + len + landing > m - 60.0));
             if !busy {
                 let i0 = self.cum.partition_point(|&c| c <= s).min(n - 1);
                 let i1 = self.cum.partition_point(|&c| c <= s + len + landing).min(n - 1);
@@ -703,18 +712,40 @@ impl Track {
                 for k in i0..i1 {
                     turn += wrap_angle(heading_of(self.tan[k + 1]) - heading_of(self.tan[k])).abs();
                 }
-                if best.map_or(true, |(t, _)| turn < t) {
-                    best = Some((turn, s));
+                // (a long clear run-up is worth a bit of a bend)
+                let score = if turn < 0.9 { turn - self.clear_run(s, -1.0, 320.0) / 250.0 } else { 9.0 + turn };
+                if best.map_or(true, |(t, _)| score < t) {
+                    best = Some((score, s));
                 }
             }
             s += 20.0;
         }
-        if let Some((turn, s0)) = best {
-            if turn < 0.6 {
+        if let Some((score, s0)) = best {
+            if std::env::var("HORSE_AUTOPLAY").is_ok() {
+                println!("[horse] best ramp spot: {s0:.0} score {score:.2}");
+            }
+            if score < 9.0 {
                 self.ramp = Some((s0, len));
-                println!("[horse] ramp at {:.0} m (turning {:.2} rad over the run)", s0, turn);
+                self.run = self.clear_run(s0, -1.0, 320.0);
+                self.flight = self.clear_run(s0 + len, 1.0, 440.0).max(260.0) - 30.0;
+                println!("[horse] ramp at {:.0} m, boosters for {:.0} m, room to fly {:.0} m", s0, self.run, self.flight);
             }
         }
+    }
+
+    /// How far the road goes on from here (dir 1 = ahead, -1 = back) without bending much or meeting a shortcut.
+    fn clear_run(&self, s: f32, dir: f32, most: f32) -> f32 {
+        let h0 = heading_of(self.point_at(s).1);
+        let mut d = 0.0;
+        while d < most {
+            let q = s + dir * (d + 10.0);
+            let bent = wrap_angle(heading_of(self.point_at(q).1) - h0).abs();
+            if q < 200.0 || q > self.len - 120.0 || bent > 0.85 || self.branches.iter().any(|b| (q - b.s_a).abs() < 50.0 || (q - b.s_b).abs() < 50.0) {
+                break;
+            }
+            d += 10.0;
+        }
+        d
     }
 
     /// Height of the ramp's surface above the track at distance s (0 off the ramp): a ski-jump curve.
@@ -726,6 +757,18 @@ impl Track {
             }
             _ => 0.0,
         }
+    }
+
+    /// How far off the dirt you can go here: all over the grass, except that a tunnel has walls.
+    pub fn runoff(&self, s: f32) -> f32 {
+        let Some((a, b)) = self.tunnel else { return RUNOFF };
+        let out = (a - s).max(s - b).max(0.0);
+        1.0 + (RUNOFF - 1.0) * (out / 70.0).min(1.0)
+    }
+
+    /// Would something solid here be in the way of a train?
+    pub fn on_rails(&self, q: Vec2, room: f32) -> bool {
+        self.crossings.iter().any(|c| c.near(q, room))
     }
 
     /// Where the trampoline sits for a sky road: on the dirt, near its edge, just before the take-off.
@@ -1295,7 +1338,7 @@ pub fn spawn_track(
         let i = track.nearest_global(p);
         let d = track.pts[i].distance(p);
         // nothing solid in the run-off grass (no fences now: you can ride out there)
-        if track.dist(p) < HALF_WIDTH + RUNOFF + 3.0 {
+        if track.dist(p) < HALF_WIDTH + RUNOFF + 3.0 || track.on_rails(p, 4.0) {
             continue;
         }
         let forest = wfbm(p.x / 90.0, p.y / 90.0, 55, 3);
@@ -1384,7 +1427,7 @@ pub fn spawn_track(
         let w = track.hw_s(s);
         let lat = rng.gen_range(w + 3.0..w + 60.0);
         let q = p + normal(t) * lat * side;
-        if track.dist(q) < HALF_WIDTH + 2.5 {
+        if track.dist(q) < HALF_WIDTH + 2.5 || track.on_rails(q, 2.0) {
             continue;
         }
         let y = track.height_at(q, lat);
@@ -1681,7 +1724,7 @@ fn pine_mesh(seed: u64) -> Mesh {
 }
 
 /// Boulder: subdivided icosphere pushed around by noise, smooth-shaded.
-fn rock_mesh(seed: u32) -> Mesh {
+pub(crate) fn rock_mesh(seed: u32) -> Mesh {
     let mut m = Sphere::new(0.5).mesh().ico(3).unwrap();
     if let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = m.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
         for v in p.iter_mut() {
@@ -1710,7 +1753,7 @@ fn wnoise(x: f32, z: f32, seed: u32) -> f32 {
     a + (b - a) * s(fz)
 }
 
-fn wfbm(x: f32, z: f32, seed: u32, octaves: u32) -> f32 {
+pub(crate) fn wfbm(x: f32, z: f32, seed: u32, octaves: u32) -> f32 {
     let (mut sum, mut amp, mut f, mut norm) = (0.0, 1.0, 1.0, 0.0);
     for o in 0..octaves {
         sum += wnoise(x * f, z * f, seed + o) * amp;

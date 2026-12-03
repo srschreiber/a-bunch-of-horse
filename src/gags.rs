@@ -128,7 +128,7 @@ fn beast(c: &mut C, t: Transform, species: Species, speed: f32) {
         Species::Cow => Breed::Mustang,
         _ => [Breed::Thoroughbred, Breed::Mustang, Breed::Clydesdale][rng.gen_range(0..3)],
     };
-    let (coat, mane) = if species == Species::Cow { (Color::WHITE, Color::BLACK) } else { crate::model::vary_coat(breed, breed.info().coat, breed.info().mane) };
+    let (coat, mane) = if species == Species::Cow { (Color::WHITE, Color::BLACK) } else { crate::model::vary_coat(breed, breed.info().coat, breed.info().mane, rng.gen()) };
     let mut e = c.spawn((t, Visibility::default(), HorseAnim { pop: -1.0, speed, ..default() }));
     let root = e.id();
     e.with_children(|c| {

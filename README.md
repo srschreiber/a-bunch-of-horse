@@ -21,9 +21,9 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 |---|---|
 | W / S | gallop / brake (reverse) |
 | A / D | steer |
-| SPACE | jump (clear hurdles and cows) |
+| (jumping) | your horse jumps hurdles and cows by itself if it's going fast enough (60% of its top speed). Too slow and it crashes into them |
 | V | spur: speed kick. You bank 3 spur charges (the rowel icons) that refill one at a time; kick them back to back for a bigger chain boost. No harm to the horse. |
-| SHIFT during the countdown | **rearing start**: your horse rears up on its hind legs. Time it so the hooves come down right on GO for a big boost (within 0.1 s: perfect, 0.25 s: good). Too early does nothing; too late and you're still up on two legs while everyone leaves. One try per race |
+| W during the countdown | **launch**: hold it and a bar fills while your horse rears up; let go and it drops. Be in the green when the race starts and the horse slams down and leaves at 80% of its top speed. Too high and you're still on two legs while everyone goes |
 | SHIFT (hold) | carrot on a stick: your cowboy dangles a carrot off a fishing pole and the horse chases it. A big jet-style boost that burns the CARROT bar |
 | CTRL or right mouse (hold) | drift: hold through a turn, release for a boost. Three tiers like a kart racer: dirt (0.4 s), rock (1 s) and lava (1.7 s), each a bigger boost |
 | Mouse | look around: the cursor is captured in a race, the camera swings round your horse and your gun aims where you look. Let go and it drifts back behind you. ESC frees the cursor, a click grabs it again |
@@ -35,12 +35,12 @@ Build output goes to `C:/Users/sam r/.cargo/targets/horse` (see `.cargo/config.t
 | M | mute / unmute all sound |
 | F11 | toggle fullscreen / windowed (starts borderless fullscreen at native res) |
 | Q | transform into whatever you picked (free, on the title screen or in the shop): Cape Buffalo, Rhino, T-Rex, Moose or Steam Train. They all do the same thing, a bit faster and you plow anyone you touch; the difference is the look and the noise |
-| G | dance on your horse: hands on head, hips going round |
+| G | dance on your horse: hands on head, hips going round. It slows you down, but finish one (4 s) without being hit, boosting or shooting and you get a style point: +2% cash for the race each, up to +10% |
 | C | Mule Kick: up on the front feet, both hind legs out the back, and a shock wave. Hits the rival right behind you (20 s recharge; the Mule Kick skill shortens it). The announcer reminds everyone never to stand behind a horse |
 | R | back to the last bit of road you were on (shortcuts and the Sky Road included) |
 | ESC | back to the title screen (leaves an online game); on the title screen, quit |
 
-**Controller** (PlayStation names; the same buttons on any pad): R2 gallop, L2 brake, left stick steer, right stick look, X carrot boost (hold), Square drift (hold), Circle jump, Triangle shoot, L1 item, R1 spur, D-pad up buffalo, D-pad down mule kick, D-pad left catchphrase, D-pad right dance, Create reset, hold Options to leave. The on-screen prompts use the names on your controller. In menus: D-pad or stick to move, X to confirm, Circle back, Square your cowboy, Triangle host online.
+**Controller** (PlayStation names; the same buttons on any pad): R2 gallop, L2 brake, left stick steer, right stick look, X carrot boost (hold), Square drift (hold), Circle shoot, Triangle dance, L1 item, R1 spur, D-pad up buffalo, D-pad down mule kick, D-pad left catchphrase, Create reset, hold Options to leave. The on-screen prompts use the names on your controller. In menus: D-pad or stick to move, X to confirm, Circle back, Square your cowboy, Triangle host online.
 
 Menus: W/S or mouse to pick, ENTER or click to confirm. Title screen: **H** host online, **J** join online, **C** customise your cowboy, **V** change your transformation.
 
@@ -94,13 +94,17 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
 - **Bigfoot** (eliminators): he comes for whoever is last and takes about 8 s to catch them. Pass somebody and he goes after them instead.
 - **Open course, no fences:** past the dirt edge you're on grass, which cuts your top speed by about 40%. About 34 m out, an invisible limit turns you back, so nobody cuts across the infield. Chevron signs on the outside of the sharper bends show which way the track goes; run into one and you knock it flat and lose half your speed (signs by the shortcut mouths too). Shortcut trails still have edge posts.
 - **Spurs:** your cowboy wears real spurs. On every spur his heels swing out and jab, and gold sparks jingle off them. Each charge takes about 5.5 s to come back. **Gentle Spurs** speeds that up; **Silver Spurs** / **Golden Rowels** from the outfitter add charges.
-- **Hurdles:** one row of hurdles per lap spans the whole track. Jump them with SPACE. Hit one and it stays knocked over for the rest of the race, while you take damage and get slowed.
-- **Cows:** two cows graze on the racing line. Go around, or time a good jump. Hit one and it keels over for good, and you take a big hit and a big slowdown.
+- **Speed:** the carrot takes you to 1.4 times your gallop (the Carrot skill raises it). You don't need the gas for it, but you only go about half as far past your gallop without. Every carrot you pick up fills the bar: tunnels are full of them, so you can boost the whole way through. Boosters add on top of whatever boost you're using. Spurs take you to 1.2 times, but very quickly, so they're best after you've been slowed down. Speed from a boost bleeds away slowly, unless you're on the grass, dancing or hurt.
+- **The big jump:** every ordinary track has a long run of boosters into a huge ramp. Try to land on the road.
+- **Trains:** most tracks have a level crossing or two. When the lights flash, the train is about 3 seconds away. It doesn't stop.
+- **Tunnels:** most tracks have a stretch through the rock, with no grass to swerve onto.
+- **Hurdles:** one row of hurdles per lap spans the whole track. Your horse jumps them if it's fast enough. Hit one and it stays knocked over for the rest of the race, while you take damage and get slowed.
+- **Cows:** two cows graze on the racing line. Go around, or be fast enough to jump them. Hit one and it keels over for good, and you take a big hit and a big slowdown.
 - **Tracks:** each of the 5 tracks is a hand-shaped layout with very long straights (1.1-1.4 km main straights, built for flat-out speed) and only a few corners. The ground is properly hilly: big swells along the lap plus short, punchy crests and dips every 100-200 m. The dirt swells and pinches between about 16 and 35 m wide, and opens up through sharp bends. Climbs slow you down and descents speed you up, and the horse pitches with the slope.
 - **Shortcuts:** each track can have optional side routes, with a sign and a callout as you approach. They take about as long as the main road. The point is to get out of traffic, or to race on ground that suits your horse:
   - **Goat Trail:** corners all the way, with a rickety bridge, for horses with good handling. The bridge holds any horse.
   - **Old Highway:** a longer, wide, gently curving bypass around a twisty section, which suits top-speed builds.
-  - **Sky Road:** a plank road held up by party balloons, across the infield, with no traffic. Jump (SPACE) on the trampoline beside the track and it fires you up onto it. Ride off its edge and you fall.
+  - **Sky Road:** a plank road held up by party balloons, across the infield, with no traffic. Gallop onto the trampoline beside the track and it fires you up onto it. Ride off its edge and you fall.
   Shortcuts peel off at a shallow angle, so you can take them without slowing down much.
 - **Big air:** most tracks have a ski-jump ramp on a long straight, with boosters up the face. Hit the lip fast and you fly 100-200 m. Wipe out anywhere near it and you're put back on the run-up to try again.
   AI riders take the shortcut their build suits.
@@ -118,14 +122,14 @@ To test on one PC, run two copies, one with `HORSE_HOST=2` and one with `HORSE_J
   - **stampede** (back of the pack only): three buffalo thunder up from behind in random lanes and trample whoever they hit. The leaders get a warning, and you can dodge them.
   - **ghost pepper** (3 charges): each one is a fire-breath boost that leaves a burning patch behind, which slows and hurts whoever runs through it.
   - **haybale wall**: drops three bales behind you.
-  - **dynamite pigeon** (back half only): homes in on 1st place and explodes. The leader is warned and can dodge by jumping when it dives.
+  - **dynamite pigeon** (back half only): homes in on 1st place and explodes. The leader is warned and can dodge by boosting (carrot or spurs) when it dives.
   - **moonshine**: a huge speed burst with drunken steering, a swaying camera and an amber haze.
-  - **battering ram**: a heat-seeking ram charges down the track at the rider just ahead of you. Jump it to dodge.
+  - **battering ram**: a heat-seeking ram charges down the track at the rider just ahead of you. Boost to dodge it.
   - **mule curse** (back of the pack): everyone else turns into a slow, stubborn donkey for 6 s.
   - Every item has an **icon** in the item slot and over the "got" message. The item itself hangs off your horse's rump on a rope until you use it, where everyone can see it (`src/carry.rs`, `src/icons.rs`).
   - Item boxes spin a roulette in the item slot. The odds depend on your position, so the further back you are, the bigger the toys.
   - **pegasus wings**: fly 10 ft up for 6 s, over hurdles, cows, traps and grass, a lot faster. You can't bump anyone while you're up there.
-  - **firecrackers**: BANG. Every horse within 45 m panics for 3 s and swerves about on its own. The rest of the string lands in the road ahead of you and pops, sizzles and throws sparks for 9 s, frightening everyone else who rides through. Jump it.
+  - **firecrackers**: BANG. Every horse within 45 m panics for 3 s and swerves about on its own. The rest of the string lands in the road ahead of you and pops, sizzles and throws sparks for 9 s, frightening everyone else who rides through. Go round it.
   - **UFO (cow delivery)** (very back of the pack, rare): a saucer flies over the leader and drops a gigantic cow on them. Only a golden carrot saves them, and anyone close by is under the cow too.
   - **whoopie cushion**: a huge pink one, left in the road. Whoever rides over it farts and hops. Good for three riders.
   - With 20 riders the odds are tuned so the big stuff is rare. Up front you mostly get junk; the nastiest items only really turn up at the very back. **Saddle Bags** let you carry a second item (the BAG slot above your item).
@@ -157,7 +161,7 @@ $1 (src/props.rs):** farmsteads (barn, silo, hay), farm windmills and wind turbi
 - `HORSE_AUTOPLAY=1`: the AI drives your horse and the menus click through by themselves, buying upgrades along the way. Autoplay starts muted (so does `HORSE_MUTE=1`).
 - `HORSE_PHRASE=<text>`: use this catchphrase for this run without saving it. With autoplay, it shouts every ~8 s (for testing online shouts).
 - `HORSE_HOST=<n>` / `HORSE_JOIN=<addr>`: with autoplay, host a lobby and start once n riders are in, or join one automatically. `HORSE_NAME` sets your online name.
-- `HORSE_SNDLOG=1`: logs every sound event, to check that everyone online hears the same race. `HORSE_PAD=1`: an imaginary controller tries every button (`HORSE_PAD=ps` for a PlayStation one). `HORSE_PROPCAM=gags` tours the roadside scenes.
+- `HORSE_SNDLOG=1`: logs every sound event, to check that everyone online hears the same race. `HORSE_PAD=1`: an imaginary controller tries every button (`HORSE_PAD=ps` for a PlayStation one). `HORSE_PROPCAM=gags` tours the roadside scenes, `HORSE_PROPCAM=train` follows the trains.
 - `HORSE_ICONS=1`: shows every item icon on the race screen.
 - `HORSE_ITEM_CYCLE=1`: item boxes hand out the new items in turn, for testing.
 - `HORSE_BREED=<index>`: start on that breed (7 = Seahorse). With autoplay, it races that breed.

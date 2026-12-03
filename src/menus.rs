@@ -817,7 +817,7 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
         format!("Finishing bonus ({}):  {} pts", ordinal(r.player_place), r.points - r.combat_points),
         format!("Hurting rivals:  {} pts   (shots: {}, traps: {})", r.combat_points, r.shots_hit, r.traps_sprung),
         format!("POINTS:  {}   ({} in points)", r.points, ordinal(pts_rank)),
-        format!("CASH EARNED:  ${}   +{} skill points", r.total_money, r.place_sp),
+        format!("CASH EARNED:  ${}{}   +{} skill points", r.total_money, if r.style > 0.0 { format!("  (style +{:.0}%)", r.style * 100.0) } else { String::new() }, r.place_sp),
         format!("Bank: ${}    Skill points: {}", run.money, run.skill_points),
     ];
     if pts_rank == 1 && r.player_place != 1 {
@@ -896,7 +896,6 @@ const ROW_BET0: usize = ROW_GEAR0 + NUM_GEAR;
 const ROW_NEXT: usize = ROW_BET0 + 2;
 const BET_STEP: u32 = 50;
 const BET_NAMES: [&str; 2] = ["You to win", "You in the top 5"];
-const SHOP_ROWS: usize = ROW_NEXT + 1;
 
 #[derive(Component)]
 struct ShopName(usize);
@@ -1134,6 +1133,17 @@ fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>, mut images: ResMut<
     });
 }
 
+/// The shop's rows as they're laid out: three columns, top to bottom.
+fn shop_columns() -> [Vec<usize>; 3] {
+    let rig = UP_RIG..UP_RIG + RIG;
+    let skill = |i: &usize| UPGRADES[*i].currency == Currency::Skill;
+    [
+        (0..NUM_UPGRADES).filter(skill).chain(rig.clone()).collect(),
+        (0..NUM_UPGRADES).filter(|i| !skill(i) && !rig.contains(i)).chain([ROW_GEAR0 + GEAR_BAGS, ROW_BET0, ROW_BET0 + 1]).collect(),
+        (0..NUM_GEAR).filter(|g| *g != GEAR_BAGS).map(|g| ROW_GEAR0 + g).collect(),
+    ]
+}
+
 fn shop_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut sel: ResMut<MenuSel>,
@@ -1143,14 +1153,22 @@ fn shop_input(
     mut run: ResMut<Run>,
     mut next: ResMut<NextState<GameState>>,
     mut net: ResMut<Net>,
+    mut col: Local<usize>,
 ) {
-    let n = SHOP_ROWS;
-    if keys.any_just_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) {
-        sel.idx = (sel.idx + 1) % n;
-        sel.dirty = true;
-    }
-    if keys.any_just_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) {
-        sel.idx = (sel.idx + n - 1) % n;
+    // up and down a column (NEXT RACE is under all of them), left and right between columns
+    let hit = |a, b| keys.any_just_pressed([a, b]) as i32;
+    let dy = hit(KeyCode::KeyS, KeyCode::ArrowDown) - hit(KeyCode::KeyW, KeyCode::ArrowUp);
+    let dx = hit(KeyCode::KeyD, KeyCode::ArrowRight) - hit(KeyCode::KeyA, KeyCode::ArrowLeft);
+    if dx != 0 || dy != 0 {
+        let cols = shop_columns();
+        // (from NEXT RACE, you go back up the column you came down)
+        let (c, r) = cols.iter().enumerate().find_map(|(c, v)| v.iter().position(|i| *i == sel.idx).map(|r| (c, r))).unwrap_or((*col, cols[*col].len()));
+        let c = (c as i32 + dx).rem_euclid(3) as usize;
+        let n = cols[c].len();
+        let r = if dy != 0 { (r as i32 + dy).rem_euclid(n as i32 + 1) as usize } else { r.min(n - 1) };
+        *col = c;
+        sel.idx = cols[c].get(r).copied().unwrap_or(ROW_NEXT);
+        sel.msg.clear();
         sel.dirty = true;
     }
     // ENTER or the BUY button acts on the selected row; clicking a row only selects it
@@ -1556,7 +1574,7 @@ fn rider_input(
             cp.play(&mut commands);
         }
     } else if activate && i == LOOK_RANDOM {
-        run.look = RiderLook::random(&mut rand::thread_rng());
+        run.look = RiderLook { coat: run.look.coat, ..RiderLook::random(&mut rand::thread_rng()) };
         run.look.save();
         sel.dirty = true;
     } else if activate && i == LOOK_DONE {

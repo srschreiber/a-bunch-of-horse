@@ -94,11 +94,11 @@ struct Blob {
 }
 
 #[derive(Resource)]
-struct PropFx {
-    ball: Handle<Mesh>,
-    mud: Handle<StandardMaterial>,
-    smoke: Handle<StandardMaterial>,
-    dust: Handle<StandardMaterial>,
+pub struct PropFx {
+    pub ball: Handle<Mesh>,
+    pub mud: Handle<StandardMaterial>,
+    pub smoke: Handle<StandardMaterial>,
+    pub dust: Handle<StandardMaterial>,
 }
 
 struct Kit {
@@ -178,7 +178,7 @@ fn spot(track: &Track, rng: &mut impl Rng, used: &mut Vec<(Vec2, f32)>, near: f3
 }
 
 pub fn clear_of_track(track: &Track, q: Vec2, clear: f32) -> bool {
-    track.dist(q) > 18.0 + RUNOFF + clear && !track.branches.iter().any(|b| b.pts.iter().step_by(3).any(|bp| bp.distance(q) < b.half_w + 6.0 + clear))
+    track.dist(q) > 18.0 + RUNOFF + clear && !track.on_rails(q, 10.0 + clear.max(0.0)) && !track.branches.iter().any(|b| b.pts.iter().step_by(3).any(|bp| bp.distance(q) < b.half_w + 6.0 + clear))
 }
 
 pub fn spawn_props(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut Assets<StandardMaterial>, track: &Track, cloud: bool) {
@@ -532,6 +532,41 @@ fn big_air_ramp(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut A
             }
         }
         s += 9.0;
+    }
+    // the run-up: chevrons the whole width of the road, and glowing arches that get closer together
+    let hues: Vec<_> = (0..6)
+        .map(|i| {
+            let c = Color::hsl(i as f32 * 60.0, 1.0, 0.55);
+            mats.add(StandardMaterial { base_color: c, emissive: LinearRgba::from(c) * 4.0, ..default() })
+        })
+        .collect();
+    let mut s = s0 - track.run + 4.0;
+    let mut row = 0;
+    while s < s0 - 2.0 {
+        let (p, t) = track.point_at(s);
+        let pitch = -((track.elev_s(s + 2.0) - track.elev_s(s - 2.0)) / 4.0).atan();
+        let rot = Quat::from_rotation_y(heading_of(t)) * Quat::from_rotation_x(pitch);
+        for lane in [-0.66f32, 0.0, 0.66] {
+            let c = p + normal(t) * lane * track.hw_s(s);
+            for side in [-1.0f32, 1.0] {
+                let off = rot * Vec3::new(1.15 * side, 0.0, 0.0);
+                commands.spawn((Mesh3d(k.cube.clone()), MeshMaterial3d(glow.clone()), Transform::from_translation(v3(c, track.elev_s(s) + 0.12) + off).with_rotation(rot * Quat::from_rotation_y(-0.7 * side)).with_scale(Vec3::new(0.7, 0.08, 3.4)), DespawnOnExit(GameState::Race)));
+            }
+        }
+        if row % 4 == 0 {
+            let w = track.hw_s(s) + 2.0;
+            let hue = &hues[row / 4 % 6];
+            for i in 0..12 {
+                let a = std::f32::consts::PI * (i as f32 + 0.5) / 12.0;
+                let at = v3(p + normal(t) * a.cos() * w, track.elev_s(s) + a.sin() * 9.0 - 0.3);
+                // (along the arch at this point)
+                let along = v3(normal(t), 0.0) * -a.sin() * w + Vec3::Y * a.cos() * 9.0;
+                let len = along.length() * std::f32::consts::PI / 12.0 * 1.06;
+                commands.spawn((Mesh3d(k.cube.clone()), MeshMaterial3d(hue.clone()), Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::Y, along.normalize())).with_scale(Vec3::new(0.45, len, 0.45)), DespawnOnExit(GameState::Race)));
+            }
+        }
+        s += 10.0;
+        row += 1;
     }
     // flags on the lip, scaffold legs underneath it
     let (lp, lt) = track.point_at(s0 + len);
@@ -987,7 +1022,7 @@ fn blobs(time: Res<Time>, mut commands: Commands, mut q: Query<(Entity, &mut Blo
 
 fn prop_cam(time: Res<Time>, props: Query<(&GlobalTransform, &PropView, Has<Bigfoot>)>, mut cam: Query<&mut Transform, With<crate::MainCamera>>) {
     let gags = std::env::var("HORSE_PROPCAM").as_deref() == Ok("gags");
-    let all: Vec<(Vec3, f32, Vec3)> = props.iter().filter(|x| !gags || x.1.0 == 15.0).filter(|x| x.2 == (std::env::var("HORSE_PROPCAM").as_deref() == Ok("bigfoot"))).map(|(g, v, _)| (g.translation(), v.0, g.rotation() * Vec3::Z)).collect();
+    let all: Vec<(Vec3, f32, Vec3)> = props.iter().filter(|x| !gags || x.1.0 == 15.0).filter(|x| std::env::var("HORSE_PROPCAM").as_deref() != Ok("train") || x.1.0 == 24.0).filter(|x| x.2 == (std::env::var("HORSE_PROPCAM").as_deref() == Ok("bigfoot"))).map(|(g, v, _)| (g.translation(), v.0, g.rotation() * Vec3::Z)).collect();
     if all.is_empty() {
         return;
     }
@@ -1179,7 +1214,7 @@ const WEED_SPEED: f32 = 9.0;
 fn spook_layout(track: &Track) -> SpookLayout {
     use rand::SeedableRng;
     let mut rng = rand::rngs::StdRng::seed_from_u64((track.len * 13.0) as u64 + 77);
-    let clear = |s: f32| s > 180.0 && s < track.len - 120.0 && track.ramp.map_or(true, |(r0, rl)| s < r0 - 40.0 || s > r0 + rl + 260.0);
+    let clear = |s: f32| s > 180.0 && s < track.len - 120.0 && track.ramp.map_or(true, |(r0, rl)| s < r0 - track.run - 40.0 || s > r0 + rl + track.flight + 30.0);
     let mut weeds = vec![];
     for k in 0..12 {
         let s = track.len * (k as f32 + 0.5) / 12.0 + rng.gen_range(-40.0..40.0);

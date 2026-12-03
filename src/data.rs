@@ -307,6 +307,8 @@ pub struct HorseStats {
     pub energy_regen: f32,
     pub spur_damage: f32,
     pub spur_power: f32,
+    /// How much faster than a gallop the carrot makes you (0.4 = 1.4 times).
+    pub carrot_power: f32,
     pub gut: f32,
     pub rocket_time: f32,
     pub fart_scale: f32,
@@ -378,6 +380,11 @@ fn three() -> u8 {
     3
 }
 
+/// Share of the breed's top speed you gallop at, after `l` points of Top Speed.
+pub fn gallop(l: f32) -> f32 {
+    0.88 + 0.025 * l
+}
+
 impl HorseStats {
     /// How much running into things hurts (a Cow Catcher helps).
     pub fn ram(&self) -> f32 {
@@ -397,6 +404,7 @@ impl HorseStats {
             energy_regen: 5.6,
             spur_damage: 20.0,
             spur_power: 1.0,
+            carrot_power: 0.4,
             gut: i.gut,
             rocket_time: 3.0,
             fart_scale: 1.0,
@@ -472,13 +480,16 @@ pub struct RiderLook {
     pub back: u8,
     #[serde(default)]
     pub head: u8,
+    /// Which shade your horse comes in. It travels with the rider, so it's the same horse on every screen all run.
+    #[serde(default)]
+    pub coat: u8,
 }
 
 pub const BODIES: [&str; 2] = ["Cowboy", "Cowgirl"];
 
 impl Default for RiderLook {
     fn default() -> Self {
-        RiderLook { skin: 1, shirt: 0, pants: 9, hair: 1, hat: 0, hat_color: 0, stache: 1, bandana: 1, body: 0, face: 0, back: 0, head: 0 }
+        RiderLook { skin: 1, shirt: 0, pants: 9, hair: 1, hat: 0, hat_color: 0, stache: 1, bandana: 1, body: 0, face: 0, back: 0, head: 0, coat: 0 }
     }
 }
 
@@ -535,7 +546,7 @@ impl RiderLook {
         self
     }
     pub fn random(rng: &mut impl rand::Rng) -> Self {
-        let mut l = RiderLook::default();
+        let mut l = RiderLook { coat: rng.gen(), ..default() };
         for (row, (_, n)) in LOOK_ROWS.iter().enumerate() {
             l.set(row, rng.gen_range(0..*n) as u8);
         }
@@ -589,11 +600,13 @@ impl RiderLook {
         base.join("Horse").join("rider.bin")
     }
     pub fn load() -> Self {
+        // (rolled once each time the game starts)
+        static COAT: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
         std::fs::read(Self::path()).ok().map(|mut b| {
             // older saves are shorter: whatever's missing is 0
             b.extend([0; 16]);
             b
-        }).and_then(|b| bincode::deserialize::<RiderLook>(&b).ok()).map(|l| l.sanitized()).unwrap_or_default()
+        }).and_then(|b| bincode::deserialize::<RiderLook>(&b).ok()).map(|l| RiderLook { coat: *COAT.get_or_init(rand::random), ..l.sanitized() }).unwrap_or_default()
     }
     pub fn save(&self) {
         let p = Self::path();
@@ -651,10 +664,10 @@ pub const UP_BLINDERS: usize = 14;
 pub const UP_JOUST: usize = 15;
 
 pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
-    UpgradeDef { name: "Carrot", desc: "Bigger carrot (energy) bar and faster refill: longer Shift boosts.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Top Speed", desc: "Faster flat-out. Every horse starts at 60% of its breed's top speed; max it to go past 100%.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Carrot", desc: "Faster, longer carrot boosts, and the bar refills quicker.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Top Speed", desc: "Faster flat-out. A faster gallop, and everything that boosts it.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Health", desc: "More max health. Takes more hits to knock you off.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Spur Power", desc: "Each spur kicks harder.", currency: Currency::Skill, base_cost: 1, max: 15 },
+    UpgradeDef { name: "Spur Power", desc: "Spurs take you further past your gallop.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Handling", desc: "Sharper steering. Drifts are tighter and keep your speed.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Transformation", desc: "Your [Q] transformation lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
@@ -957,6 +970,8 @@ pub struct RaceResult {
     pub shots_hit: u32,
     pub falls: u32,
     pub total_money: i64,
+    /// Extra share of cash from dancing.
+    pub style: f32,
     pub points: u32,
     pub combat_points: u32,
     pub strike: bool,
@@ -1070,8 +1085,8 @@ impl Run {
         };
         s.max_energy += 10.0 * l(UP_CARROT);
         s.energy_regen += 1.1 * l(UP_CARROT);
-        // Everyone starts slow: 60% of the breed's top speed, up to 112% at 15 points.
-        s.top_speed *= 0.6 + 0.035 * l(UP_TOP_SPEED);
+        s.carrot_power += 0.02 * l(UP_CARROT);
+        s.top_speed *= gallop(l(UP_TOP_SPEED));
         s.max_health += 9.0 * l(UP_HEALTH);
         s.spur_power += 0.08 * l(UP_SPURS);
         s.handling *= 1.0 + 0.055 * l(UP_HANDLING);

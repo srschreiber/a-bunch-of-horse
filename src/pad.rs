@@ -66,7 +66,6 @@ pub struct PadRace {
     pub steer: f32,
     pub drift: bool,
     pub carrot: bool,
-    pub jump: bool,
     pub spur: bool,
     pub shoot: bool,
     pub item: bool,
@@ -78,7 +77,7 @@ pub struct PadRace {
 
 /// Layout (PlayStation names, see `KEYS` for what to call them):
 /// R2 gallop, L2 brake, left stick steer, right stick look around, Square drift (hold), X carrot boost (hold),
-/// Circle jump, Triangle shoot, L1 item, R1 spur, D-pad up buffalo, D-pad down mule kick, D-pad left taunt (catchphrase), D-pad right dance, Create reset.
+/// Circle shoot, Triangle dance, L1 item, R1 spur, D-pad up buffalo, D-pad down mule kick, D-pad left taunt (catchphrase), Create reset.
 pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
     let g = pads.iter().next()?;
     let rt = g.get(GamepadButton::RightTrigger2).unwrap_or(0.0);
@@ -87,20 +86,19 @@ pub fn read_race(pads: &Query<&Gamepad>) -> Option<PadRace> {
     // dead zone, then rescale so small stick moves still steer gently
     steer = if steer.abs() < 0.15 { 0.0 } else { steer.signum() * (steer.abs() - 0.15) / 0.85 };
     // (the brake wins if you're on both)
-    let throttle = if lt > 0.1 { -lt } else if rt > 0.1 { rt.max(0.6) } else { 0.0 };
+    let throttle = if lt > 0.1 { -lt } else if rt > 0.1 { (rt * 1.2).clamp(0.6, 1.0) } else { 0.0 };
     Some(PadRace {
         throttle,
         steer,
         drift: g.pressed(GamepadButton::West),
         carrot: g.pressed(GamepadButton::South),
-        jump: g.just_pressed(GamepadButton::East),
         spur: g.just_pressed(GamepadButton::RightTrigger),
-        shoot: g.just_pressed(GamepadButton::North),
+        shoot: g.just_pressed(GamepadButton::East),
         item: g.just_pressed(GamepadButton::LeftTrigger),
         buffalo: g.just_pressed(GamepadButton::DPadUp),
         kick: g.just_pressed(GamepadButton::DPadDown),
         reset: g.just_pressed(GamepadButton::Select),
-        dance: g.just_pressed(GamepadButton::DPadRight),
+        dance: g.just_pressed(GamepadButton::North),
     })
 }
 
@@ -196,18 +194,18 @@ pub fn kind(pads: &Query<&Gamepad>) -> Kind {
 
 /// Keys in a race: what the button is called on an Xbox pad, and on a PlayStation one.
 const KEYS: [(&str, &str, &str); 14] = [
+    ("W", "RT", "R2"),
     ("W/S", "RT/LT", "R2/L2"),
     ("A/D", "STICK", "STICK"),
     ("CTRL/RMB", "X", "SQUARE"),
-    ("SPACE", "B", "CIRCLE"),
     ("SHIFT", "A", "X"),
     ("V", "RB", "R1"),
-    ("F/LMB", "Y", "TRIANGLE"),
-    ("F", "Y", "TRIANGLE"),
+    ("F/LMB", "B", "CIRCLE"),
+    ("F", "B", "CIRCLE"),
     ("E", "LB", "L1"),
     ("Q", "UP", "UP"),
     ("C", "DOWN", "DOWN"),
-    ("G", "RIGHT", "RIGHT"),
+    ("G", "Y", "TRIANGLE"),
     ("R", "VIEW", "CREATE"),
     ("T", "LEFT", "LEFT"),
 ];

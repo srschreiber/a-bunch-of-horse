@@ -535,7 +535,7 @@ pub fn apply_item_uses(
                 }
                 if let Ok((_, th)) = horses.get(t.e) {
                     if th.human {
-                        callout.say_to(th.slot, "A DYNAMITE PIGEON IS COMING FOR YOU. JUMP WHEN IT DIVES!", RED, 2.5);
+                        callout.say_to(th.slot, "A DYNAMITE PIGEON IS COMING FOR YOU. BOOST WHEN IT DIVES!", RED, 2.5);
                     }
                 }
             }
@@ -665,7 +665,7 @@ pub fn apply_item_uses(
                         }
                         if let Ok((_, th)) = horses.get(t.e) {
                             if th.human {
-                                callout.say_to(th.slot, "A RAM IS CHARGING AT YOU. JUMP!", RED, 2.0);
+                                callout.say_to(th.slot, "A RAM IS CHARGING AT YOU. BOOST!", RED, 2.0);
                             }
                         }
                     }
@@ -908,7 +908,10 @@ pub fn item_sim(
                     }
                     gone = true;
                     let h = &mut *h;
-                    if h.air() > 1.0 || h.safe() || h.invuln_t > 0.0 || h.lep_t > 0.0 {
+                    if h.boosted() && h.jump_t <= 0.0 {
+                        h.jump_t = JUMP_TIME;
+                    }
+                    if h.boosted() || h.air() > 1.0 || h.safe() || h.invuln_t > 0.0 || h.lep_t > 0.0 {
                         if h.human {
                             callout.say_to(h.slot, "HURDLED THE RAM!", GOLD, 1.2);
                         }
@@ -949,7 +952,7 @@ pub fn item_sim(
                 if !it.warned && d < 40.0 {
                     it.warned = true;
                     if th.human {
-                        callout.say_to(th.slot, "PIGEON DIVING!! JUMP NOW!!", RED, 1.2);
+                        callout.say_to(th.slot, "PIGEON DIVING!! BOOST NOW!!", RED, 1.2);
                     }
                 }
                 if to.length() < 2.6 {
@@ -957,7 +960,7 @@ pub fn item_sim(
                     let p2 = th.pos;
                     sfx.0.push((Sfx::Boom, p2));
                     let th = &mut *th;
-                    if th.air() > 0.6 || th.safe() || th.invuln_t > 0.0 || th.lep_t > 0.0 {
+                    if th.boosted() || th.air() > 0.6 || th.safe() || th.invuln_t > 0.0 || th.lep_t > 0.0 {
                         if th.human {
                             callout.say_to(th.slot, "DODGED THE PIGEON! (it exploded anyway)", GOLD, 1.4);
                         }
@@ -1466,10 +1469,18 @@ fn ufo_strikes(
     for (ue, mut u, mut tr, kids) in &mut ufos {
         u.t += dt;
         // keep tracking the target (it can't escape)
+        // (it matches their speed as it closes in, so there's no outrunning it, and follows them up off a jump)
+        let mut up = 0.0;
         if let Ok((_, th)) = horses.get(u.target) {
+            let moved = th.pos - u.aim;
             u.aim = th.pos;
+            up = th.air();
+            if moved.length() < 20.0 && u.landed < 0.0 {
+                let k = (u.t / 1.2).min(1.0);
+                u.pos += v3(moved * k, 0.0);
+            }
         }
-        let tgt3 = gv3(u.aim, 22.0);
+        let tgt3 = gv3(u.aim, 22.0 + up);
         let t = u.t;
         if u.cow.is_none() {
             // swoop in, overshoot a little, settle over them
@@ -1490,7 +1501,7 @@ fn ufo_strikes(
             u.pos = u.pos.lerp(tgt3, (dt * 10.0).min(1.0));
             u.cow_v += 38.0 * dt;
             u.cow_y -= u.cow_v * dt;
-            let ground_y = gv3(u.aim, 0.0).y;
+            let ground_y = gv3(u.aim, up).y;
             if let Some(ce) = u.cow {
                 if let Ok(mut ct) = cows.get_mut(ce) {
                     ct.translation = Vec3::new(u.aim.x, u.cow_y.max(ground_y + 1.2 * COW_SCALE * 0.6), u.aim.y);

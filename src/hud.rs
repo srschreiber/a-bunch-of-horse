@@ -1,6 +1,7 @@
 //! In-race HUD: place, lap, bars, speed, callouts, feed, fart-blindness overlay.
 
 use bevy::prelude::*;
+use bevy::ui::{AngularColorStop, BorderGradient, ConicGradient, Gradient, UiPosition};
 
 use crate::data::*;
 use crate::icons::{icon, IconSpot};
@@ -14,7 +15,7 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, load_fonts)
             .add_systems(OnEnter(GameState::Race), (spawn_hud, spawn_points))
-            .add_systems(Update, (update_hud, (update_spurs, shouts), update_points, (hud_widgets, elim_banner, bag_slot), crosshair, flies_blur, minimap).run_if(in_state(GameState::Race)))
+            .add_systems(Update, (update_hud, (dial, launch_bar, shouts), update_points, (hud_widgets, elim_banner, bag_slot), crosshair, flies_blur, minimap).run_if(in_state(GameState::Race)))
             .add_systems(OnExit(GameState::Race), clear_blur);
     }
 }
@@ -43,7 +44,6 @@ struct Shadow;
 #[derive(Component, Clone, Copy, PartialEq)]
 enum BarFill {
     Health,
-    Energy,
     /// Nerves: fills up near tumbleweeds and snakes; full = the horse goes haywire.
     Fear,
 }
@@ -69,9 +69,6 @@ struct StandBadge(usize);
 
 #[derive(Component)]
 struct StandGap;
-
-#[derive(Component)]
-struct TachSeg(usize);
 
 #[derive(Component)]
 struct ItemFrame;
@@ -118,9 +115,6 @@ struct HudFonts {
 }
 
 const XH: f32 = 54.0;
-const TACH: usize = 26;
-/// Share of the tachometer that is your horse's own top speed (the rest is boost headroom).
-const TACH_TOP_FRAC: f32 = 0.45;
 const GOLD: Color = Color::srgb(1.0, 0.8, 0.22);
 const PANEL: Color = Color::srgba(0.03, 0.03, 0.05, 0.62);
 const PANEL_ME: Color = Color::srgba(0.45, 0.32, 0.05, 0.8);
@@ -344,72 +338,79 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                     });
                 });
 
-            // ---------------- bottom-right corner: health and carrot, big enough to read without looking
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(16.0), bottom: Val::Px(20.0), ..default() }).with_children(|c| {
-                for (label, kind, col_b) in [("CARROT [SHIFT]", BarFill::Energy, Color::srgb(1.0, 0.8, 0.4)), ("HEALTH", BarFill::Health, Color::srgb(1.0, 0.5, 0.4))] {
-                    c.spawn(Node { width: Val::Px(86.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(6.0), ..default() }).with_children(|m| {
-                        m.spawn((
-                            Node { width: Val::Px(46.0), height: Val::Px(232.0), border: UiRect::all(Val::Px(3.0)), padding: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::ColumnReverse, border_radius: BorderRadius::all(Val::Px(12.0)), ..default() },
-                            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.42)),
-                            BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.45)),
-                            MeterFrame(kind),
-                        ))
-                        .with_children(|b| {
-                            b.spawn((Node { width: Val::Percent(100.0), height: Val::Percent(50.0), border: UiRect::top(Val::Px(4.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() }, BackgroundColor(Color::NONE), BorderColor::all(col_b), kind));
-                        });
-                        m.spawn((tx(d, label, 17.0, Color::WHITE), TextLayout::new(Justify::Center, bevy::text::LineBreak::NoWrap), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
+            // ---------------- bottom-right corner: your speed, with the spurs wrapped round its left and the carrot
+            // round its right; health beside it
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(16.0), bottom: Val::Px(20.0), align_items: AlignItems::FlexEnd, column_gap: Val::Px(8.0), ..default() }).with_children(|c| {
+                c.spawn(Node { width: Val::Px(DIAL), flex_direction: FlexDirection::Column, row_gap: Val::Px(4.0), ..default() }).with_children(|m| {
+                    m.spawn((
+                        Node { width: Val::Px(DIAL), height: Val::Px(DIAL), border: UiRect::all(Val::Px(26.0)), border_radius: BorderRadius::MAX, flex_direction: FlexDirection::Column, align_items: AlignItems::Center, justify_content: JustifyContent::Center, ..default() },
+                        BackgroundColor(Color::srgba(0.03, 0.03, 0.05, 0.45)),
+                        BorderGradient::default(),
+                        Dial,
+                    ))
+                    .with_children(|r| {
+                        shadowed(r, d, HudText::Speed, "0", 112.0, Color::WHITE, Justify::Center);
+                        r.spawn((tx(d, "MPH", 28.0, Color::srgba(1.0, 1.0, 1.0, 0.7)), Node { margin: UiRect::top(Val::Px(-18.0)), ..default() }));
                     });
-                }
-            });
-
-            // and over the carrot, when it's ready: which button
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(0.0), width: Val::Px(290.0), bottom: Val::Px(292.0), justify_content: JustifyContent::Center, ..default() }).with_children(|c| {
-                shout(c, d, Shout::Carrot);
-            });
-
-            // ---------------- under your horse: spur charges
-            root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Percent(11.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(2.0), ..default() }).with_children(|c| {
-                c.spawn(Node { height: Val::Px(60.0), ..default() }).with_children(|c| shout(c, d, Shout::Spurs));
-                c.spawn(Node { column_gap: Val::Px(14.0), ..default() }).with_children(|r| {
-                    for i in 0..(run.player_stats().spur_max as usize).min(5) {
-                        spur_icon(r, i);
-                    }
-                });
-                c.spawn((tx(d, if chariot { "WHIP  [V]" } else { "SPURS  [V]" }, 24.0, Color::WHITE), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
-            });
-
-            // ---------------- beside them: tachometer + speed
-            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(212.0), bottom: Val::Px(26.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, ..default() })
-                .with_children(|c| {
-                    shadowed(c, d, HudText::BoostTag, "", 30.0, GOLD, Justify::Right);
-                    for (label, kind, col_a, col_b) in [
-                        ("NERVES", BarFill::Fear, Color::srgb(0.55, 0.35, 0.9), Color::srgb(0.85, 0.55, 1.0)),
-                    ] {
-                        c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::Center, column_gap: Val::Px(10.0), margin: UiRect::bottom(Val::Px(5.0)), ..default() }).with_children(|r| {
-                            r.spawn(tx(d, label, 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)));
-                            r.spawn((
-                                Node { width: Val::Px(250.0), height: Val::Px(14.0), border: UiRect::all(Val::Px(1.0)), padding: UiRect::all(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() },
-                                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
-                                BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.18)),
-                            ))
-                            .with_children(|b| {
-                                b.spawn((Node { width: Val::Percent(50.0), height: Val::Percent(100.0), border: UiRect::top(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(5.0)), ..default() }, BackgroundColor(col_a), BorderColor::all(col_b), kind));
-                            });
-                        });
-                    }
-                    c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, column_gap: Val::Px(3.0), height: Val::Px(46.0), margin: UiRect::bottom(Val::Px(2.0)), ..default() }).with_children(|t| {
-                        for i in 0..TACH {
-                            let h = 10.0 + 36.0 * (i as f32 / (TACH - 1) as f32).powf(1.4);
-                            t.spawn((Node { width: Val::Px(9.0), height: Val::Px(h), border_radius: BorderRadius::all(Val::Px(2.0)), ..default() }, BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.12)), TachSeg(i)));
+                    m.spawn(Node { justify_content: JustifyContent::SpaceBetween, ..default() }).with_children(|r| {
+                        for label in [if chariot { "WHIP [V]" } else { "SPURS [V]" }, "CARROT [SHIFT]"] {
+                            r.spawn((tx(d, label, 19.0, Color::WHITE), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
                         }
                     });
-                    c.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, column_gap: Val::Px(8.0), ..default() }).with_children(|r| {
-                        shadowed(r, d, HudText::Speed, "0", 120.0, Color::WHITE, Justify::Right);
-                        r.spawn(Node { margin: UiRect::bottom(Val::Px(22.0)), ..default() }).with_children(|m| {
-                            m.spawn(tx(d, "MPH", 34.0, Color::srgba(1.0, 1.0, 1.0, 0.7)));
-                        });
+                });
+                c.spawn(Node { width: Val::Px(72.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(4.0), ..default() }).with_children(|m| {
+                    m.spawn((
+                        Node { width: Val::Px(46.0), height: Val::Px(DIAL - 20.0), border: UiRect::all(Val::Px(3.0)), padding: UiRect::all(Val::Px(3.0)), flex_direction: FlexDirection::ColumnReverse, border_radius: BorderRadius::all(Val::Px(12.0)), ..default() },
+                        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.42)),
+                        BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.45)),
+                        HealthFrame,
+                    ))
+                    .with_children(|b| {
+                        b.spawn((Node { width: Val::Percent(100.0), height: Val::Percent(50.0), border: UiRect::top(Val::Px(4.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() }, BackgroundColor(Color::NONE), BorderColor::all(Color::srgb(1.0, 0.5, 0.4)), BarFill::Health));
+                    });
+                    m.spawn((tx(d, "HEALTH", 19.0, Color::WHITE), TextShadow { offset: Vec2::splat(2.0), color: Color::srgba(0.0, 0.0, 0.0, 0.7) }));
+                });
+            });
+
+            // and when one's full: which button (carrot over the dial, spurs to its left)
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(96.0), width: Val::Px(DIAL), bottom: Val::Px(DIAL + 48.0), justify_content: JustifyContent::Center, ..default() }).with_children(|c| {
+                shout(c, d, Shout::Carrot);
+            });
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(112.0 + DIAL), bottom: Val::Px(150.0), ..default() }).with_children(|c| {
+                shout(c, d, Shout::Spurs);
+            });
+
+            // ---------------- left of the dial: what's boosting you, nerves
+            root.spawn(Node { position_type: PositionType::Absolute, right: Val::Px(112.0 + DIAL), bottom: Val::Px(40.0), flex_direction: FlexDirection::Column, align_items: AlignItems::FlexEnd, ..default() }).with_children(|c| {
+                shadowed(c, d, HudText::BoostTag, "", 30.0, GOLD, Justify::Right);
+                c.spawn(Node { align_items: AlignItems::Center, column_gap: Val::Px(10.0), ..default() }).with_children(|r| {
+                    r.spawn(tx(d, "NERVES", 20.0, Color::srgba(1.0, 1.0, 1.0, 0.9)));
+                    r.spawn((
+                        Node { width: Val::Px(170.0), height: Val::Px(14.0), border: UiRect::all(Val::Px(1.0)), padding: UiRect::all(Val::Px(2.0)), border_radius: BorderRadius::all(Val::Px(7.0)), ..default() },
+                        BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+                        BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.18)),
+                    ))
+                    .with_children(|b| {
+                        b.spawn((Node { width: Val::Percent(50.0), height: Val::Percent(100.0), border: UiRect::top(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(5.0)), ..default() }, BackgroundColor(Color::srgb(0.55, 0.35, 0.9)), BorderColor::all(Color::srgb(0.85, 0.55, 1.0)), BarFill::Fear));
                     });
                 });
+            });
+
+            // ---------------- under your horse, before the start: the launch bar
+            root.spawn((Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Percent(13.0), flex_direction: FlexDirection::Column, align_items: AlignItems::Center, row_gap: Val::Px(8.0), ..default() }, Visibility::Hidden, Launch::Root)).with_children(|c| {
+                c.spawn((tx(d, "HOLD [W]: STOP IN THE GREEN", 38.0, Color::WHITE), TextShadow { offset: Vec2::splat(3.0), color: Color::srgba(0.0, 0.0, 0.0, 0.8) }));
+                c.spawn((
+                    Node { width: Val::Px(620.0), height: Val::Px(46.0), border: UiRect::all(Val::Px(4.0)), border_radius: BorderRadius::all(Val::Px(12.0)), overflow: Overflow::clip(), ..default() },
+                    BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.6)),
+                    BorderColor::all(Color::WHITE),
+                ))
+                .with_children(|b| {
+                    let at = |left: f32, width: f32| Node { position_type: PositionType::Absolute, left: Val::Percent(left * 100.0), width: Val::Percent(width * 100.0), height: Val::Percent(100.0), ..default() };
+                    b.spawn((at(LAUNCH.0, LAUNCH.1 - LAUNCH.0), BackgroundColor(Color::srgb(0.2, 0.75, 0.25))));
+                    b.spawn((at(LAUNCH.1, 1.0 - LAUNCH.1), BackgroundColor(Color::srgba(0.8, 0.1, 0.08, 0.6))));
+                    b.spawn((at(0.0, 0.0), BackgroundColor(GOLD.with_alpha(0.75)), Launch::Fill));
+                });
+            });
 
             // ---------------- bottom-centre: controls (fades once you're racing)
             root.spawn(Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), bottom: Val::Px(6.0), justify_content: JustifyContent::Center, ..default() })
@@ -418,9 +419,9 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
                         tx(
                             d,
                             if chariot {
-                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V WHIP   SHIFT CARROT + ROCKETS   F/LMB SHOOT   E ITEM   C KICK   G DANCE   R RESET"
+                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   V WHIP   SHIFT CARROT + ROCKETS   F/LMB SHOOT   E ITEM   C KICK   G DANCE   R RESET"
                             } else {
-                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   SPACE JUMP   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q TRANSFORM   C KICK   G DANCE   R RESET"
+                                "W/S GALLOP/BRAKE   A/D STEER   CTRL/RMB DRIFT   V SPUR   SHIFT CARROT   F/LMB SHOOT   E ITEM   Q TRANSFORM   C KICK   G DANCE   R RESET"
                             },
                             17.0,
                             Color::srgba(1.0, 1.0, 1.0, 0.7),
@@ -494,36 +495,6 @@ fn update_points(
     }
 }
 
-/// One spur icon: a shank bar into a spiked wheel. `SpurPip(i)` tints it; `SpurFill(i)` shows recharge.
-fn spur_icon(p: &mut ChildSpawnerCommands, i: usize) {
-    p.spawn(Node { width: Val::Px(87.4), height: Val::Px(64.6), align_items: AlignItems::Center, ..default() }).with_children(|s| {
-        // shank (the strap end)
-        s.spawn((Node { width: Val::Px(34.2), height: Val::Px(11.4), border_radius: BorderRadius::all(Val::Px(5.7)), ..default() }, BackgroundColor(Color::WHITE), SpurPip(i)));
-        // rowel
-        s.spawn(Node { width: Val::Px(53.2), height: Val::Px(53.2), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() }).with_children(|w| {
-            // spikes: four bars through the centre at 0/45/90/135 degrees
-            for k in 0..4 {
-                let ang = k as f32 * std::f32::consts::FRAC_PI_4;
-                w.spawn((
-                    Node { position_type: PositionType::Absolute, width: Val::Px(53.2), height: Val::Px(7.6), border_radius: BorderRadius::all(Val::Px(3.8)), ..default() },
-                    UiTransform::from_rotation(Rot2::radians(ang)),
-                    BackgroundColor(Color::WHITE),
-                    SpurPip(i),
-                ));
-            }
-            w.spawn((
-                Node { width: Val::Px(30.4), height: Val::Px(30.4), border: UiRect::all(Val::Px(5.7)), border_radius: BorderRadius::all(Val::Percent(50.0)), overflow: Overflow::clip(), ..default() },
-                BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
-                BorderColor::all(Color::WHITE),
-                SpurRing(i),
-            ))
-            .with_children(|c| {
-                c.spawn((Node { position_type: PositionType::Absolute, bottom: Val::Px(0.0), width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() }, BackgroundColor(GOLD), SpurFill(i)));
-            });
-        });
-    });
-}
-
 /// "PRESS THIS": shown by whatever is fully charged.
 #[derive(Component, Clone, Copy, PartialEq)]
 enum Shout {
@@ -564,61 +535,79 @@ fn shouts(time: Res<Time>, race: Res<RaceState>, horses: Query<&Horse>, pads: Qu
     }
 }
 
-/// The outline of one of the two big meters: flashes when there's something you should know.
+/// The outline of the health bar: flashes when you're nearly out.
 #[derive(Component)]
-struct MeterFrame(BarFill);
+struct HealthFrame;
 
+/// The ring round your speed.
 #[derive(Component)]
-struct SpurPip(usize);
+struct Dial;
+const DIAL: f32 = 262.0;
 
-#[derive(Component)]
-struct SpurRing(usize);
+#[derive(Component, PartialEq)]
+enum Launch {
+    Root,
+    Fill,
+}
 
-#[derive(Component)]
-struct SpurFill(usize);
-
-/// Lit spurs are gold; the one recharging fills up from the bottom; spent ones are grey.
-fn update_spurs(
-    time: Res<Time>,
-    horses: Query<&Horse>,
-    mut pips: Query<(&SpurPip, &mut BackgroundColor), (Without<SpurFill>, Without<SpurRing>)>,
-    mut rings: Query<(&SpurRing, &mut BorderColor, &mut BackgroundColor), (Without<SpurPip>, Without<SpurFill>)>,
-    mut fills: Query<(&SpurFill, &mut Node, &mut BackgroundColor), (Without<SpurPip>, Without<SpurRing>)>,
-    mut last: Local<(u8, f32)>,
-) {
+fn launch_bar(race: Res<RaceState>, horses: Query<&Horse>, mut q: Query<(&Launch, &mut Node, &mut Visibility)>) {
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
-    let n = h.spur_n as usize;
-    let max = h.stats.spur_max as usize;
-    // Flash the newest-gained pip briefly.
+    for (l, mut n, mut v) in &mut q {
+        match l {
+            Launch::Root => {
+                v.set_if_neq(if race.started { Visibility::Hidden } else { Visibility::Inherited });
+            }
+            Launch::Fill => n.width = Val::Percent(h.rev * 100.0),
+        }
+    }
+}
+
+/// Up the left of the ring: a piece for each spur (the next one filling). Up the right: the carrot.
+fn dial(time: Res<Time>, horses: Query<&Horse>, mut ring: Query<&mut BorderGradient, With<Dial>>, mut last: Local<(u8, f32)>) {
+    let Some(h) = horses.iter().find(|h| h.is_player) else { return };
+    let Ok(mut ring) = ring.single_mut() else { return };
+    // a new spur flashes
     if h.spur_n > last.0 {
         last.1 = 0.35;
     }
     last.0 = h.spur_n;
     last.1 = (last.1 - time.delta_secs()).max(0.0);
-    let flash = last.1 > 0.0 && ((time.elapsed_secs() * 20.0) as i32 % 2 == 0);
-    let dim = Color::srgba(1.0, 1.0, 1.0, 0.25);
-    let lit = |i: usize| if flash && i + 1 == n { Color::WHITE } else { GOLD };
-    for (p, mut bg) in &mut pips {
-        bg.0 = if p.0 >= max { Color::NONE } else if p.0 < n { lit(p.0) } else { dim };
+    let t = time.elapsed_secs();
+    let beat = 0.5 + 0.5 * (t * 9.0).sin();
+    let dim = Color::srgba(1.0, 1.0, 1.0, 0.16);
+    // (colour, from, to), clockwise from the top, in degrees
+    let mut arcs: Vec<(Color, f32, f32)> = vec![];
+    let full = (h.energy / h.stats.max_energy).clamp(0.0, 1.0);
+    let edge = 172.0 - 164.0 * full;
+    let carrot = if full >= 1.0 { Color::srgb(1.0, 0.55 + 0.25 * beat, 0.05 + 0.1 * beat) } else if h.nitrous_on { Color::srgb(1.0, 0.75, 0.2) } else { Color::srgb(0.97, 0.45, 0.06) };
+    arcs.push((dim, 8.0, edge));
+    arcs.push((carrot, edge, 172.0));
+    let max = h.stats.spur_max.max(1) as usize;
+    let each = 164.0 / max as f32;
+    for i in 0..max {
+        let a = 188.0 + each * i as f32;
+        let b = a + each - if i + 1 < max { 4.0 } else { 0.0 };
+        let n = h.spur_n as usize;
+        let k = if i < n { 1.0 } else if i == n && h.stats.spur_cooldown > 0.0 { (1.0 - h.spur_cd / h.stats.spur_cooldown).clamp(0.0, 1.0) } else { 0.0 };
+        let c = if i >= n { GOLD.with_alpha(0.5) } else if last.1 > 0.0 && i + 1 == n && (t * 20.0) as i32 % 2 == 0 { Color::WHITE } else { GOLD };
+        arcs.push((c, a, a + (b - a) * k));
+        arcs.push((dim, a + (b - a) * k, b));
     }
-    for (r, mut bc, mut bg) in &mut rings {
-        bc.set_all(if r.0 >= max { Color::NONE } else if r.0 < n { lit(r.0) } else { dim });
-        bg.0 = if r.0 >= max { Color::NONE } else { Color::srgba(0.0, 0.0, 0.0, 0.7) };
+    let mut stops = vec![];
+    let mut at = 0.0f32;
+    for (c, a, b) in arcs {
+        if b - a < 0.2 {
+            continue;
+        }
+        if a > at {
+            stops.extend([(Color::NONE, at), (Color::NONE, a)]);
+        }
+        stops.extend([(c, a), (c, b)]);
+        at = b;
     }
-    let frac = if h.stats.spur_cooldown > 0.0 { 1.0 - h.spur_cd / h.stats.spur_cooldown } else { 1.0 };
-    for (f, mut node, mut bg) in &mut fills {
-        let (hgt, c) = if f.0 >= max {
-            (0.0, Color::NONE)
-        } else if f.0 < n {
-            (100.0, lit(f.0))
-        } else if f.0 == n {
-            (frac.clamp(0.0, 1.0) * 100.0, Color::srgba(1.0, 0.8, 0.22, 0.55))
-        } else {
-            (0.0, GOLD)
-        };
-        node.height = Val::Percent(hgt);
-        bg.0 = c;
-    }
+    stops.extend([(Color::NONE, at), (Color::NONE, 360.0)]);
+    let stops = stops.into_iter().map(|(c, a)| AngularColorStop::new(c, a.to_radians())).collect();
+    ring.0 = vec![Gradient::Conic(ConicGradient::new(UiPosition::CENTER, stops))];
 }
 
 fn fmt_time(t: f32) -> String {
@@ -653,7 +642,7 @@ fn update_hud(
     horses: Query<&Horse>,
     mut texts: Query<(&HudText, &mut Text, &mut TextColor, Option<&Shadow>)>,
     mut bars: Query<(&BarFill, &mut Node, &mut BackgroundColor)>,
-    mut frames: Query<(&MeterFrame, &mut BorderColor), Without<BarFill>>,
+    mut frames: Query<&mut BorderColor, (With<HealthFrame>, Without<BarFill>)>,
     mut hint: Query<&mut TextColor, (With<HintText>, Without<HudText>, Without<BlindText>)>,
     mut blind: Query<&mut bevy::ui::BackgroundGradient, With<BlindOverlay>>,
     mut blind_text: Query<&mut TextColor, (With<BlindText>, Without<HudText>, Without<HintText>)>,
@@ -680,7 +669,7 @@ fn update_hud(
 
     let blind_a = (h.blind_t / 1.0).clamp(0.0, 1.0);
     for mut bg in &mut blind {
-        use bevy::ui::{ColorStop, Gradient, RadialGradient, RadialGradientShape, UiPosition};
+        use bevy::ui::{ColorStop, RadialGradient, RadialGradientShape};
         if blind_a <= 0.0 {
             if !bg.0.is_empty() {
                 bg.0.clear();
@@ -711,26 +700,17 @@ fn update_hud(
 
     let beat = 0.5 + 0.5 * (time.elapsed_secs() * 9.0).sin();
     let hurting = h.health < 0.35 * st.max_health;
-    let carrot_up = h.energy >= st.max_energy;
     for (kind, mut node, mut bg) in &mut bars {
         match kind {
             BarFill::Health => {
                 node.height = Val::Percent((h.health / st.max_health * 100.0).clamp(0.0, 100.0));
                 bg.0 = if hurting { Color::srgb(1.0, 0.1 + 0.5 * beat, 0.1 + 0.4 * beat) } else { Color::srgb(0.92, 0.2, 0.18) };
             }
-            BarFill::Energy => {
-                node.height = Val::Percent((h.energy / st.max_energy * 100.0).clamp(0.0, 100.0));
-                bg.0 = if carrot_up { Color::srgb(1.0, 0.55 + 0.25 * beat, 0.05 + 0.1 * beat) } else { Color::srgb(0.95, 0.45, 0.06) };
-            }
             BarFill::Fear => node.width = Val::Percent((h.fear * 100.0).clamp(0.0, 100.0)),
         }
     }
-    for (f, mut bc) in &mut frames {
-        let on = match f.0 {
-            BarFill::Health => hurting,
-            _ => carrot_up,
-        };
-        bc.set_all(if on { Color::srgba(1.0, 1.0, 1.0, 0.5 + 0.5 * beat) } else { Color::srgba(1.0, 1.0, 1.0, 0.4) });
+    for mut bc in &mut frames {
+        bc.set_all(if hurting { Color::srgba(1.0, 1.0, 1.0, 0.5 + 0.5 * beat) } else { Color::srgba(1.0, 1.0, 1.0, 0.4) });
     }
 
     let mph = h.speed.max(0.0) * 2.4;
@@ -942,9 +922,8 @@ fn hud_widgets(
     horses: Query<&Horse>,
     mut chip_fills: Query<(&ChipFill, &mut Node), Without<BarFill>>,
     mut chip_frames: Query<(&ChipFrame, &mut BorderColor), (Without<StandRow>, Without<ItemFrame>)>,
-    mut segs: Query<(&TachSeg, &mut BackgroundColor), (Without<StandBadge>, Without<StandRow>, Without<BlindOverlay>)>,
-    mut rows: Query<(&StandRow, &mut BackgroundColor, &mut BorderColor, &mut Visibility), (Without<TachSeg>, Without<StandBadge>, Without<BlindOverlay>, Without<StandGap>)>,
-    mut badges: Query<(&StandBadge, &mut BackgroundColor), (Without<TachSeg>, Without<StandRow>, Without<BlindOverlay>)>,
+    mut rows: Query<(&StandRow, &mut BackgroundColor, &mut BorderColor, &mut Visibility), (Without<StandBadge>, Without<BlindOverlay>, Without<StandGap>)>,
+    mut badges: Query<(&StandBadge, &mut BackgroundColor), (Without<StandRow>, Without<BlindOverlay>)>,
     mut gap: Query<&mut Visibility, (With<StandGap>, Without<StandRow>)>,
     mut item_frame: Query<(&mut BorderColor, &mut UiTransform), (With<ItemFrame>, Without<ChipFrame>, Without<StandRow>)>,
     mut slot: Local<(Option<Item>, f32)>,
@@ -973,25 +952,6 @@ fn hud_widgets(
             Some(_) => GOLD,
             None => Color::srgba(1.0, 1.0, 1.0, 0.2),
         });
-    }
-
-    // tachometer: scaled to YOUR horse. The white part fills to its own top speed; gold and red
-    // segments only light when a boost pushes past it, so the bar says how much extra you've got.
-    let top = (h.stats.top_speed * PACE).max(1.0);
-    let lit = ((h.speed.max(0.0) / (top * TACH_TOP_FRAC.recip())).clamp(0.0, 1.0) * TACH as f32).round() as usize;
-    for (sg, mut bg) in &mut segs {
-        bg.0 = if sg.0 < lit {
-            let k = sg.0 as f32 / TACH as f32;
-            if k < TACH_TOP_FRAC {
-                Color::srgb(1.0, 1.0, 1.0)
-            } else if k < 0.78 {
-                Color::srgb(1.0, 0.8, 0.2)
-            } else {
-                Color::srgb(1.0, 0.3, 0.15)
-            }
-        } else {
-            Color::srgba(1.0, 1.0, 1.0, 0.12)
-        };
     }
 
     // standings: top 3, then you if you're not in them

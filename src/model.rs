@@ -324,9 +324,9 @@ impl Builder<'_> {
 
 /// A per-horse coat: the breed's colour, nudged in hue, saturation and brightness. Plain horse breeds
 /// sometimes get a different natural coat entirely (bay, chestnut, black, grey, palomino, dun, cream).
-pub fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
-    use rand::Rng;
-    let mut rng = rand::thread_rng();
+pub fn vary_coat(breed: Breed, coat: Color, mane: Color, pick: u8) -> (Color, Color) {
+    use rand::{Rng, SeedableRng};
+    let mut rng = rand::rngs::StdRng::seed_from_u64(pick as u64 * 977 + breed as u64);
     let plain = matches!(breed, Breed::Thoroughbred | Breed::Mustang | Breed::Clydesdale | Breed::Long);
     if matches!(breed, Breed::MiniHorse | Breed::Greaser | Breed::Costume | Breed::Bull) {
         return (coat, mane);
@@ -347,7 +347,7 @@ pub fn vary_coat(breed: Breed, coat: Color, mane: Color) -> (Color, Color) {
         return (coat.mix(&Color::BLACK, rng.gen_range(0.0..0.35)), mane);
     }
     let h = Hsla::from(coat);
-    let jitter = |c: Hsla, rng: &mut rand::rngs::ThreadRng| Hsla::new((c.hue + rng.gen_range(-14.0..14.0)).rem_euclid(360.0), (c.saturation * rng.gen_range(0.75..1.25)).clamp(0.0, 1.0), (c.lightness * rng.gen_range(0.72..1.28)).clamp(0.03, 0.95), 1.0);
+    let jitter = |c: Hsla, rng: &mut rand::rngs::StdRng| Hsla::new((c.hue + rng.gen_range(-14.0..14.0)).rem_euclid(360.0), (c.saturation * rng.gen_range(0.75..1.25)).clamp(0.0, 1.0), (c.lightness * rng.gen_range(0.72..1.28)).clamp(0.03, 0.95), 1.0);
     let mh = Hsla::from(mane);
     (Color::from(jitter(h, &mut rng)), Color::from(jitter(mh, &mut rng)))
 }
@@ -364,7 +364,7 @@ pub fn spawn_horse_model(
 ) {
     let info = breed.info();
     // every horse its own shade (and some plain horses a different coat altogether)
-    let (coat_c, mut mane_c) = vary_coat(breed, info.coat, info.mane);
+    let (coat_c, mut mane_c) = vary_coat(breed, info.coat, info.mane, look.coat);
     if breed == Breed::MiniHorse && (look.shirt + look.hat) % 2 == 1 {
         // half of them are white and green (the same ones on everybody's screen)
         mane_c = Color::srgb(0.2, 0.85, 0.45);
