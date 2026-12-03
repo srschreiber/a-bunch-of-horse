@@ -21,7 +21,7 @@ pub const NUM_RACERS: usize = 15;
 pub const PACE: f32 = 1.35;
 /// Boost stacking soft cap: total boost approaches this (before PACE) however many you stack.
 const BOOST_SOFT: f32 = 45.0;
-/// Top-speed loss when fully out on the grass (before Mud Hooves).
+/// Top-speed loss when fully out on the grass.
 const OFFROAD_SLOW: f32 = 0.42;
 
 pub struct RacePlugin;
@@ -2496,8 +2496,8 @@ fn horse_physics(
         if h.mule_t > 0.0 {
             cap = cap.min(st.top_speed * 0.62);
         }
-        // grass off the dirt: a real speed tax (Mud Hooves upgrades shrink it)
-        cap *= 1.0 - OFFROAD_SLOW * h.offroad * st.wall_damage.clamp(0.35, 1.0);
+        // grass off the dirt: a real speed tax
+        cap *= 1.0 - OFFROAD_SLOW * h.offroad;
         cap *= PACE;
         if race.cloud {
             cap *= 1.45;

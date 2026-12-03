@@ -115,7 +115,7 @@ fn auto_advance(
                 run.skill_points += 1;
                 println!("[horse] shop bought skill point");
             }
-            let plan = [2usize, 11, 2, 7, 4, 2, 0, 11];
+            let plan = [UP_TOP_SPEED, UP_ACCEL, UP_TOP_SPEED, UP_HANDLING, UP_HEALTH, UP_TOP_SPEED, UP_CARROT, UP_ACCEL];
             let mut k = 0;
             while run.skill_points > 0 && k < 64 {
                 let i = plan[k % plan.len()];

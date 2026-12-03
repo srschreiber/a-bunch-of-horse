@@ -550,33 +550,31 @@ pub struct UpgradeDef {
     pub max: u8,
 }
 
-pub const NUM_UPGRADES: usize = 18;
-pub const UP_JOUST: usize = 17;
+pub const NUM_UPGRADES: usize = 13;
 /// Where every skill stat starts (out of 15).
 pub const BASE_LEVEL: u8 = 3;
-pub const UP_BLINDERS: usize = 16;
-pub const UP_SADDLE: usize = 14;
-pub const UP_SNEAKERS: usize = 15;
-pub const UP_SPONSOR: usize = 12;
-pub const UP_BOUNTY: usize = 13;
-pub const UP_HELMET: usize = 11;
-pub const UP_ACCEL: usize = 10;
-pub const UP_MULE_KICK: usize = 8;
-pub const UP_BUFFALO: usize = 9;
+pub const UP_CARROT: usize = 0;
+pub const UP_TOP_SPEED: usize = 1;
+pub const UP_HEALTH: usize = 2;
+pub const UP_SPURS: usize = 3;
+pub const UP_HANDLING: usize = 4;
+pub const UP_BUFFALO: usize = 5;
+pub const UP_ACCEL: usize = 6;
+pub const UP_SPONSOR: usize = 7;
+pub const UP_BOUNTY: usize = 8;
+pub const UP_SADDLE: usize = 9;
+pub const UP_SNEAKERS: usize = 10;
+pub const UP_BLINDERS: usize = 11;
+pub const UP_JOUST: usize = 12;
 
 pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     UpgradeDef { name: "Carrot", desc: "Bigger carrot (energy) bar and faster refill: longer Shift boosts.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Spur Recharge", desc: "Spur charges come back faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Top Speed", desc: "Faster flat-out. Every horse starts at 60% of its breed's top speed; max it to go past 100%.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Health Regen", desc: "Health comes back faster while you ride.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Health", desc: "More max health. Takes more hits to knock you off.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Spur Power", desc: "Each spur kicks harder.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Beans", desc: "Can of Beans blasts harder and leaves a bigger cloud.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Handling", desc: "Sharper steering and drifting.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Mule Kick", desc: "Mule Kick [C] recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Transformation", desc: "Your [Q] transformation lasts longer and recharges faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef { name: "Acceleration", desc: "Gets up to speed faster.", currency: Currency::Skill, base_cost: 1, max: 15 },
-    UpgradeDef { name: "Mud Hooves", desc: "Less slowdown when you run wide onto the grass.", currency: Currency::Skill, base_cost: 1, max: 15 },
     UpgradeDef {
         name: "Sponsor Deal",
         desc: "A feed store puts its logo on your horse. +20% cash from race points per level.",
@@ -942,22 +940,16 @@ impl Run {
             let lv = self.levels[i] as f32;
             if UPGRADES[i].currency == Currency::Skill { (lv - BASE_LEVEL as f32).max(0.0) } else { lv }
         };
-        s.max_energy += 10.0 * l(0);
-        s.energy_regen += 0.75 * l(0);
-        s.spur_cooldown -= 0.22 * l(1);
+        s.max_energy += 10.0 * l(UP_CARROT);
+        s.energy_regen += 0.75 * l(UP_CARROT);
         // Everyone starts slow: 60% of the breed's top speed, up to 112% at 15 points.
-        s.top_speed *= 0.6 + 0.035 * l(2);
-        s.health_regen += 0.3 * l(3);
-        s.max_health += 9.0 * l(4);
-        s.spur_power += 0.06 * l(5);
-        s.rocket_time += 0.25 * l(6);
-        s.fart_scale += 0.07 * l(6);
-        s.handling *= 1.0 + 0.055 * l(7);
-        s.kick_recharge -= 0.9 * l(UP_MULE_KICK);
+        s.top_speed *= 0.6 + 0.035 * l(UP_TOP_SPEED);
+        s.max_health += 9.0 * l(UP_HEALTH);
+        s.spur_power += 0.06 * l(UP_SPURS);
+        s.handling *= 1.0 + 0.055 * l(UP_HANDLING);
         s.buffalo_time += 0.3 * l(UP_BUFFALO);
         s.buffalo_recharge -= 1.2 * l(UP_BUFFALO);
         s.accel *= 1.0 + 0.08 * l(UP_ACCEL);
-        s.wall_damage *= 0.95f32.powf(l(UP_HELMET));
         s.bounty = 1.0 + 0.2 * l(UP_BOUNTY);
         s.sponsor = self.levels[UP_SPONSOR];
         s.weapon = self.weapon;
