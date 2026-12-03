@@ -582,7 +582,8 @@ fn drive_anims(
         } else if a.fall > 0.3 {
             (DEATH, 1.4, false)
         } else if a.kick > 0.1 {
-            (KICK, 1.5, false)
+            // quick into it, hold the pose with both legs out, then down
+            (KICK, if a.kick > 0.68 { 2.2 } else if a.kick > 0.42 { 0.25 } else { 1.5 }, false)
         } else if a.fold > 0.5 || (a.air - a.deck > 0.15 && a.wings < 0.5) || a.rear > 0.3 {
             (JUMP, 1.6, true)
         } else if a.speed > 12.0 {
@@ -1198,11 +1199,11 @@ fn dress_rider(
                             p(c, &ma.cube, &metal, t(0.0, 0.36, 0.2, 0.6, 0.5, 0.5));
                             p(c, &ma.cube, &wood, t(0.0, -0.02, -0.45, 0.22, 0.4, 1.1).with_rotation(Quat::from_rotation_x(-0.25)));
                         });
-                        c.spawn((Transform::from_scale(Vec3::new(1.5, 1.5, 1.5)), Visibility::Hidden, Held(2))).with_children(|c| {
+                        c.spawn((Transform::from_scale(Vec3::new(2.4, 2.4, 2.1)), Visibility::Hidden, Held(2))).with_children(|c| {
                             for k in 0..6 {
                                 let z = 0.3 + 0.3 * k as f32;
                                 let bend = 0.02 * (k * k) as f32;
-                                p(c, &ma.cube, &steel, t(0.0, 0.05 + bend, z, 0.035, 0.15 - 0.012 * k as f32, 0.34).with_rotation(Quat::from_rotation_x(-0.06 * k as f32)));
+                                p(c, &ma.cube, &steel, t(0.0, 0.05 + bend, z, 0.06, 0.26 - 0.02 * k as f32, 0.36).with_rotation(Quat::from_rotation_x(-(0.133 * k as f32).atan())));
                             }
                             p(c, &ma.cyl, &brass, t(0.0, 0.05, 0.12, 0.34, 0.05, 0.34).with_rotation(along));
                             p(c, &ma.cyl, &wood, t(0.0, 0.0, -0.06, 0.1, 0.36, 0.1).with_rotation(along));
@@ -1282,12 +1283,15 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
     use std::f32::consts::{PI, TAU};
     let v = Vec3::new;
     let run = (a.speed / 18.0).clamp(0.0, 1.0) * (1.0 - a.fold);
-    let up = (a.phase - 0.6).sin().abs() * run;
+    let up = (a.stride() - 0.6).sin().abs() * run;
     let mix = |x: Vec3, y: Vec3, k: f32| x.lerp(y, k.clamp(0.0, 1.0));
     let u = 1.0 - a.spur;
     let spurring = a.spur > 0.0;
     let ahead = v(a.aim.sin(), 0.0, a.aim.cos());
     let thrown = a.weapon >= 3;
+    // the left hand doesn't let go of the carrot for anything
+    let free = 1.0 - a.carrot;
+    let flinch = v(-0.8, 0.3 * (t * 13.0).sin(), 0.4);
     // thrown off: all four limbs going round
     if a.pop >= 0.0 {
         let s = match kind {
@@ -1308,7 +1312,7 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
         BoneKind::LowerLeg(s) if a.chariot => v(s * 0.04, -1.0, -0.1 - 0.3 * up),
         BoneKind::UpperLeg(s) => {
             // knees ride up and out as they come out of the saddle
-            let ride = if a.thin { v(0.42 * s, -0.5 - 0.2 * up, 0.75) } else { v(s, -0.32 - 0.2 * up, 0.42) };
+            let ride = if a.thin { v(0.85 * s, -0.35 - 0.2 * up, 0.6) } else { v(s, -0.32 - 0.2 * up, 0.42) };
             mix(ride, v(s, 0.12, 0.3), kick_out(u) * spurring as u8 as f32)
         }
         BoneKind::LowerLeg(s) => {
@@ -1324,18 +1328,22 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
         }
         // ---- left arm: the reins, pumping with the stride
         BoneKind::UpperArm(s) if s > 0.0 => {
-            let pump = a.phase.sin() * run;
+            let pump = a.stride().sin() * run;
             let mut d = v(0.3, -0.8, 0.45 + 0.3 * pump);
             if !thrown && a.weapon != 2 {
                 d = mix(d, v(0.2, -0.75, 0.55), a.reload);
+            }
+            if a.weapon < 2 {
+                // the other hand holds the gun up
+                d = mix(d, ahead + v(-0.25, -0.45, 0.0), a.aiming * (1.0 - a.reload));
             }
             d = mix(d, v(0.15, -0.2, 1.0), a.carrot);
             if spurring && a.carrot < 0.5 {
                 d = if a.chariot { whip_arm(a.spur) } else { mix(d, v(0.75, 0.75, 0.0), (a.spur * PI).sin() * 1.6) };
             }
-            d = mix(d, v(0.35, 0.15, 0.95), a.blind);
-            d = mix(d, v(0.8, 0.8, 0.3 * (t * 13.0).sin()), a.hurt);
-            mix(d, v(0.45, 1.0, 0.0), a.cheer)
+            d = mix(d, v(0.35, 0.15, 0.95), a.blind * free);
+            d = mix(d, v(0.8, 0.8, 0.3 * (t * 13.0).sin()), a.hurt * free);
+            mix(d, v(0.45, 1.0, 0.0), a.cheer * free)
         }
         BoneKind::LowerArm(s) if s > 0.0 => {
             let mut d = v(-0.3, 0.05, 1.0);
@@ -1343,27 +1351,31 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
                 // ramming the next one down the barrel
                 d = mix(d, v(-0.7, 0.45 + 0.45 * (t * 11.0).sin(), 0.75), a.reload);
             }
+            if a.weapon < 2 {
+                d = mix(d, ahead + v(-0.75, -0.1, 0.0), a.aiming * (1.0 - a.reload));
+            }
             d = mix(d, v(0.05, 0.1, 1.0), a.carrot);
             if spurring && a.carrot < 0.5 {
                 // yee, and indeed, haw
                 d = if a.chariot { whip_arm(a.spur) } else { mix(d, v(0.5 * (t * 22.0).sin(), 1.0, 0.1), (a.spur * PI).sin() * 1.6) };
             }
             // forearm across the eyes
-            d = mix(d, v(-1.0, 0.45, 0.05), a.blind);
-            d = mix(d, v(0.3 * (t * 17.0).sin(), 1.0, 0.2), a.hurt);
-            mix(d, v(0.0, 1.0, 0.35 * (t * 9.0).sin()), a.cheer)
+            d = mix(d, v(-1.0, 0.45, 0.05), a.blind * free);
+            d = mix(d, v(0.3 * (t * 17.0).sin(), 1.0, 0.2), a.hurt * free);
+            mix(d, v(0.0, 1.0, 0.35 * (t * 9.0).sin()), a.cheer * free)
         }
         // ---- right arm: whatever's in the hand
         BoneKind::UpperArm(_) => {
-            let carry = v(-0.4, -0.85, 0.25 + 0.15 * a.phase.sin() * run);
+            let carry = v(-0.4, -0.85, 0.25 + 0.15 * a.stride().sin() * run);
             let d = match a.weapon {
                 2 if a.shoot > 0.0 => slash(a.shoot),
                 2 => mix(carry, v(-0.85, -0.2, 0.2), a.aiming),
                 3 | 4 if a.shoot > 0.0 => lob(a.shoot, ahead),
                 3 | 4 => mix(carry, v(-0.65, 0.35, -0.45), a.aiming),
-                _ => mix(carry, ahead + v(-0.05, -0.12 + 0.55 * a.shoot * a.shoot, 0.0), a.aiming),
+                _ => mix(carry, ahead + v(-0.05, -0.12 + 0.75 * recoil(a.shoot), 0.0), a.aiming),
             };
             let d = mix(d, v(-0.25, -0.85, 0.4), a.reload);
+            let d = mix(d, flinch, 0.7 * a.blind);
             let d = mix(d, v(-0.8, 0.7, 0.3 * (t * 13.0).cos()), a.hurt);
             mix(d, v(-0.45, 1.0, 0.0), a.cheer)
         }
@@ -1374,9 +1386,10 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
                 2 => mix(carry, v(-0.25, 0.9, 0.2), a.aiming),
                 3 | 4 if a.shoot > 0.0 => lob((a.shoot - 0.08).max(0.0), ahead),
                 3 | 4 => mix(carry, v(0.1, 1.0, -0.15), a.aiming),
-                _ => mix(carry, ahead + v(0.0, 0.03 + 1.1 * a.shoot * a.shoot, 0.0), a.aiming),
+                _ => mix(carry, ahead + v(0.0, 0.03 + 1.5 * recoil(a.shoot), 0.0), a.aiming),
             };
             let d = mix(d, v(0.4, 0.3, 0.85), a.reload);
+            let d = mix(d, flinch, 0.7 * a.blind);
             let d = mix(d, v(0.3 * (t * 15.0).sin(), 1.0, 0.2), a.hurt);
             mix(d, v(0.0, 1.0, 0.1), a.cheer)
         }
@@ -1386,9 +1399,10 @@ fn riding(a: &HorseAnim, kind: BoneKind, t: f32) -> Option<Vec3> {
                 2 if a.shoot > 0.0 => slash((a.shoot - 0.15).max(0.0)),
                 2 => v(0.15, 1.0, 0.3),
                 3 | 4 => v(0.1, 0.9, 0.4),
-                _ => mix(v(0.1, 0.8, 0.6), ahead + v(0.0, 1.3 * a.shoot * a.shoot, 0.0), a.aiming),
+                _ => mix(v(0.1, 0.8, 0.6), ahead + v(0.0, 1.8 * recoil(a.shoot), 0.0), a.aiming),
             };
             let d = mix(d, v(0.45, 0.85, 0.35), if a.weapon < 2 { a.reload } else { 0.0 });
+            let d = mix(d, flinch, 0.7 * a.blind);
             mix(d, v(0.1 * (t * TAU).sin(), 1.0, 0.1), a.cheer.max(a.hurt))
         }
         _ => return None,
@@ -1404,10 +1418,16 @@ fn kick_out(u: f32) -> f32 {
     if w < 0.55 { (w / 0.55 * std::f32::consts::FRAC_PI_2).sin() } else { (1.0 - (w - 0.55) / 0.16).clamp(0.0, 1.0) }
 }
 
+/// Guns: the shot goes off on target, then the barrel goes up.
+fn recoil(shoot: f32) -> f32 {
+    let u = 1.0 - shoot;
+    ((u - 0.12) / 0.13).clamp(0.0, 1.0) * (1.0 - u)
+}
+
 /// The sabre (from 1 to 0 through the swing): round from behind the right shoulder to the far side of the horse.
 fn slash(shoot: f32) -> Vec3 {
-    let u = ((1.0 - shoot) * 1.6).min(1.0);
-    let th = -2.3 + 3.7 * u * u * (3.0 - 2.0 * u);
+    let u = ((0.8 - shoot) / 0.6).clamp(0.0, 1.0);
+    let th = -2.6 + 4.6 * u * u * (3.0 - 2.0 * u);
     Vec3::new(th.sin(), 0.35 - 0.5 * u, th.cos())
 }
 
@@ -1516,10 +1536,10 @@ fn pose_rider(
             BoneKind::Head if b.passenger => Quat::from_rotation_y((t * 0.9).sin() * 0.7) * Quat::from_rotation_x(-0.15 * run),
             BoneKind::Torso => {
                 // forward with the gallop, round to the target, back with the recoil or a knock
-                let beat = (a.phase - 0.6).sin().abs() * run;
+                let beat = (a.stride() - 0.6).sin().abs() * run;
                 let twist = 0.2 * a.look + 0.4 * a.aim * a.aiming;
-                let pitch = 0.06 + 0.3 * run - 0.2 * beat - 0.28 * a.shoot * a.aiming - 0.45 * a.hurt - 0.3 * (a.spur * std::f32::consts::PI).sin() - 0.15 * a.cheer;
-                let ride = Quat::from_rotation_y(twist) * Quat::from_rotation_z(0.07 * a.phase.sin() * run) * Quat::from_rotation_x(pitch);
+                let pitch = 0.06 + 0.3 * run - 0.2 * beat - 0.4 * recoil(a.shoot) * a.aiming - 0.45 * a.hurt - 0.4 * a.blind - 0.3 * (a.spur * std::f32::consts::PI).sin() - 0.15 * a.cheer;
+                let ride = Quat::from_rotation_y(twist) * Quat::from_rotation_z(0.07 * a.stride().sin() * run) * Quat::from_rotation_x(pitch);
                 // shoulders stay put while the hips go round: the body leans back over them
                 let hips = hula(t);
                 ride.slerp(Quat::from_rotation_z(hips.x * 1.3) * Quat::from_rotation_x(-hips.z * 1.3), a.dance)
@@ -1527,7 +1547,7 @@ fn pose_rider(
             BoneKind::Head => {
                 let dazed = a.blind * (t * 11.0).sin() * 0.35;
                 let look = if a.aiming > 0.5 { a.aim * 0.5 } else { 0.6 * a.look };
-                Quat::from_rotation_y((look + dazed).clamp(-1.2, 1.2)) * Quat::from_rotation_x(-0.2 * run + 0.12 * (a.phase - 0.6).sin().abs() * run + 0.4 * a.nod + 0.35 * a.blind)
+                Quat::from_rotation_y((look + dazed).clamp(-1.2, 1.2)) * Quat::from_rotation_x(-0.2 * run + 0.12 * (a.stride() - 0.6).sin().abs() * run + 0.4 * a.nod + 0.35 * a.blind)
             }
             _ => {
                 let Some(dir) = if b.costume { crawl(a, b.kind, t) } else { limb(a, b.kind, t) }.and_then(|d| d.try_normalize()) else { continue };
@@ -1573,7 +1593,7 @@ fn pose_rider(
             }
             continue;
         }
-        let hop = if a.pop >= 0.0 { 0.0 } else if a.chariot { -0.12 * (a.phase - 0.6).sin().abs() * (a.speed / 18.0).min(1.0) } else { rider_hop(a) };
+        let hop = if a.pop >= 0.0 { 0.0 } else if a.chariot { -0.12 * (a.stride() - 0.6).sin().abs() * (a.speed / 18.0).min(1.0) } else { rider_hop(a) };
         if let Ok(mut st) = tfs.get_mut(b.scene) {
             // dancing: up on their feet, turned side on
             st.rotation = flip() * Quat::from_rotation_y(a.dance * std::f32::consts::FRAC_PI_2);

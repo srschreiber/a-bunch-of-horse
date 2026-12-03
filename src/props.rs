@@ -1014,7 +1014,12 @@ pub struct Bigfoot {
     /// seconds since the catch (-1 = still chasing)
     caught: f32,
     dir: Vec2,
+    /// seconds on this rider's tail
+    chase: f32,
 }
+
+/// How long you've got to pass somebody.
+const CHASE: f32 = 8.0;
 
 #[derive(Component)]
 struct NeedsBody;
@@ -1023,7 +1028,7 @@ pub fn send_bigfoot(commands: &mut Commands, target: Entity, from: Vec2) {
     commands.spawn((
         Transform::from_translation(v3(from, ground(from))).with_scale(Vec3::splat(1.3)),
         Visibility::default(),
-        Bigfoot { target, pos: from, t: 0.0, caught: -1.0, dir: Vec2::Y },
+        Bigfoot { target, pos: from, t: 0.0, caught: -1.0, dir: Vec2::Y, chase: 0.0 },
         NeedsBody,
         PropView(7.5),
         DespawnOnExit(GameState::Race),
@@ -1048,25 +1053,58 @@ fn bigfoot_hunts(
     mut feed: ResMut<crate::race::Feed>,
     mut shake: ResMut<crate::race::CamShake>,
     mut sfx: ResMut<crate::audio::SfxQueue>,
+    net: Res<crate::net::Net>,
 ) {
     let dt = time.delta_secs().min(0.05);
+    let client = net.is_client();
+    let hunted: Vec<Entity> = feet.iter().filter(|f| f.1.caught < 0.0).map(|f| f.1.target).collect();
     for (e, mut b, mut tr, needs) in &mut feet {
         if needs {
             commands.entity(e).remove::<NeedsBody>().with_children(|c| crate::bigfoot::build(c, &server));
         }
         b.t += dt;
         if b.caught < 0.0 {
+            // whoever's last is fine by him: pass somebody and he changes his mind
+            if client {
+                if horses.get(b.target).is_ok_and(|(_, h)| !h.doomed && h.eliminated.is_none()) {
+                    match horses.iter().find(|(o, h)| h.doomed && h.eliminated.is_none() && !hunted.contains(o)) {
+                        Some((o, _)) => b.target = o,
+                        None => b.caught = 1.5,
+                    }
+                }
+            } else if b.t < 25.0 {
+                let mine = horses.get(b.target).map(|(_, h)| h.progress).unwrap_or(f32::MIN);
+                let last = horses
+                    .iter()
+                    .filter(|(o, h)| !hunted.contains(o) && !h.doomed && h.eliminated.is_none() && h.finished.is_none() && h.progress < mine - 3.0)
+                    .min_by(|a, b| a.1.progress.total_cmp(&b.1.progress))
+                    .map(|(o, _)| o);
+                if let Some(o) = last {
+                    if let Ok((_, mut h)) = horses.get_mut(b.target) {
+                        h.doomed = false;
+                        callout.say_to(if h.human { h.slot } else { 255 }, "YOU PASSED SOMEBODY. he wants them now.", Color::srgb(0.35, 0.95, 0.45), 2.2);
+                    }
+                    if let Ok((_, mut h)) = horses.get_mut(o) {
+                        h.doomed = true;
+                        callout.say_to(if h.human { h.slot } else { 255 }, "BIGFOOT WANTS YOU NOW. PASS SOMEBODY!", RED_C, 2.5);
+                        feed.push(format!("BIGFOOT has changed his mind. it's {} now.", h.name));
+                    }
+                    b.target = o;
+                    b.chase = b.chase.min(CHASE - 4.0);
+                }
+            }
+            b.chase += dt;
             let tgt = horses.get(b.target).ok().map(|(_, h)| (h.pos, h.speed, h.finished.is_some(), h.eliminated.is_some()));
             match tgt {
                 Some((tp, tsp, finished, gone)) if !finished && !gone => {
                     let d = tp - b.pos;
                     let dist = d.length();
                     b.dir = d / dist.max(0.01);
-                    // always faster than you
-                    let sp = (tsp.abs() * 1.35).max(60.0);
+                    // always faster than you, but he takes his time about it
+                    let sp = (tsp.abs() + dist / (CHASE - b.chase).max(0.35)).max(20.0);
                     let step = b.dir * (sp * dt).min(dist);
                     b.pos += step;
-                    if dist < 3.5 {
+                    if dist < 3.5 && !client {
                         b.caught = 0.0;
                         if let Ok((_, mut h)) = horses.get_mut(b.target) {
                             let h = &mut *h;
@@ -1083,6 +1121,7 @@ fn bigfoot_hunts(
                     }
                 }
                 // they got away (finished) or are already out: give up
+                Some((tp, _, _, true)) if client && tp.distance(b.pos) < 30.0 => b.caught = 0.0,
                 _ => b.caught = 1.5,
             }
             let hop = (b.t * 14.0).sin().abs() * 0.5;

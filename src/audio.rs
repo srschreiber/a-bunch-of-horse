@@ -35,6 +35,8 @@ impl Plugin for AudioFxPlugin {
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Sfx {
     Boom,
+    /// A poop bomb lands: less bang, more splat.
+    Poop,
     Snap,
     Thud,
     /// You ran into a hurdle / cow: "That's a bunch of horse."
@@ -480,7 +482,7 @@ fn race_sounds(
             }
         }
 
-        if cur.spur_t > prev.spur_t + 0.5 {
+        if cur.spur_t > prev.spur_t + 0.5 && (is_p || d < 22.0) {
             play(&mut commands, &sounds.whip, 0.6 * att, rng.gen_range(0.9..1.1));
             if is_p || rng.gen_bool(0.3) {
                 play(&mut commands, &rnd(&sounds.whinny), 0.45 * att, pitch * rng.gen_range(0.9..1.15));
@@ -525,7 +527,7 @@ fn race_sounds(
                 announce(&mut commands, "buffalo", is_p, &mut ann);
             }
         }
-        if cur.kick_anim > prev.kick_anim + 0.5 && (is_p || d < 40.0) {
+        if cur.kick_anim > prev.kick_anim + 0.5 && is_p {
             announce(&mut commands, "kick", true, &mut ann);
         }
         // the hooves land a moment after the kick starts
@@ -545,7 +547,7 @@ fn race_sounds(
             play(&mut commands, &sounds.whoosh, 0.6, rng.gen_range(0.9..1.2));
         }
         if is_p && cur.gas > prev.gas + 5.0 {
-            play(&mut commands, &sounds.munch, 0.6, rng.gen_range(0.9..1.2));
+            play(&mut commands, &sounds.munch, 1.5, rng.gen_range(0.9..1.2));
         }
         // carrot fully charged: crunch + rising two-note chime, so you know SHIFT is worth pressing
         if is_p && cur.carrot_full && !prev.carrot_full {
@@ -555,7 +557,7 @@ fn race_sounds(
             play(&mut commands, &sounds.bling, 0.45, 1.0);
         }
         if is_p && cur.lap > prev.lap && cur.lap > 0 && cur.lap < LAPS {
-            play(&mut commands, &sounds.bell, 0.5, 1.0);
+            play(&mut commands, &sounds.bell, 1.2, 1.0);
             if cur.lap == LAPS - 1 {
                 announce(&mut commands, "finallap", true, &mut ann);
             }
@@ -611,8 +613,13 @@ fn race_sounds(
         let att = (1.0 - d / 120.0).clamp(0.15, 1.0);
         match kind {
             Sfx::Boom => {
-                play(&mut commands, &rnd(&sounds.boom), 1.0 * att, rng.gen_range(0.9..1.1));
-                play(&mut commands, &rnd(&sounds.farts), 0.8 * att, 0.6);
+                let far = (1.0 - d / 170.0).clamp(0.0, 1.0);
+                play(&mut commands, &rnd(&sounds.boom), 1.0 * far, rng.gen_range(0.9..1.1));
+            }
+            Sfx::Poop => {
+                let att = (1.0 - d / 130.0).clamp(0.0, 1.0);
+                play(&mut commands, &rnd(&sounds.boom), 0.6 * att, 1.2);
+                play(&mut commands, &rnd(&sounds.farts), 0.9 * att, 0.6);
                 if d < 60.0 && rng.gen_bool(0.5) {
                     announce(&mut commands, "poop", false, &mut ann);
                 }

@@ -14,6 +14,7 @@ mod hair;
 mod hud;
 mod icons;
 mod items;
+mod loom;
 mod pad;
 mod props;
 mod menus;
@@ -114,8 +115,11 @@ fn main() {
             bevy::diagnostic::LogDiagnosticsPlugin { wait_duration: std::time::Duration::from_secs(10), ..default() },
         ));
     }
+    let plugins = DefaultPlugins.build();
+    // (a controller belongs to whoever is playing, not to a hidden test run)
+    let plugins = if test_window { plugins.disable::<bevy::gilrs::GilrsPlugin>() } else { plugins };
     app
-        .add_plugins(DefaultPlugins.set(AssetPlugin { file_path: asset_dir(), ..default() }).set(WindowPlugin {
+        .add_plugins(plugins.set(AssetPlugin { file_path: asset_dir(), ..default() }).set(WindowPlugin {
             primary_window: Some(Window {
                 title: if test_window { "HORSE (automated test)".into() } else { "HORSE".into() },
                 resolution: if testing && std::env::var("HORSE_SHOTS").is_err() { WindowResolution::new(480, 270) } else { WindowResolution::new(1600, 900) },
@@ -140,7 +144,7 @@ fn main() {
         .init_resource::<SkyMat>()
         .add_systems(Startup, (setup_global, time_scale))
         .add_plugins((menus::MenusPlugin, race::RacePlugin, hud::HudPlugin, audio::AudioFxPlugin, net::NetPlugin, real::RealModelsPlugin, items::ItemsPlugin, speedfx::SpeedFxPlugin, pad::PadPlugin, props::PropsPlugin, foley::FoleyPlugin, bigfoot::BigfootPlugin, carry::CarryPlugin, icons::IconPlugin))
-        .add_plugins((hair::HairPlugin, gags::GagsPlugin, crackers::CrackersPlugin))
+        .add_plugins((hair::HairPlugin, gags::GagsPlugin, crackers::CrackersPlugin, loom::LoomPlugin))
         .init_resource::<catchphrase::Catchphrase>()
         .init_resource::<catchphrase::PhraseBank>()
         .add_systems(Update, (model::animate_parts, debug_shots, toggle_fullscreen, follow_sky, catchphrase::poll_catchphrase, catchphrase::sync_phrase_bank))
@@ -265,13 +269,20 @@ fn debug_shots(
     state: Res<State<GameState>>,
     mut next_at: Local<f32>,
     mut n: Local<u32>,
+    mut clock: ResMut<Time<Virtual>>,
 ) {
     let Ok(dir) = std::env::var("HORSE_SHOTS") else { return };
     let t = time.elapsed_secs();
-    if t < 2.0 || t < *next_at {
+    let env = |k: &str, d: f32| std::env::var(k).ok().and_then(|s| s.parse().ok()).unwrap_or(d);
+    let every = env("HORSE_SHOT_EVERY", 3.0);
+    if t < env("HORSE_SHOT_AFTER", 2.0) || t < *next_at {
         return;
     }
-    *next_at = t + 3.0;
+    if every < 1.0 {
+        // close together, to study an animation: slow right down so saving them can keep up
+        clock.set_relative_speed(0.2);
+    }
+    *next_at = t + every;
     *n += 1;
     let path = format!("{dir}/shot_{:03}_{:?}.png", *n, state.get());
     commands

@@ -15,7 +15,7 @@ use crate::audio::{Sfx, SfxQueue};
 use crate::net::Net;
 use crate::{AutoPlay, GameState, MainCamera, SkyMat};
 
-pub const FALL_TIME: f32 = 2.6;
+pub const FALL_TIME: f32 = 2.0;
 pub const NUM_RACERS: usize = 20;
 /// Global pace multiplier: everything goes this much faster than the breed stats say.
 pub const PACE: f32 = 1.35;
@@ -46,7 +46,7 @@ impl Plugin for RacePlugin {
                 (
                     crate::items::pre_physics,
                     update_locks,
-                    horse_physics,
+                    (soften_hits, horse_physics, note_speed).chain(),
                     crate::items::apply_item_uses,
                     crate::items::item_sim,
                     hurdle_hits,
@@ -434,6 +434,11 @@ pub struct Horse {
     poop_now: bool,
     /// Spinning out (tornado, trample, pigeon): no steering.
     pub spin_t: f32,
+    /// Last time you were on the course: track point, shortcut and its point, lap (R puts you back there).
+    good: Option<(usize, Option<usize>, usize, i32)>,
+    /// Speed a hit is still taking off you, bit by bit, and the speed you had before it (see soften_hits).
+    jolt: f32,
+    was_speed: f32,
     /// Moonshine: big speed, wobbly steering.
     pub drunk_t: f32,
     /// Slipstream charge (negative = cooldown).
@@ -578,10 +583,19 @@ pub struct Callout {
     pub local_slot: u8,
     /// Callouts meant for other (networked) players: (slot, text, color, secs). Drained by the net layer.
     pub remote: Vec<(u8, String, Color, f32)>,
+    /// Good news that came in while a warning was up.
+    pub later: Option<(String, Color, f32)>,
 }
 
 impl Callout {
     pub fn say(&mut self, s: impl Into<String>, c: Color, t: f32) {
+        // a warning stays up until it's over: chatter is dropped, anything important waits its turn
+        if self.color == RED && self.t > 0.3 && c != RED {
+            if t >= 2.0 {
+                self.later = Some((s.into(), c, t));
+            }
+            return;
+        }
         self.text = s.into();
         self.color = c;
         self.t = t;
@@ -1081,6 +1095,9 @@ fn setup_race(
                     swarm_now: false,
                     poop_now: false,
                     spin_t: 0.0,
+                    good: None,
+                    jolt: 0.0,
+                    was_speed: 0.0,
                     drunk_t: 0.0,
                     draft_t: 0.0,
                     seg: None,
@@ -1124,7 +1141,8 @@ fn setup_race(
         cloud: map.cloud,
         chariot,
         eliminator: mode == GameMode::Eliminator,
-        elim_t: ELIM_EVERY,
+        // (time to sort yourselves out before the first one goes)
+        elim_t: ELIM_EVERY + 18.0,
         alive: NUM_RACERS,
         ..default()
     };
@@ -1635,12 +1653,25 @@ fn spook_fear(time: Res<Time>, race: Res<RaceState>, track: Res<Track>, mut call
 /// Eliminated riders lie there a moment, then vanish (no bodies littering the track all race).
 fn hide_eliminated(race: Res<RaceState>, cam: Query<&Transform, (With<MainCamera>, Without<Horse>)>, mut q: Query<(&Horse, &Transform, &mut Visibility)>) {
     let eye = cam.single().map(|t| t.translation).unwrap_or(Vec3::splat(1.0e6));
+    let me = q.iter().find(|x| x.0.is_player).map(|(h, t, _)| t.translation + Vec3::Y * (2.8 + h.air()));
     for (h, tr, mut vis) in &mut q {
         let gone = h.eliminated.is_some_and(|t| race.time - t > 1.6);
+        // or sitting right between you and your own horse (nose, saddle or backside)
+        let blocks = me.is_some_and(|m| {
+            let (line, r) = (m - eye, if *vis == Visibility::Hidden { 2.1 } else { 1.6 });
+            let len = line.length().max(0.1);
+            len < 25.0 && [-2.0f32, 0.0, 2.0].iter().any(|o| {
+                let p = tr.translation + v3(fwd(h.heading), 0.0) * *o + Vec3::Y * (2.8 + h.air()) - eye;
+                let along = p.dot(line / len);
+                along > -1.0 && along < len * 0.75 && (p - line / len * along).length() < r
+            })
+        });
         // somebody riding right through the camera: get them out of the way
         let d = (tr.translation + Vec3::Y * (2.0 + h.air())).distance(eye);
         let near = if h.plowing() { 6.2 } else { 4.4 } + if *vis == Visibility::Hidden { 0.7 } else { 0.0 };
-        let want = if gone || (!h.is_player && d < near) { Visibility::Hidden } else { Visibility::Inherited };
+        // or poking a giant carrot into it
+        let carrot = h.nitrous_on && (tr.translation + v3(fwd(h.heading), 0.0) * 4.5 + Vec3::Y * (4.5 + h.air())).distance(eye) < 4.0;
+        let want = if gone || (!h.is_player && (d < near || carrot || blocks)) { Visibility::Hidden } else { Visibility::Inherited };
         if *vis != want {
             *vis = want;
         }
@@ -1668,7 +1699,7 @@ fn eliminator_tick(time: Res<Time>, mut commands: Commands, mut race: ResMut<Rac
             println!("[horse] eliminated: {} at {:.0}s (bigfoot dispatched)", h.name, race.time);
         }
         if h.human {
-            callout.say_to(h.slot, "LAST PLACE. something large is running at you from the trees.", RED, 3.0);
+            callout.say_to(h.slot, "BIGFOOT IS COMING. PASS SOMEBODY. he's not picky.", RED, 3.0);
         }
         feed.push(format!("{} is last. BIGFOOT has been released.", h.name));
         let f = fwd(h.heading);
@@ -1686,11 +1717,31 @@ fn reset_to_track(h: &mut Horse, track: &Track) {
     h.heading = heading_of(track.tan[i]);
     h.move_h = h.heading;
     h.drifting = false;
-    h.speed = 0.0;
+    // (already trotting)
+    h.speed = 14.0;
+    h.jolt = 0.0;
     h.invuln_t = 1.5;
     h.trap_t = 0.0;
     h.blind_t = 0.0;
     h.brain.stuck = 0.0;
+}
+
+/// R: back to the last bit of road you were on, shortcuts and the Sky Road included.
+fn reset_to_last(h: &mut Horse, track: &Track) {
+    let Some((idx, on, bidx, lap)) = h.good else { return reset_to_track(h, track) };
+    h.idx = idx;
+    h.lap = lap;
+    reset_to_track(h, track);
+    if let Some(br) = on.and_then(|b| track.branches.get(b)) {
+        h.on = on;
+        h.bidx = bidx;
+        h.pos = br.pts[bidx];
+        h.heading = heading_of(br.tan[bidx]);
+        h.move_h = h.heading;
+        if br.kind == Shortcut::SkyRoad {
+            h.deck = (br.elev[bidx] - ground(h.pos)).max(0.0);
+        }
+    }
 }
 
 fn countdown(
@@ -2161,9 +2212,43 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             // Pack pressure: AI riders well behind the leading AI dig in a little, so an all-AI front
             // doesn't string out. Small, so the sharper rider still pulls clear.
             let pack = ((ai_lead - h.progress - 40.0) / 1800.0).clamp(0.0, 0.035);
-            let push = (gap / 350.0).clamp(-0.025 * (1.0 - press), 0.055 + 0.055 * press) + 0.025 * press;
+            let push = (gap / 900.0).clamp(-0.025 * (1.0 - press), 0.055 + 0.055 * press) + 0.025 * press;
             (1.0 + push + pack) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
         };
+    }
+}
+
+/// A chariot comes round in a long, wide slide, not on the spot.
+const CHARIOT_SLIDE: f32 = 0.55;
+
+/// How much of the speed a hit would take actually goes.
+const HIT_SLOW: f32 = 0.45;
+
+/// Getting hit is a shove, not a wall: whatever took speed off you since the last frame takes less than half
+/// of it, over a moment. (Knocked right off is still knocked right off.)
+fn soften_hits(time: Res<Time>, mut q: Query<&mut Horse>) {
+    let dt = time.delta_secs().min(0.05);
+    for mut h in &mut q {
+        if h.fall_t > 0.0 || h.eliminated.is_some() {
+            h.jolt = 0.0;
+            continue;
+        }
+        let loss = h.was_speed - h.speed;
+        if loss > 1.0 && h.speed >= 0.0 {
+            h.speed = h.was_speed;
+            h.jolt = h.jolt.max(loss * HIT_SLOW);
+        }
+        if h.jolt > 0.0 {
+            let d = (h.jolt * 7.0 * dt + 2.0 * dt).min(h.jolt);
+            h.speed = (h.speed - d).max(0.0);
+            h.jolt -= d;
+        }
+    }
+}
+
+fn note_speed(mut q: Query<&mut Horse>) {
+    for mut h in &mut q {
+        h.was_speed = h.speed;
     }
 }
 
@@ -2192,7 +2277,7 @@ fn horse_physics(
         let ctl = h.ctl;
         h.kick_now = false;
         h.kick_anim = (h.kick_anim - dt / 0.85).max(0.0);
-        h.shoot_anim = (h.shoot_anim - dt * 2.5).max(0.0);
+        h.shoot_anim = (h.shoot_anim - dt * 1.8).max(0.0);
         h.fire_now = false;
         h.swarm_now = false;
         h.poop_now = false;
@@ -2319,7 +2404,7 @@ fn horse_physics(
             }
         } else {
             if ctl.reset {
-                reset_to_track(h, &track);
+                if h.human && !race.deathmatch { reset_to_last(h, &track) } else { reset_to_track(h, &track) }
             }
             let was_full = h.energy >= st.max_energy;
             h.energy = (h.energy + st.energy_regen * dt).min(st.max_energy);
@@ -2530,7 +2615,7 @@ fn horse_physics(
         let mut cap = st.top_speed * h.rubber;
         // Old Highway: smooth asphalt, a real top-speed gain to pay for the longer way round.
         if h.on.is_some_and(|bi| track.branches[bi].kind == Shortcut::Highway) {
-            cap *= 1.6;
+            cap *= 1.9;
         }
         // Boosts add up with diminishing returns: one boost is a big kick, but stacking spur + carrot +
         // a pad doesn't triple your speed (it used to reach ~2.5x base).
@@ -2575,7 +2660,7 @@ fn horse_physics(
             cap *= 0.9;
         }
         if h.mule_t > 0.0 {
-            cap = cap.min(st.top_speed * 0.62);
+            cap = cap.min(st.top_speed * 0.78);
         }
         // grass off the dirt: a real speed tax
         cap *= 1.0 - OFFROAD_SLOW * h.offroad;
@@ -2588,7 +2673,7 @@ fn horse_physics(
         // Hit by a trap / kick / shot / poop: slowed hard for a moment, never fully stopped.
         let slowed = h.trap_t > 0.0;
         if slowed {
-            cap *= 0.5;
+            cap *= 0.8;
         }
         // botched rearing start: stuck on the hind legs until it comes down
         if h.rear_t > 0.0 {
@@ -2606,12 +2691,12 @@ fn horse_physics(
                     let fh = fwd(h.heading);
                     let grade = if h.jump_t > 0.0 { 0.0 } else { (ground(h.pos + fh * 2.0) - ground(h.pos - fh * 2.0)) / 4.0 };
                     let hill = (1.0 - grade * 6.0).clamp(0.3, 2.2);
-                    h.speed += st.accel * PACE * if boosting { 3.0 } else { 1.0 } * hill * dt;
+                    h.speed += st.accel * PACE * if boosting { 3.0 } else if h.mercy_t > MERCY - 4.0 { 2.2 } else { 1.0 } * hill * dt;
                     h.speed = h.speed.min(target);
                 } else {
                     // leftover boost speed lasts longer in a well-handled drift
                     let keep = if h.drifting { 1.0 - 0.3 - 0.5 * ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0) } else { 1.0 };
-                    h.speed = (h.speed - if slowed { 40.0 } else { 14.0 * keep } * dt).max(target);
+                    h.speed = (h.speed - if slowed { 18.0 } else { 14.0 * keep } * dt).max(target);
                 }
             } else if throttle < 0.0 {
                 h.speed = (h.speed - BRAKE_DECEL * dt).max(-6.0);
@@ -2646,7 +2731,8 @@ fn horse_physics(
                         2 => (14.0, 1.25, "ROCK DRIFT BOOST!"),
                         _ => (20.0, 1.8, "LAVA DRIFT BOOST!! (hooves on fire)"),
                     };
-                    h.speed += kick * PACE;
+                    // a kick past what you could otherwise do, but tapping it can't pile up for ever
+                    h.speed = h.speed.max((h.speed + kick * PACE).min(cap + 0.6 * kick * PACE));
                     h.pad_t = h.pad_t.max(pad);
                     if h.human {
                         shake.add(h.slot, 0.2 + 0.2 * tier as f32);
@@ -2662,7 +2748,7 @@ fn horse_physics(
                 // good handling carries its speed through the slide
                 h.speed -= (0.5 + 6.0 * (1.0 - dq).powf(1.5)) * dt;
                 // Steer into the drift to pivot hard (tight hairpins); counter-steer to widen it.
-                turn *= 0.95 + 1.0 * dq;
+                turn *= (0.95 + 1.0 * dq) * if race.chariot { CHARIOT_SLIDE } else { 1.0 };
                 (h.drift_dir * (0.18 + 0.35 * dq) + ctl.steer * (0.6 + 0.3 * dq)).clamp(-1.5, 1.5)
             } else {
                 ctl.steer
@@ -2684,7 +2770,7 @@ fn horse_physics(
         // Travel direction chases the facing direction: instantly with grip, lazily mid-drift.
         // poor handling: the slide hangs on longer and swings wider before the hooves bite
         let dq = ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0);
-        let grip_rate = if h.drifting { 1.1 + 2.2 * dq } else { 14.0 };
+        let grip_rate = if h.drifting { (1.1 + 2.2 * dq) * if race.chariot { 0.75 } else { 1.0 } } else { 14.0 };
         let slip = wrap(h.heading - h.move_h);
         h.move_h += slip * (grip_rate * dt).min(1.0);
         let max_slip = if h.drifting { 1.0 - 0.3 * dq } else { 0.7 };
@@ -2780,6 +2866,9 @@ fn horse_physics(
             }
         } else if delta > n / 2 {
             h.lap -= 1;
+        }
+        if h.offroad <= 0.0 && h.fall_t <= 0.0 && h.launch_t <= 0.0 && !h.flying() {
+            h.good = Some((ni, h.on, h.bidx, h.lap));
         }
         h.idx = ni;
         let (mut along, mut lat, mut lim, mut nn, mut tan_here) = {
@@ -3314,7 +3403,9 @@ fn interactions(
                 c.hit.push(e);
                 if c.blind >= 2.0 {
                     credit.push((c.owner, 0));
-                    feed.push(format!("{} got farted on", h.name));
+                    if h.human {
+                        feed.push(format!("{} got farted on", h.name));
+                    }
                 }
             }
             h.blind_t = h.blind_t.max(c.blind);
@@ -3367,8 +3458,12 @@ pub fn lock_time(weapon: u8) -> f32 {
 /// them; let them drift out and it opens again. AI riders lock slower the sloppier they are.
 fn update_locks(time: Res<Time>, race: Res<RaceState>, mut q: Query<(Entity, &mut Horse)>) {
     let dt = time.delta_secs().min(0.05);
-    let targets: Vec<(Entity, Vec2, bool)> = q.iter().map(|(e, h)| (e, h.pos, h.fall_t > 0.0 || h.safe())).collect();
+    let all: Vec<(Entity, Vec2, bool, f32)> = q.iter().map(|(e, h)| (e, h.pos, h.fall_t > 0.0 || h.safe(), h.deck)).collect();
+    let mut targets = Vec::with_capacity(all.len());
     for (e, mut h) in &mut q {
+        // (not somebody on the ground way below the Sky Road)
+        targets.clear();
+        targets.extend(all.iter().map(|t| (t.0, t.1, t.2 || (t.3 - h.deck).abs() > 6.0)));
         if !race.started || h.fall_t > 0.0 {
             h.lock = None;
             h.lock_k = 0.0;
@@ -3659,7 +3754,7 @@ fn flies_and_poop(
             continue;
         }
         commands.entity(pe).despawn();
-        sfx.0.push((Sfx::Boom, p2));
+        sfx.0.push((if kind == 0 { Sfx::Poop } else { Sfx::Boom }, p2));
         let radius = match kind {
             3 => 9.0,
             4 => 10.0,
@@ -4227,6 +4322,7 @@ fn camera_follow(
     // (yaw it follows, roll, last horse position)
     mut steady: Local<(f32, f32, Vec2)>,
     race: Res<RaceState>,
+    track: Res<Track>,
 ) {
     let dt = time.delta_secs().min(0.05);
     let Some(me) = horses.iter().find(|h| h.is_player) else { return };
@@ -4289,7 +4385,16 @@ fn camera_follow(
         desired += Vec3::Y * 5.0;
     }
     let lerp = 1.0 - (-14.0 * dt).exp();
-    let base = tr.translation.lerp(desired, lerp);
+    let mut base = tr.translation.lerp(desired, lerp);
+    // on the Sky Road the deck behind you can be higher than you are: never look up at it from underneath
+    if h.launch_t <= 0.0 && h.deck > 2.0 {
+        if let Some(br) = h.on.and_then(|b| track.branches.get(b)).filter(|b| b.kind == Shortcut::SkyRoad) {
+            let near = (0..=h.bidx.min(br.n() - 1)).rev().take(40).min_by(|a, b| br.pts[*a].distance_squared(base.xz()).total_cmp(&br.pts[*b].distance_squared(base.xz())));
+            if let Some(k) = near {
+                base.y = base.y.max(br.elev[k] + 3.2);
+            }
+        }
+    }
     let mut rng = rand::thread_rng();
     let rumble = ((sp - 45.0) / 40.0).clamp(0.0, 1.5) * 0.07 + if boosting { 0.04 } else { 0.0 };
     let amt = shake.0.min(1.5) * 0.35 + rumble;
@@ -4346,7 +4451,8 @@ fn check_finish(
     mut next: ResMut<NextState<GameState>>,
 ) {
     let done_h = |h: &Horse| h.finished.is_some() || h.eliminated.is_some();
-    let any_human_done = q.iter().any(|h| h.human && done_h(h));
+    // (being knocked out doesn't start the clock on everyone else)
+    let any_human_done = q.iter().any(|h| h.human && h.finished.is_some());
     let all_humans_done = q.iter().filter(|h| h.human).all(|h| done_h(h));
     // deathmatch / eliminator: over when one rider is left standing
     let last_one = (race.deathmatch || race.eliminator) && race.started && race.alive <= 1;
@@ -4380,7 +4486,7 @@ fn check_finish(
         .order
         .iter()
         .filter_map(|e| q.get(*e).ok())
-        .enumerate().map(|(i, h)| Standing { slot: if h.human { h.slot } else { 255 }, name: h.name.clone(), breed: h.breed, time: h.finished, is_player: h.is_player, score: h.score + place_points(i) })
+        .enumerate().map(|(i, h)| Standing { slot: if h.human { h.slot } else { 255 }, name: h.name.clone(), breed: h.breed, time: h.finished, is_player: h.is_player, score: h.score + place_points(i), out: h.eliminated.is_some() })
         .collect();
     net.race_over = Some(standings.clone());
     if let Some(me) = q.iter().find(|h| h.is_player) {
@@ -4672,7 +4778,7 @@ impl Horse {
     }
 
     /// Online, your own horse turns the moment you steer (same sums as horse_physics).
-    fn steer_locally(&mut self, dt: f32) {
+    fn steer_locally(&mut self, dt: f32, chariot: bool) {
         let st = self.stats;
         let mut turn = st.handling * (1.0 - 0.35 * (self.speed.abs() / (70.0 * PACE)).clamp(0.0, 1.0));
         if self.plowing() {
@@ -4681,12 +4787,12 @@ impl Horse {
         let dq = ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0);
         let mut steer = self.ctl.steer;
         if self.drifting {
-            turn *= 0.95 + dq;
+            turn *= (0.95 + dq) * if chariot { CHARIOT_SLIDE } else { 1.0 };
             steer = (self.drift_dir * (0.18 + 0.35 * dq) + steer * (0.6 + 0.3 * dq)).clamp(-1.5, 1.5);
         }
         let grip = ((self.speed.abs() + 2.0) / 8.0).min(1.0) * if self.speed >= 0.0 { 1.0 } else { -1.0 };
         self.heading -= steer * turn * dt * grip;
-        let rate = if self.drifting { 1.1 + 2.2 * dq } else { 14.0 };
+        let rate = if self.drifting { (1.1 + 2.2 * dq) * if chariot { 0.75 } else { 1.0 } } else { 14.0 };
         self.move_h += wrap(self.heading - self.move_h) * (rate * dt).min(1.0);
     }
 
@@ -4904,7 +5010,7 @@ pub fn client_apply_snapshot(
     let dt = time.delta_secs().min(0.05);
     for (_, mut h) in &mut horses {
         if h.is_player && race.started && h.fall_t <= 0.0 && h.lep_t <= 0.0 && h.launch_t <= 0.0 {
-            h.steer_locally(dt);
+            h.steer_locally(dt, race.chariot);
         }
         if h.fall_t <= 0.0 && h.trap_t <= 0.0 {
             let f = fwd(h.move_h);

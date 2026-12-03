@@ -40,12 +40,12 @@ impl FromWorld for Bangs {
 /// The string itself: fat red bangers zigzagging across the road, on a fuse.
 pub fn string(c: &mut ChildSpawnerCommands, ma: &ModelAssets, im: &ItemMats) {
     for k in 0..16 {
-        let x = (k as f32 - 7.5) * 0.42;
-        let z = if k % 2 == 0 { 0.45 } else { -0.45 };
+        let x = (k as f32 - 7.5) * 0.85;
+        let z = if k % 2 == 0 { 0.9 } else { -0.9 };
         let r = Quat::from_rotation_y(0.5 * z) * Quat::from_rotation_x(FRAC_PI_2);
-        c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(im.dynamite.clone()), Transform::from_xyz(x, 0.22, z).with_rotation(r).with_scale(Vec3::new(0.36, 0.85, 0.36))));
+        c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(im.dynamite.clone()), Transform::from_xyz(x, 0.42, z).with_rotation(r).with_scale(Vec3::new(0.75, 1.75, 0.75))));
     }
-    c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(im.rope.clone()), Transform::from_xyz(0.0, 0.24, 0.0).with_rotation(Quat::from_rotation_z(FRAC_PI_2)).with_scale(Vec3::new(0.09, 6.8, 0.09))));
+    c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(im.rope.clone()), Transform::from_xyz(0.0, 0.24, 0.0).with_rotation(Quat::from_rotation_z(FRAC_PI_2)).with_scale(Vec3::new(0.16, 13.6, 0.16))));
 }
 
 fn sparks(commands: &mut Commands, fx: &FxAssets, ma: &ModelAssets, at: Vec3, n: usize, power: f32, size: f32) {
@@ -105,15 +105,15 @@ fn pops(
         let along = Quat::from_rotation_y(it.yaw) * Vec3::X;
         // the fuse, fizzing its way along
         if rng.gen::<f32>() < 45.0 * dt {
-            let k = (it.aux / BURN).clamp(0.0, 1.0) * 6.4 - 3.2;
+            let k = (it.aux / BURN).clamp(0.0, 1.0) * 12.8 - 6.4;
             sparks(&mut commands, &fx, &ma, it.pos + along * k + Vec3::Y * 0.4, 3, 8.0, 0.24);
         }
         if !go {
             continue;
         }
-        let at = it.pos + along * rng.gen_range(-3.2..3.2) + Vec3::new(0.0, rng.gen_range(0.3..1.6), rng.gen_range(-0.8..0.8));
+        let at = it.pos + along * rng.gen_range(-6.4..6.4) + Vec3::new(0.0, rng.gen_range(0.5..2.6), rng.gen_range(-1.4..1.4));
         let big = rng.gen_bool(0.12);
-        let k = if big { 2.0 } else { 1.0 };
+        let k = if big { 3.2 } else { 1.8 };
         spawn_dust(&mut commands, &ma.sphere, &fx.hot, at, Vec3::ZERO, 3.0 * k, 0.12, 0.0);
         spawn_dust(&mut commands, &ma.sphere, &fx.fire, at, Vec3::Y, 1.6 * k, 0.2, 0.0);
         sparks(&mut commands, &fx, &ma, at, if big { 22 } else { 10 }, 11.0 * k.sqrt(), 0.3);

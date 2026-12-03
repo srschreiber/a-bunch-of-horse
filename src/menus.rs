@@ -795,7 +795,7 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
     let Some(r) = run.last.clone() else { return };
     let mut table = format!("   {:<5}{:<19}{:<13}{:<16}{:>6}\n", "", "RIDER", "BREED", "TIME", "POINTS");
     for (i, s) in r.standings.iter().enumerate() {
-        let t = s.time.map(|t| format!("{:.1}s", t)).unwrap_or(if crate::items::is_deathmatch() { "" } else { "still galloping" }.into());
+        let t = s.time.map(|t| format!("{:.1}s", t)).unwrap_or(if crate::items::is_deathmatch() { "" } else if s.out { "flattened" } else { "still galloping" }.into());
         let mark = if s.is_player { ">>" } else { "  " };
         table += &format!("{mark} {:<5}{:<19}{:<13}{:<16}{:>6}\n", ordinal(i + 1), s.name, s.breed.info().name, t, s.score);
     }
@@ -1191,6 +1191,10 @@ fn shop_input(
             sel.msg = "The bookie does not take IOUs.".into();
             return;
         }
+        if run.bets[b] >= 300 {
+            sel.msg = "The bookie has met your sort. $300 is the limit.".into();
+            return;
+        }
         run.money -= BET_STEP;
         run.bets[b] += BET_STEP;
         sel.msg = format!("${} on it. Pays ${}.", run.bets[b], (run.bets[b] as f32 * (1.0 + run.bet_odds()[b])) as u32);
@@ -1251,6 +1255,7 @@ fn shop_refresh(
     mut commands: Commands,
     mut sel: ResMut<MenuSel>,
     run: Res<Run>,
+    net: Res<Net>,
     ma: Res<ModelAssets>,
     mut mats: ResMut<Assets<StandardMaterial>>,
     show: Query<Entity, With<ShowHorse>>,
@@ -1355,7 +1360,15 @@ fn shop_refresh(
         run.strikes,
         MAX_STRIKES
     );
-    let next_label = format!("{}  \u{2022}  RACE {} OF {}", map_for(run.race_index).name.to_uppercase(), run.race_index + 1, RACES_PER_RUN);
+    let mode = run.mode(net.active());
+    let place = if mode == GameMode::Deathmatch { "THE DUST BOWL".to_string() } else { map_for(run.race_index).name.to_uppercase() };
+    let what = match mode {
+        GameMode::Race => "RACE",
+        GameMode::Eliminator => "ELIMINATOR",
+        GameMode::Deathmatch => "DEATHMATCH",
+        GameMode::Chariot => "CHARIOT RACE",
+    };
+    let next_label = format!("{place}  \u{2022}  {what}  \u{2022}  {} OF {}", run.race_index + 1, RACES_PER_RUN);
     // BUY button: say what it'll do for the selected row; hidden when there's nothing to do.
     let (label, show_btn) = if cur == ROW_NEXT {
         (String::new(), false)

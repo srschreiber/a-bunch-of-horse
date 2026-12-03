@@ -47,6 +47,7 @@ pub enum FxKind {
     Pigeon,
     Ram,
     Crackers,
+    Cushion,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -236,7 +237,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
     if std::env::var("HORSE_ITEM_CYCLE").is_ok() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        const ALL: [Item; 12] = [Item::Ufo, Item::Pegasus, Item::Firecracker, Item::Ram, Item::MuleCurse, Item::Stampede, Item::Tornado, Item::Lasso, Item::Pigeon, Item::GhostPepper(3), Item::Haybale, Item::Moonshine];
+        const ALL: [Item; 13] = [Item::Ufo, Item::Pegasus, Item::Firecracker, Item::Ram, Item::MuleCurse, Item::Stampede, Item::Tornado, Item::Lasso, Item::Pigeon, Item::GhostPepper(3), Item::Haybale, Item::Moonshine, Item::WhoopieCushion];
         // (HORSE_ITEM_CYCLE=c2: always that one)
         let only = std::env::var("HORSE_ITEM_CYCLE").ok().and_then(|s| s.strip_prefix('c')?.parse::<usize>().ok());
         return ALL[only.unwrap_or_else(|| N.fetch_add(1, Ordering::Relaxed)) % ALL.len()];
@@ -254,7 +255,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
     // only really turns up for the riders at the very back.
     let table: &[(Item, f32)] = match place {
         0..=2 => &[
-            (Item::WhoopieCushion, 24.0),
+            (Item::WhoopieCushion, 12.0),
             (Item::BeanCan, 14.0),
             (Item::Haybale, 7.0),
             (Item::GoldenCarrot, 10.0),
@@ -265,7 +266,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Ram, 2.0),
         ],
         3..=4 => &[
-            (Item::WhoopieCushion, 12.0),
+            (Item::WhoopieCushion, 6.0),
             (Item::GoldenCarrot, 10.0),
             (Item::BeanCan, 10.0),
             (Item::GhostPepper(3), 4.0),
@@ -290,7 +291,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
             (Item::Tornado, 5.0),
             (Item::Ram, 5.0),
             (Item::PoopBomb, 5.0),
-            (Item::WhoopieCushion, 5.0),
+            (Item::WhoopieCushion, 3.0),
             (Item::Pigeon, 4.0),
             (Item::Stampede, 4.0),
             (Item::MuleCurse, if place >= 6 { 4.0 } else { 2.0 }),
@@ -331,7 +332,7 @@ pub fn pre_physics(time: Res<Time>, mut q: Query<&mut Horse>) {
         if h.spin_t > 0.0 {
             h.ctl.steer = 0.0;
             h.ctl.drift = false;
-            h.ctl.throttle = h.ctl.throttle.min(0.3);
+            h.ctl.throttle = h.ctl.throttle.min(0.8);
         }
         if h.drunk_t > 0.0 {
             let ph = h.roster_idx as f32 * 1.7;
@@ -351,6 +352,7 @@ struct Who {
     speed: f32,
     place: usize,
     down: bool,
+    safe: bool,
     roster: usize,
     idx: usize,
     name: String,
@@ -378,7 +380,7 @@ pub fn apply_item_uses(
     for (e, item) in list {
         let who: Vec<Who> = horses
             .iter()
-            .map(|(oe, h)| Who { e: oe, pos: h.pos, prog: h.progress, speed: h.speed, place: h.place, down: h.fall_t > 0.0, roster: h.roster_idx, idx: h.idx, name: h.name.clone() })
+            .map(|(oe, h)| Who { e: oe, pos: h.pos, prog: h.progress, speed: h.speed, place: h.place, down: h.fall_t > 0.0, safe: h.safe(), roster: h.roster_idx, idx: h.idx, name: h.name.clone() })
             .collect();
         // no laps in the arena: "ahead" means in front of your horse
         let who: Vec<Who> = match horses.get(e) {
@@ -398,7 +400,7 @@ pub fn apply_item_uses(
             Item::Lasso => {
                 let tgt = who
                     .iter()
-                    .filter(|w| w.e != e && !w.down && w.prog - me.prog > 1.5 && w.prog - me.prog < 90.0 && w.pos.distance(me.pos) < 85.0)
+                    .filter(|w| w.e != e && !w.down && !w.safe && w.prog - me.prog > 1.5 && w.prog - me.prog < 90.0 && w.pos.distance(me.pos) < 85.0)
                     .min_by(|a, b| (a.prog - me.prog).total_cmp(&(b.prog - me.prog)));
                 match tgt {
                     Some(t) => {
@@ -538,11 +540,13 @@ pub fn apply_item_uses(
                 }
             }
             Item::WhoopieCushion => {
-                sfx.0.push((Sfx::Fart, me.pos));
+                // left in the road. somebody will sit on it eventually.
+                let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Cushion, gv3(me.pos - f * 5.0, 0.0), heading);
+                ent.owner = Some(e);
+                ent.life = 45.0;
+                spawn_visual(&mut commands, &ma, &im, ent);
                 if human {
-                    callout.say_to(slot, ["pffffbbbbt. (that's it. that's the item.)", "*thbbbbt*. nobody was hurt.", "the crowd is not laughing."][rng.gen_range(0..3)], WHITE, 1.6);
-                } else if rng.gen_bool(0.3) {
-                    feed.push(format!("{my_name} used a WHOOPIE CUSHION. it did nothing."));
+                    callout.say_to(slot, "whoopie cushion: armed", WHITE, 1.2);
                 }
             }
             Item::Pegasus => {
@@ -578,21 +582,23 @@ pub fn apply_item_uses(
                 sfx.0.push((Sfx::Boom, me.pos));
                 let mut n = 0;
                 for (oe, mut oh) in &mut horses {
-                    if oe == e || oh.fall_t > 0.0 || oh.lep_t > 0.0 || oh.finished.is_some() || oh.pos.distance(me.pos) > 45.0 {
+                    if oe == e || oh.fall_t > 0.0 || oh.lep_t > 0.0 || oh.safe() || oh.invuln_t > 0.0 || oh.finished.is_some() || oh.pos.distance(me.pos) > 45.0 {
                         continue;
                     }
                     n += 1;
+                    oh.tag_hit(Some(e));
                     oh.panic_t = PANIC_TIME;
                     oh.fear = 0.9;
                     oh.panic_swerve = (0.0, if rng.gen_bool(0.5) { 1.0 } else { -1.0 });
                     oh.nitrous_on = false;
                     if oh.human {
                         shake.add(oh.slot, 1.2);
-                        callout.say_to(oh.slot, format!("BANG!! {my_name}'s FIRECRACKER: your horse has PANICKED"), RED, 2.0);
+                        callout.say_to(oh.slot, "FIRECRACKERS!! your horse has PANICKED", RED, 1.8);
                     }
                 }
                 // the rest of the string lies in the road and goes off for ages
-                let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Crackers, gv3(me.pos - f * 5.0, 0.0), heading);
+                let (p, t) = if is_deathmatch() { (me.pos + f * 22.0, f) } else { track.point_at(me_s + 35.0) };
+                let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Crackers, gv3(p, 0.0), heading_of(t));
                 ent.owner = Some(e);
                 ent.life = crate::crackers::BURN;
                 spawn_visual(&mut commands, &ma, &im, ent);
@@ -600,7 +606,7 @@ pub fn apply_item_uses(
                     shake.add(slot, 0.9);
                     callout.say_to(slot, format!("BANG!! {n} horse{} spooked", if n == 1 { "" } else { "s" }), GOLD, 1.5);
                 }
-                feed.push(format!("{my_name} lit the firecrackers. {n} horses panicked"));
+                feed.push(format!("{my_name} lit the firecrackers. {n} horse{} panicked", if n == 1 { "" } else { "s" }));
             }
             Item::Moonshine => {
                 let Ok((_, mut mh)) = horses.get_mut(e) else { continue };
@@ -616,10 +622,11 @@ pub fn apply_item_uses(
             Item::MuleCurse => {
                 let mut n = 0;
                 for (oe, mut oh) in &mut horses {
-                    if oe == e || oh.fall_t > 0.0 || oh.lep_t > 0.0 || oh.finished.is_some() {
+                    if oe == e || oh.fall_t > 0.0 || oh.lep_t > 0.0 || oh.safe() || oh.invuln_t > 0.0 || oh.finished.is_some() {
                         continue;
                     }
                     n += 1;
+                    oh.tag_hit(Some(e));
                     oh.mule_t = MULE_TIME;
                     oh.nitrous_on = false;
                     if oh.human {
@@ -796,14 +803,15 @@ pub fn item_sim(
                 it.aux = it.age;
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
                 for (he, mut h) in &mut horses {
-                    if it.hit.contains(&he) || Some(he) == it.owner && it.age < 2.0 || h.safe() || h.fall_t > 0.0 || h.lep_t > 0.0 || h.pos.distance(p2) > 7.0 {
+                    if it.hit.contains(&he) || Some(he) == it.owner || h.safe() || h.fall_t > 0.0 || h.lep_t > 0.0 || h.pos.distance(p2) > 8.5 {
                         continue;
                     }
                     it.hit.push(he);
+                    h.tag_hit(it.owner);
                     h.panic_t = h.panic_t.max(1.4);
                     h.fear = 0.9;
                     h.jump_t = JUMP_TIME;
-                    h.speed *= 0.8;
+                    h.speed *= 0.9;
                     if h.human {
                         shake.add(h.slot, 0.9);
                         callout.say_to(h.slot, "POP POP POP POP POP", ORANGE, 1.2);
@@ -812,6 +820,23 @@ pub fn item_sim(
                 if gone {
                     sfx.0.push((Sfx::Boom, p2));
                 }
+            }
+            FxKind::Cushion => {
+                let p2 = Vec2::new(it.pos.x, it.pos.z);
+                for (he, mut h) in &mut horses {
+                    if it.hit.contains(&he) || Some(he) == it.owner && it.age < 2.0 || h.fall_t > 0.0 || h.air() > 0.8 || h.pos.distance(p2) > 3.2 {
+                        continue;
+                    }
+                    it.hit.push(he);
+                    h.jump_t = JUMP_TIME;
+                    sfx.0.push((Sfx::Fart, p2));
+                    if h.human {
+                        shake.add(h.slot, 0.4);
+                        callout.say_to(h.slot, ["PFFFFBBBBT.", "everyone heard that.", "that was the cushion. sure."][rng.gen_range(0..3)], ORANGE, 1.3);
+                    }
+                }
+                // three good ones and it's flat
+                gone |= it.hit.len() >= 3;
             }
             FxKind::Fire => {
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
@@ -1047,6 +1072,13 @@ pub fn spawn_visual(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, en
                         c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(im.horn.clone()), Transform::from_translation(p).with_scale(Vec3::splat(0.36 - 0.04 * k as f32))));
                     }
                 }
+            });
+        }
+        FxKind::Cushion => {
+            ec.with_children(|c| {
+                c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(im.cow_pink.clone()), Transform::from_xyz(0.0, 0.45, 0.0).with_scale(Vec3::new(4.2, 1.1, 4.2))));
+                c.spawn((Mesh3d(ma.cyl.clone()), MeshMaterial3d(im.cow_pink.clone()), Transform::from_xyz(0.0, 0.5, -2.5).with_rotation(Quat::from_rotation_x(1.5)).with_scale(Vec3::new(0.9, 1.5, 0.9))));
+                c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(im.cow_black.clone()), Transform::from_xyz(0.0, 0.5, -3.2).with_scale(Vec3::new(0.7, 0.35, 0.3))));
             });
         }
         FxKind::Crackers => {
@@ -1472,7 +1504,7 @@ fn ufo_strikes(
                 let mut n = 0;
                 let (owner, oname) = (u.owner, u.owner_name.clone());
                 for (oe, mut oh) in &mut horses {
-                    if oh.finished.is_some() || oh.fall_t > 0.0 || (oe != u.target && oh.pos.distance(u.aim) > SQUASH_R) {
+                    if oh.finished.is_some() || oh.fall_t > 0.0 || oh.gold_t > 0.0 || (oe != u.target && oh.pos.distance(u.aim) > SQUASH_R) {
                         continue;
                     }
                     n += 1;

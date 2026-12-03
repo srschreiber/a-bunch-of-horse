@@ -163,6 +163,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
             // Edge vignette (set in update_hud): the fart cloud closes in from the sides, the track ahead stays readable.
             bevy::ui::BackgroundGradient(vec![]),
             BlindOverlay,
+            GlobalZIndex(-1),
             DespawnOnExit(GameState::Race),
         ))
         .with_children(|p| {
@@ -180,7 +181,7 @@ fn spawn_hud(mut commands: Commands, fonts: Res<HudFonts>, icons: Res<crate::ico
         ))
         .with_children(|c| {
             c.spawn((Node { width: Val::Px(6.0), height: Val::Px(6.0), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() }, BackgroundColor(Color::WHITE), CrosshairDot));
-            c.spawn(Node { position_type: PositionType::Absolute, top: Val::Px(XH + 2.0), width: Val::Px(240.0), justify_content: JustifyContent::Center, ..default() })
+            c.spawn(Node { position_type: PositionType::Absolute, bottom: Val::Percent(110.0), width: Val::Px(240.0), justify_content: JustifyContent::Center, ..default() })
                 .with_children(|t| {
                     t.spawn((tx(d, "", 20.0, Color::WHITE), TextLayout::justify(Justify::Center), CrosshairText));
                 });
@@ -590,6 +591,11 @@ fn update_hud(
     pads: Query<(), With<Gamepad>>,
 ) {
     callout.t -= time.delta_secs();
+    if callout.t <= 0.3 {
+        if let Some((s, c, t)) = callout.later.take() {
+            callout.say(s, c, t);
+        }
+    }
     let Some(h) = horses.iter().find(|h| h.is_player) else { return };
     // Item roulette: when a new item lands in the slot, spin through the menu first.
     let has = h.item.is_some();
@@ -794,7 +800,7 @@ fn elim_banner(
     let gap = |a: &Horse, b: &Horse| (a.progress - b.progress).abs().round().max(1.0) as i32;
     let (status, c) = match me {
         Some(h) if h.eliminated.is_some() => ("YOU'RE OUT".to_string(), red),
-        Some(h) if h.doomed => ("TOO SLOW. BIGFOOT IS COMING".to_string(), red),
+        Some(h) if h.doomed => ("BIGFOOT IS COMING. PASS SOMEBODY!".to_string(), red),
         Some(h) if h.finished.is_some() => ("YOU MADE IT".to_string(), green),
         Some(_) if !race.started => ("DON'T BE LAST WHEN IT HITS ZERO".to_string(), amber),
         Some(h) => match pack.iter().position(|o| o.is_player) {
@@ -1082,17 +1088,17 @@ fn crosshair(
     let Some((me, h)) = horses.iter().find(|(_, h)| h.is_player) else { return };
     let Ok((camera, cam_tr)) = cam.single() else { return };
     let Ok((mut node, mut border, mut vis, kids)) = xh.single_mut() else { return };
-    let targets: Vec<(Entity, Vec2, bool)> = horses.iter().map(|(e, o)| (e, o.pos, o.fall_t > 0.0)).collect();
+    let targets: Vec<(Entity, Vec2, bool)> = horses.iter().map(|(e, o)| (e, o.pos, o.fall_t > 0.0 || (o.deck - h.deck).abs() > 6.0)).collect();
     // the sights follow the mouse aim; the circle closes as the lock builds (see update_locks)
     let target = h.lock.and_then(|le| targets.iter().find(|t| t.0 == le && !t.2).map(|t| (le, t.1))).or_else(|| aim_target(me, h.pos, h.heading + h.aim, &targets));
     let a = h.heading + h.aim;
     let f = Vec2::new(a.sin(), a.cos());
     let world = match target {
         Some((te, tp)) => {
-            let sc = horses.get(te).map(|(_, o)| o.stats.scale).unwrap_or(1.0);
-            crate::track::gv3(tp, 2.2 * sc)
+            let (sc, up) = horses.get(te).map(|(_, o)| (o.stats.scale, o.air())).unwrap_or((1.0, 0.0));
+            crate::track::gv3(tp, 2.2 * sc + up)
         }
-        None => crate::track::gv3(h.pos + f * 40.0, 2.5),
+        None => crate::track::gv3(h.pos + f * 40.0, 2.5 + h.deck),
     };
     let Ok(screen) = camera.world_to_viewport(cam_tr, world) else {
         *vis = Visibility::Hidden;
@@ -1134,13 +1140,12 @@ fn crosshair(
         }
     }
     for (mut t, mut c) in &mut label {
-        let name = target.and_then(|(te, _)| horses.get(te).ok()).map(|(_, o)| o.name.clone());
-        t.0 = match (name, loaded) {
-            (Some(n), true) if locked => format!("{n}  LOCKED"),
-            (Some(n), true) => format!("{n}  hold it... {:.0}%", h.lock_k * 100.0),
-            (Some(n), false) => format!("{n}  reloading {:.1}s", h.gun_cd),
-            (None, true) => String::new(),
-            (None, false) => format!("reloading {:.1}s", h.gun_cd),
+        t.0 = if !loaded {
+            format!("reloading {:.1}", h.gun_cd)
+        } else if locked {
+            "LOCKED".into()
+        } else {
+            String::new()
         };
         c.0 = col;
     }

@@ -688,7 +688,7 @@ pub const UPGRADES: [UpgradeDef; NUM_UPGRADES] = [
     },
     UpgradeDef {
         name: "Bounty Hunter",
-        desc: "Wanted posters pay out. +20% points for hurting rivals per level.",
+        desc: "Wanted posters pay out. +60% points for hurting rivals per level.",
         currency: Currency::Money,
         base_cost: 300,
         max: 4,
@@ -751,7 +751,7 @@ pub const GEAR: [GearDef; NUM_GEAR] = [
     GearDef { name: "Cavalry Sabre", desc: "Replaces the pistol. Swing at whoever's right beside you. MASSIVE damage, arm's reach only.", price: 350, weapon: Some(2) },
     GearDef { name: "Dynamite Sticks", desc: "Replaces the pistol. Lob a lit stick ahead: big blast, hurts everyone near it.", price: 450, weapon: Some(3) },
     GearDef { name: "Stun Grenades", desc: "Replaces the pistol. Lob a flashbang: little damage, but everyone nearby is dazed and slowed.", price: 350, weapon: Some(4) },
-    GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total).", price: 300, weapon: None },
+    GearDef { name: "Silver Spurs", desc: "Polished. Jingly. One extra spur charge (4 total), and they come back 12% faster.", price: 300, weapon: None },
     GearDef { name: "Golden Rowels", desc: "Solid gold spurs. Two extra charges (5 total) and they come back 25% faster.", price: 700, weapon: None },
     GearDef { name: "Saddle Bags", desc: "Carry a second item. Pick one up with your hands full and it goes in the bag; use the first and it comes out.", price: 350, weapon: None },
 ];
@@ -903,7 +903,7 @@ pub fn map_for(race_index: usize) -> MapDef {
             ground: Color::srgb(0.2, 0.25, 0.18),
             dirt: Color::srgb(0.4, 0.3, 0.2),
             sky: Color::srgb(0.18, 0.12, 0.28),
-            light: 0.45,
+            light: 0.7,
             arena: false,
             cloud: false,
             chariot: false,
@@ -940,6 +940,9 @@ pub struct Standing {
     /// Race points (damage + knockdowns + finishing bonus). Points decide the payout.
     #[serde(default)]
     pub score: u32,
+    /// Knocked out before the end.
+    #[serde(default)]
+    pub out: bool,
 }
 
 #[derive(Clone, Default)]
@@ -1028,7 +1031,8 @@ impl Run {
             Ok("race") => return GameMode::Race,
             _ => {}
         }
-        if self.race_index == 0 {
+        // the first race and the final are always proper races
+        if self.race_index == 0 || self.race_index == RACES_PER_RUN - 1 {
             return GameMode::Race;
         }
         let seed = if online { 0x9e37_79b9 } else { self.seed };
@@ -1065,16 +1069,16 @@ impl Run {
             if UPGRADES[i].currency == Currency::Skill { (lv - BASE_LEVEL as f32).max(0.0) } else { lv }
         };
         s.max_energy += 10.0 * l(UP_CARROT);
-        s.energy_regen += 0.75 * l(UP_CARROT);
+        s.energy_regen += 1.1 * l(UP_CARROT);
         // Everyone starts slow: 60% of the breed's top speed, up to 112% at 15 points.
         s.top_speed *= 0.6 + 0.035 * l(UP_TOP_SPEED);
         s.max_health += 9.0 * l(UP_HEALTH);
-        s.spur_power += 0.06 * l(UP_SPURS);
+        s.spur_power += 0.08 * l(UP_SPURS);
         s.handling *= 1.0 + 0.055 * l(UP_HANDLING);
         s.buffalo_time += 0.3 * l(UP_BUFFALO);
         s.buffalo_recharge -= 1.2 * l(UP_BUFFALO);
         s.accel *= 1.0 + 0.08 * l(UP_ACCEL);
-        s.bounty = 1.0 + 0.2 * l(UP_BOUNTY);
+        s.bounty = 1.0 + 0.6 * l(UP_BOUNTY);
         s.rig = self.rig();
         s.weapon = self.weapon;
         s.form = self.form;
@@ -1096,6 +1100,7 @@ impl Run {
             s.spur_cooldown *= 0.75;
         } else if self.owned[GEAR_SILVER_SPURS] {
             s.spur_max = 4;
+            s.spur_cooldown *= 0.88;
         }
         s
     }

@@ -34,6 +34,7 @@ impl Plugin for SpeedFxPlugin {
 struct SpeedAssets {
     ring: Handle<Mesh>,
     wave: Handle<Mesh>,
+    wave_mat: Handle<StandardMaterial>,
     ring_mat: Handle<StandardMaterial>,
     line: Handle<StandardMaterial>,
     line_blue: Handle<StandardMaterial>,
@@ -71,7 +72,7 @@ fn kicks(
         let mut ring = |p: Vec3, up: Vec3, vel: Vec3, size: f32| {
             commands.spawn((
                 Mesh3d(sa.wave.clone()),
-                MeshMaterial3d(sa.ring_mat.clone()),
+                MeshMaterial3d(sa.wave_mat.clone()),
                 Transform::from_translation(p).with_rotation(Quat::from_rotation_arc(Vec3::Y, up)).with_scale(Vec3::splat(0.5)),
                 BoomRing { age: 0.0, vel, size },
                 bevy::light::NotShadowCaster,
@@ -124,7 +125,8 @@ fn init_speedfx(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut ma
     let flag_cols = [[0.9, 0.1, 0.1], [1.0, 0.85, 0.1], [0.1, 0.35, 0.9], [1.0, 1.0, 1.0], [0.1, 0.65, 0.25], [1.0, 0.45, 0.05]];
     commands.insert_resource(SpeedAssets {
         ring: meshes.add(Torus::new(0.82, 1.0)),
-        wave: meshes.add(Torus::new(0.95, 1.0)),
+        wave: meshes.add(Torus::new(0.84, 1.0)),
+        wave_mat: mats.add(unlit(Color::LinearRgba(LinearRgba::new(3.2, 3.8, 5.0, 0.8)))),
         ring_mat: mats.add(StandardMaterial {
             base_color: Color::srgba(1.0, 1.0, 1.0, 0.55),
             emissive: LinearRgba::rgb(2.5, 2.7, 3.0),
@@ -269,7 +271,7 @@ fn boom(
         let k = r.age / 0.7;
         tr.translation += r.vel * dt * (1.0 - k);
         let s = 0.1 * r.size + r.size * k.powf(0.6);
-        tr.scale = Vec3::new(s, 1.0 + 3.0 * (1.0 - k), s);
+        tr.scale = Vec3::new(s, 1.0 + 1.2 * k * (1.0 - k) * 4.0, s);
     }
     st.flash = (st.flash - dt * 1.6).max(0.0);
     for mut bg in &mut flash {

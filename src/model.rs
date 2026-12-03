@@ -130,6 +130,9 @@ fn sunk(b: Breed) -> f32 {
     match b {
         Breed::Bull => 0.45,
         Breed::Costume => 0.5,
+        Breed::Triceratops => 0.5,
+        Breed::Raptor => 0.55,
+        Breed::Shiba => 0.35,
         _ => 0.0,
     }
 }
@@ -842,8 +845,9 @@ pub fn spawn_horse_model(
 /// Where the horse's whole body is on its root: bobbing, leaning, jumping, rearing.
 fn body_pose(a: &HorseAnim, t: f32) -> Transform {
     let run = (a.speed / 18.0).clamp(0.0, 1.0);
-    let bob = a.phase.sin().abs() * 0.22 * run * (1.0 - a.fold);
-    let pitch = a.phase.cos() * 0.07 * run * (1.0 - a.fold) - 0.12 * a.fold;
+    let ph = a.stride();
+    let bob = ph.sin().abs() * 0.22 * run * (1.0 - a.fold);
+    let pitch = ph.cos() * 0.07 * run * (1.0 - a.fold) - 0.12 * a.fold;
     let buzz = a.fold * (t * 45.0).sin() * 0.05;
     let y = bob - 0.75 * a.fold * (1.0 - a.buffalo) + buzz + 2.2 * a.fall + a.air + a.hop;
     let jump_pitch = if a.air > a.deck && a.wings < 0.5 { -0.25 * ((a.air - a.deck) / 1.9).min(1.0) } else { 0.0 };
@@ -860,7 +864,7 @@ fn body_pose(a: &HorseAnim, t: f32) -> Transform {
     if k > 0.0 {
         // up on the front hooves, both hind legs out behind
         let pivot = Vec3::new(0.0, 0.0, 1.3);
-        let r = Quat::from_rotation_x(0.8 * k / (1.0 + 0.3 * a.long));
+        let r = Quat::from_rotation_x(0.5 * k / (1.0 + 0.3 * a.long));
         tr.translation += pivot - r * pivot;
         tr.rotation = r * tr.rotation;
     }
@@ -886,11 +890,18 @@ fn chariot_pose(a: &HorseAnim, t: f32) -> Transform {
     Transform::from_xyz(0.0, y, -1.4 - a.long).with_rotation(Quat::from_rotation_y(a.tow) * Quat::from_rotation_z(roll))
 }
 
+impl HorseAnim {
+    /// One bounce per stride. (The man in the costume is all short quick steps.)
+    pub fn stride(&self) -> f32 {
+        self.phase * if self.thin { 1.0 } else { 0.36 }
+    }
+}
+
 /// How far the rider is out of the saddle: up with every stride, higher over a jump, a hop on the spurs.
 pub fn rider_hop(a: &HorseAnim) -> f32 {
     let run = (a.speed / 18.0).clamp(0.0, 1.0);
     let jump = ((a.air - a.deck) / 1.9).clamp(0.0, 1.0);
-    run * (0.04 + 0.18 * (a.phase - 0.6).sin().abs()) * (1.0 - a.fold) + 0.3 * jump + 0.22 * (a.spur * PI).sin()
+    run * (0.04 + 0.3 * (a.stride() - 0.6).sin().abs()) * (1.0 - a.fold) + 0.3 * jump + 0.22 * (a.spur * PI).sin()
 }
 
 /// Which way the whip arm points, through a stroke: back over the shoulder, then out over the horse.
@@ -1280,12 +1291,12 @@ pub fn animate_parts(
                 *vis = Visibility::Hidden;
             }
             PartKind::Carrot | PartKind::ChariotCarrot => {
-                let mine = a.chariot == matches!(part.kind, PartKind::ChariotCarrot);
+                let mine = a.chariot == matches!(part.kind, PartKind::ChariotCarrot) && a.dance < 0.3;
                 *vis = if mine && a.carrot > 0.02 && a.fall < 0.5 { Visibility::Inherited } else { Visibility::Hidden };
                 // Swings out from the hand, then bobs with the gallop.
                 let k = a.carrot;
                 let ease = 1.0 - (1.0 - k).powi(3);
-                let bob = (a.phase * 2.0).sin() * 0.05 * run;
+                let bob = (a.stride() * 2.0).sin() * 0.05 * run;
                 tr.translation = b.translation + Vec3::Y * if a.chariot { 0.0 } else { rider_hop(a) };
                 tr.rotation = Quat::from_rotation_x(-(1.0 - ease) * 1.2 + bob);
                 tr.scale = Vec3::splat(ease.max(0.01));
