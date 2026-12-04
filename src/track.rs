@@ -44,7 +44,11 @@ pub struct Track {
     pub crossings: Vec<crate::rail::Crossing>,
     /// Narrow stretches of hard bends: brake or drift. And wide open country, where all of it is the road.
     pub twists: Vec<(f32, f32)>,
+    /// How far off the dirt you can go in the twisty bits (no cutting straight across the bends).
+    pub verge: f32,
     pub open: Vec<(f32, f32)>,
+    /// Crags and cliffs all round, instead of rolling hills.
+    pub rugged: bool,
     /// Boulders out in the open country.
     pub rocks: Vec<Rock>,
 }
@@ -223,11 +227,23 @@ struct GroundGrid {
     /// Distance to the centreline.
     dist: Vec<f32>,
     half_w: f32,
+    /// How high the crags stand at each cell (none if it isn't that sort of place).
+    crags: Vec<f32>,
 }
 
 static GROUND: std::sync::RwLock<Option<std::sync::Arc<GroundGrid>>> = std::sync::RwLock::new(None);
 
 impl GroundGrid {
+    fn crag(&self, p: Vec2) -> f32 {
+        let q = (p - self.origin) / self.cell;
+        if self.crags.is_empty() || q.min_element() < 0.0 || q.max_element() >= self.n as f32 - 1.0 {
+            return 0.0;
+        }
+        let (i, f) = (q.y as usize * self.n + q.x as usize, q.fract());
+        let c = &self.crags;
+        (c[i] + (c[i + 1] - c[i]) * f.x) * (1.0 - f.y) + (c[i + self.n] + (c[i + self.n + 1] - c[i + self.n]) * f.x) * f.y
+    }
+
     fn sample(&self, p: Vec2) -> (f32, f32) {
         let q = (p - self.origin) / self.cell;
         let (x0, y0) = (q.x.floor(), q.y.floor());
@@ -259,7 +275,7 @@ pub fn ground(p: Vec2) -> f32 {
     let g = GROUND.read().ok().and_then(|g| g.clone());
     let Some(g) = g else { return 0.0 };
     let (te, d) = g.sample(p);
-    terrain_height(p, te, d, g.half_w)
+    terrain_height(p, te, d, g.half_w) + g.crag(p)
 }
 
 /// A point y above the ground at p.
@@ -434,20 +450,28 @@ fn respace(pts: &mut Vec<Vec2>, q: &[Vec2]) -> Vec<f32> {
 /// Ordinary corners are averaged over this many metres either way: you can ride them flat out (just).
 const FLOW: f32 = 20.0;
 /// The twisty bits swing this far either side of where the road would have gone, over this many metres a pair of bends.
-const SWING: f32 = 31.0;
-const WAVE: f32 = 175.0;
-/// How far off the dirt you can go there (no cutting straight across the bends).
-const TWIST_RUNOFF: f32 = 9.0;
+const TWISTY: Bends = Bends { swing: 31.0, wave: 175.0, tight: 24.0, gap: 66.0 };
+/// The same for chariots, at three times the speed: great long sweepers.
+const SWEEPERS: Bends = Bends { swing: 62.0, wave: 430.0, tight: 72.0, gap: 100.0 };
+
+struct Bends {
+    swing: f32,
+    wave: f32,
+    /// Corner radius to aim for, and how near another bit of the lap may come.
+    tight: f32,
+    gap: f32,
+}
+
 /// Half the width of the open country.
 const OPEN: f32 = 62.0;
 
 /// Turn the stretch of the lap that suits it best into `waves` pairs of hard bends, keeping off the stretches in
 /// `keep` (which move along as the lap gets longer).
-fn twist(pts: &mut Vec<Vec2>, keep: &mut Vec<(f32, f32)>, waves: f32) -> Option<(f32, f32)> {
+fn twist(pts: &mut Vec<Vec2>, keep: &mut Vec<(f32, f32)>, waves: f32, how: Bends) -> Option<(f32, f32)> {
     let n = pts.len();
     let total: f32 = (0..n).map(|i| pts[i].distance(pts[(i + 1) % n])).sum();
     let d = total / n as f32;
-    let span = (waves * WAVE / d) as usize;
+    let span = (waves * how.wave / d) as usize;
     let dir = |i: usize| (pts[(i + 14) % n] - pts[(i + n - 14) % n]).normalize_or_zero();
     let mut best: Option<(f32, usize, Vec<Vec2>)> = None;
     let mut i = (170.0 / d) as usize;
@@ -463,12 +487,12 @@ fn twist(pts: &mut Vec<Vec2>, keep: &mut Vec<(f32, f32)>, waves: f32) -> Option<
             for k in i..=i + span {
                 let u = (k - i) as f32 / span as f32;
                 let env = (u.min(1.0 - u) * waves * 2.5).min(1.0);
-                q[k] += normal(dir(k)) * way * SWING * env * env * (3.0 - 2.0 * env) * (u * waves * std::f32::consts::TAU).sin();
+                q[k] += normal(dir(k)) * way * how.swing * env * env * (3.0 - 2.0 * env) * (u * waves * std::f32::consts::TAU).sin();
             }
             let tight = (i..i + span).map(|k| { let (a, b, c) = (q[k - 5], q[k], q[k + 5]); a.distance(b) / (b - a).angle_to(c - b).abs().max(1e-4) }).fold(f32::MAX, f32::min);
-            let gap = (i..i + span).step_by(5).flat_map(|k| (0..n).step_by(4).map(move |o| (k, o))).filter(|(k, o)| { let g = k.abs_diff(*o); g.min(n - g) as f32 * d > 150.0 }).map(|(k, o)| q[k].distance(q[o])).fold(f32::MAX, f32::min);
-            let score = (tight - 24.0).abs() * if tight < 24.0 { 1.0 } else { 0.1 } + bent;
-            if gap > 66.0 && tight > 17.0 && best.as_ref().is_none_or(|b| score < b.0) {
+            let gap = (i..i + span).step_by(5).flat_map(|k| (0..n).step_by(4).map(move |o| (k, o))).filter(|(k, o)| { let g = k.abs_diff(*o); g.min(n - g) as f32 * d > how.wave * 0.86 }).map(|(k, o)| q[k].distance(q[o])).fold(f32::MAX, f32::min);
+            let score = (tight / how.tight - 1.0).abs() * if tight < how.tight { 24.0 } else { 2.4 } + bent;
+            if gap > how.gap && tight > 0.7 * how.tight && best.as_ref().is_none_or(|b| score < b.0) {
                 best = Some((score, i, q));
             }
         }
@@ -536,12 +560,17 @@ impl Track {
             jump = straighten(&mut pts);
             let mut keep: Vec<(f32, f32)> = jump.iter().map(|s| (*s, s + RUN_UP + RAMP_LEN + FLIGHT + LANDING)).collect();
             for waves in [2.5, 1.5] {
-                twist(&mut pts, &mut keep, waves);
+                twist(&mut pts, &mut keep, waves, TWISTY);
             }
             if jump.is_some() {
                 jump = Some(keep.remove(0).0);
             }
             twists = keep;
+        }
+        if m.chariot {
+            for waves in [1.5, 1.0, 1.0] {
+                twist(&mut pts, &mut twists, waves, SWEEPERS);
+            }
         }
         let mut tan = Vec::with_capacity(n);
         let mut cum = Vec::with_capacity(n);
@@ -638,7 +667,7 @@ impl Track {
             }
         }
         for (i, w) in hw.iter_mut().enumerate() {
-            for (a, b) in &twists {
+            for (a, b) in twists.iter().filter(|_| !m.chariot) {
                 let k = 1.0 - ((a - cum[i]).max(cum[i] - b) / 40.0).clamp(0.0, 1.0);
                 *w += (9.5 - *w) * k;
             }
@@ -682,7 +711,7 @@ impl Track {
         let elev = if m.arena { vec![0.0; n] } else { elev };
         let hw = if m.chariot { hw.iter().map(|w| w + 9.0).collect() } else { hw };
         let plain = m.arena || m.chariot;
-        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None, run: 0.0, flight: 0.0, tunnel: None, crossings: vec![], twists, open, rocks: vec![] };
+        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None, run: 0.0, flight: 0.0, tunnel: None, crossings: vec![], twists, verge: if m.chariot { 24.0 } else { 9.0 }, rugged: m.cloud, open, rocks: vec![] };
         if let Some(s) = jump {
             (track.ramp, track.run, track.flight) = (Some((s + RUN_UP, RAMP_LEN)), RUN_UP - 20.0, FLIGHT);
         }
@@ -979,7 +1008,7 @@ impl Track {
     /// How far off the dirt you can go here: all over the grass, except that a tunnel has walls.
     pub fn runoff(&self, s: f32) -> f32 {
         let near = |(a, b): &(f32, f32), room: f32| room + (RUNOFF - room) * ((a - s).max(s - b).max(0.0) / 70.0).min(1.0);
-        self.tunnel.iter().map(|t| near(t, 1.0)).chain(self.twists.iter().map(|t| near(t, TWIST_RUNOFF))).fold(RUNOFF, f32::min)
+        self.tunnel.iter().map(|t| near(t, 1.0)).chain(self.twists.iter().map(|t| near(t, self.verge))).fold(RUNOFF, f32::min)
     }
 
     /// Would something solid here be in the way of a train?
@@ -1076,8 +1105,33 @@ impl Track {
                 }
             }
         }
+        let mut crags = vec![];
+        if self.rugged {
+            // (the Sky Road needs clear air under it as well)
+            let mut room = dist.clone();
+            for p in self.branches.iter().filter(|b| b.kind == Shortcut::SkyRoad).flat_map(|b| b.pts.iter().step_by(3)) {
+                let at = (*p - origin) / cell;
+                for y in (at.y as usize - 24)..(at.y as usize + 24) {
+                    for x in (at.x as usize - 24)..(at.x as usize + 24) {
+                        let d = (origin + Vec2::new(x as f32, y as f32) * cell).distance(*p);
+                        room[y * gn + x] = room[y * gn + x].min(d);
+                    }
+                }
+            }
+            crags = (0..gn * gn)
+                .map(|k| {
+                    let c = ((room[k] - self.half_w - RUNOFF - 1.0) / 38.0).clamp(0.0, 1.0);
+                    if c <= 0.0 {
+                        return 0.0;
+                    }
+                    let p = origin + Vec2::new((k % gn) as f32, (k / gn) as f32) * cell;
+                    let ridge = 1.0 - (wfbm(p.x / 85.0, p.y / 85.0, 141, 4) * 2.0 - 1.0).abs();
+                    c.powf(1.3) * (8.0 + 85.0 * ridge.powi(3))
+                })
+                .collect();
+        }
         if let Ok(mut g) = GROUND.write() {
-            *g = Some(std::sync::Arc::new(GroundGrid { origin, cell, n: gn, elev, dist, half_w: self.half_w }));
+            *g = Some(std::sync::Arc::new(GroundGrid { origin, cell, n: gn, elev, dist, half_w: self.half_w, crags }));
         }
     }
 
@@ -1135,7 +1189,7 @@ impl Track {
     }
 
     /// The road itself. Where it opens up, the same dirt carries on across all of it.
-    fn surface(&self, stretch: bool) -> Mesh {
+    fn surface(&self) -> Mesh {
         const COLS: usize = 22;
         let n = self.n();
         let (mut pos, mut nor, mut uv, mut idx) = (vec![], vec![], vec![], vec![]);
@@ -1146,7 +1200,7 @@ impl Track {
                 let lat = self.hw[i] * (2.0 * c as f32 / COLS as f32 - 1.0);
                 pos.push(v3(self.pts[i] + normal(self.tan[i]) * lat, self.elev[i]).to_array());
                 nor.push([0.0, 1.0, 0.0]);
-                uv.push([0.5 + 0.5 * lat / if stretch { self.hw[i] } else { self.hw[i].min(15.0) }, s / 8.0]);
+                uv.push([0.5 + 0.5 * lat / self.hw[i].min(15.0), s / 8.0]);
             }
         }
         let w = COLS as u32 + 1;
@@ -1330,7 +1384,7 @@ pub fn spawn_track(
         spawn_grass_fields(commands, meshes, mats, track, map);
     }
     // Dirt: churned, pebbly, with darker hoof-worn racing lines
-    // Cloud Nine: the track is a rainbow (seven bands across the width, a little shimmer along it)
+    // Cloud Nine: a rainbow down each edge of the road
     let rainbow_tex = map.cloud.then(|| {
         make_texture(images, 128, 5, |u, v| {
             let bands = [[0.95, 0.2, 0.2], [1.0, 0.55, 0.1], [1.0, 0.9, 0.15], [0.25, 0.85, 0.3], [0.2, 0.55, 1.0], [0.35, 0.3, 0.9], [0.7, 0.35, 0.95]];
@@ -1341,11 +1395,11 @@ pub fn spawn_track(
     });
     let (dirt_tex, dirt_nrm) = dirt_maps(images);
     let edges: &[f32] = if map.arena { &[] } else { &[-1.0, 1.0] };
-    let mut dirt_mesh = if map.arena { arena_disc() } else { track.surface(map.cloud) };
+    let mut dirt_mesh = if map.arena { arena_disc() } else { track.surface() };
     let _ = dirt_mesh.generate_tangents();
     // Large-scale light/dark patches (world-space, non-repeating) so the 8 m texture tile doesn't
     // read as a pattern at speed: damp and dry dirt, worn patches.
-    if let (false, Some(bevy::mesh::VertexAttributeValues::Float32x3(p))) = (map.cloud, dirt_mesh.attribute(Mesh::ATTRIBUTE_POSITION)) {
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(p)) = dirt_mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
         let cols: Vec<[f32; 4]> = p
             .iter()
             .map(|v| {
@@ -1358,19 +1412,7 @@ pub fn spawn_track(
     }
     commands.spawn((
         Mesh3d(meshes.add(dirt_mesh)),
-        MeshMaterial3d(mats.add(match &rainbow_tex {
-            // glowing rainbow road
-            Some(rt) => StandardMaterial {
-                base_color: Color::WHITE,
-                base_color_texture: Some(rt.clone()),
-                emissive: LinearRgba::rgb(0.35, 0.35, 0.35),
-                emissive_texture: Some(rt.clone()),
-                perceptual_roughness: 0.6,
-                reflectance: 0.3,
-                cull_mode: None,
-                ..default()
-            },
-            None => StandardMaterial {
+        MeshMaterial3d(mats.add(StandardMaterial {
                 base_color: map.dirt,
                 base_color_texture: Some(dirt_tex.clone()),
                 normal_map_texture: Some(dirt_nrm),
@@ -1379,8 +1421,7 @@ pub fn spawn_track(
                 reflectance: 0.35,
                 cull_mode: None,
                 ..default()
-            },
-        })),
+            })),
         DespawnOnExit(GameState::Race),
     ));
     let skirt_m = flat(mats, map.dirt.mix(&Color::BLACK, 0.45));
@@ -1388,10 +1429,14 @@ pub fn spawn_track(
         commands.spawn((Mesh3d(meshes.add(track.skirt(side, 0.6, 2.5))), MeshMaterial3d(skirt_m.clone()), DespawnOnExit(GameState::Race)));
     }
     let white = flat(mats, Color::srgb(0.95, 0.95, 0.92));
+    let (edge_m, edge_w) = match &rainbow_tex {
+        Some(t) => (mats.add(StandardMaterial { base_color_texture: Some(t.clone()), emissive: LinearRgba::rgb(0.5, 0.5, 0.5), emissive_texture: Some(t.clone()), perceptual_roughness: 1.0, reflectance: 0.0, cull_mode: None, ..default() }), 2.2),
+        None => (white.clone(), 0.5),
+    };
     for &side in edges {
         commands.spawn((
-            Mesh3d(meshes.add(track.ribbon_w(move |w| if side > 0.0 { (w - 0.5, w) } else { (-w, -w + 0.5) }, 0.02))),
-            MeshMaterial3d(white.clone()),
+            Mesh3d(meshes.add(track.ribbon_w(move |w| if side > 0.0 { (w - edge_w, w) } else { (-w, -w + edge_w) }, 0.02))),
+            MeshMaterial3d(edge_m.clone()),
             DespawnOnExit(GameState::Race),
         ));
     }
@@ -1463,7 +1508,7 @@ pub fn spawn_track(
                 let (p2, _) = track.point_at(s + 20.0);
                 let inside = (p2 - p).dot(normal(t)).signum();
                 let side = -inside;
-                let q = p + normal(t) * side * (track.hw_s(s) + if track.twisty(s) { TWIST_RUNOFF + 2.5 } else { 8.0 });
+                let q = p + normal(t) * side * (track.hw_s(s) + if track.twisty(s) { track.verge + 2.5 } else { 8.0 });
                 if track.branch_mouth(s, side).is_none() {
                     let gy = ground(q);
                     // face the riders coming in; one root so the whole sign can be knocked flat
@@ -1583,8 +1628,8 @@ pub fn spawn_track(
         while s < *b {
             let (p, t) = track.point_at(s);
             for side in [-1.0f32, 1.0] {
-                let q = p + normal(t) * side * (track.hw_s(s) + TWIST_RUNOFF + rng.gen_range(3.0..11.0));
-                let room = track.hw_s(s) + TWIST_RUNOFF + 2.5;
+                let q = p + normal(t) * side * (track.hw_s(s) + track.verge + rng.gen_range(3.0..11.0));
+                let room = track.hw_s(s) + track.verge + 2.5;
                 if track.pts.iter().any(|o| o.distance_squared(q) < room * room) || track.on_rails(q, 4.0) || track.branches.iter().any(|b| b.pts.iter().step_by(2).any(|o| o.distance(q) < b.half_w + 7.0)) {
                     continue;
                 }
@@ -1599,7 +1644,46 @@ pub fn spawn_track(
             s += 5.5;
         }
     }
-    let boulder = flat(mats, if map.cloud { Color::WHITE } else { map.dirt.mix(&Color::srgb(0.5, 0.47, 0.45), 0.55) });
+    let boulder = flat(mats, map.dirt.mix(&Color::srgb(0.5, 0.47, 0.45), 0.55));
+    if map.cloud {
+        // spires of rock all along the pass, closest where it twists
+        let spires: Vec<Handle<Mesh>> = (0..6).map(|s| meshes.add(spire_mesh(s))).collect();
+        let spire_ms: Vec<Handle<StandardMaterial>> = [0.62, 0.74, 0.86].into_iter().map(|k| flat(mats, map.ground.mix(&Color::srgb(0.45, 0.34, 0.3), 0.4).darker(0.5 * (1.0 - k)))).collect();
+        let mut s = 0.0;
+        while s < track.len {
+            let (p, t) = track.point_at(s);
+            for side in [-1.0f32, 1.0] {
+                let wide = rng.gen_range(5.0..11.0f32);
+                let out = track.runoff(s) + wide * 0.6 + 1.5;
+                let q = p + normal(t) * side * (track.hw_s(s) + out + rng.gen_range(0.0f32..1.0).powi(2) * 30.0);
+                let i = track.nearest_global(q);
+                if track.pts[i].distance(q) < track.hw[i] + out - 0.5 || track.branches.iter().any(|b| b.pts.iter().step_by(2).any(|o| o.distance(q) < b.half_w + wide + 4.0)) {
+                    continue;
+                }
+                let tall = wide * rng.gen_range(1.6..4.2);
+                commands.spawn((
+                    Mesh3d(spires[rng.gen_range(0..spires.len())].clone()),
+                    MeshMaterial3d(spire_ms[rng.gen_range(0..spire_ms.len())].clone()),
+                    Transform::from_translation(v3(q, ground(q) - 2.5)).with_rotation(Quat::from_rotation_y(rng.gen_range(0.0..6.28)) * Quat::from_rotation_z(rng.gen_range(-0.08..0.08))).with_scale(Vec3::new(wide, tall, wide * rng.gen_range(0.7..1.2))),
+                    DespawnOnExit(GameState::Race),
+                ));
+            }
+            s += 11.0;
+        }
+        // and the rainbow, right over the top of it all
+        let mid = track.pts.iter().sum::<Vec2>() / track.n() as f32;
+        for (k, c) in [[0.95, 0.2, 0.2], [1.0, 0.55, 0.1], [1.0, 0.9, 0.15], [0.25, 0.85, 0.3], [0.2, 0.55, 1.0], [0.35, 0.3, 0.9], [0.7, 0.35, 0.95]].into_iter().enumerate() {
+            let m = mats.add(StandardMaterial { base_color: Color::srgba(c[0], c[1], c[2], 0.45), unlit: true, alpha_mode: AlphaMode::Blend, ..default() });
+            let r = 560.0 - 13.0 * k as f32;
+            commands.spawn((
+                Mesh3d(meshes.add(Torus::new(r - 6.5, r + 6.5).mesh().major_resolution(128).minor_resolution(8))),
+                MeshMaterial3d(m),
+                Transform::from_translation(v3(mid, -40.0)).with_rotation(Quat::from_rotation_x(1.45)),
+                bevy::light::NotShadowCaster,
+                DespawnOnExit(GameState::Race),
+            ));
+        }
+    }
     for (k, r) in track.rocks.iter().enumerate() {
         // (a couple of metres of it under the ground)
         commands.spawn((
@@ -1715,7 +1799,7 @@ pub fn spawn_track(
     }
 
     // Bushes along the fence line and out in the fields (grass + flowers come from the merged grass fields).
-    for _ in 0..500 {
+    for _ in 0..if map.cloud { 0 } else { 500 } {
         let s = rng.gen_range(0.0..track.len);
         let (p, t) = track.point_at(s);
         let side = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
@@ -1933,6 +2017,41 @@ pub(crate) fn make_texture(images: &mut Assets<Image>, size: u32, _seed: u32, f:
 }
 
 /// A clump of ~7 leaning grass blades (thin triangles), one mesh.
+/// A jagged crag: a few splintered pillars of rock leaning on each other, one unit tall.
+fn spire_mesh(seed: u64) -> Mesh {
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(900 + seed);
+    let (mut pos, mut idx): (Vec<Vec3>, Vec<u32>) = (vec![], vec![]);
+    for k in 0..rng.gen_range(3..6) {
+        let a = rng.gen_range(0.0..6.28f32);
+        let off = Vec3::new(a.cos(), 0.0, a.sin()) * if k == 0 { 0.0 } else { rng.gen_range(0.25..0.5) };
+        let (h, r) = if k == 0 { (1.0, 0.5) } else { (rng.gen_range(0.3..0.75), rng.gen_range(0.22..0.4)) };
+        let lean = Vec3::new(rng.gen_range(-0.25..0.25), 0.0, rng.gen_range(-0.25..0.25)) * h;
+        const SIDES: usize = 7;
+        let base = pos.len() as u32;
+        // rings narrowing in uneven steps, up to a broken-off top
+        for (y, w) in [(0.0, 1.0), (0.22, 0.88), (0.45, 0.62), (0.7, 0.45), (0.9, 0.2), (1.0, 0.0)] {
+            for j in 0..SIDES {
+                let a = (j as f32 + rng.gen_range(-0.3..0.3)) / SIDES as f32 * std::f32::consts::TAU;
+                let r = r * w * rng.gen_range(0.75..1.2);
+                let y = if w > 0.0 { y + rng.gen_range(-0.05..0.05) } else { y };
+                pos.push(off + lean * y + Vec3::new(a.cos() * r, y * h, a.sin() * r));
+            }
+        }
+        for i in 0..5u32 {
+            for j in 0..SIDES as u32 {
+                let (a, b) = (base + i * SIDES as u32 + j, base + i * SIDES as u32 + (j + 1) % SIDES as u32);
+                let (c, d) = (a + SIDES as u32, b + SIDES as u32);
+                idx.extend([a, c, b, b, c, d]);
+            }
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+        .with_inserted_indices(Indices::U32(idx))
+        .with_duplicated_vertices()
+        .with_computed_flat_normals()
+}
+
 fn grass_tuft_mesh() -> Mesh {
     let mut pos = vec![];
     let mut nor = vec![];

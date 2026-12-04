@@ -796,7 +796,7 @@ pub struct MapDef {
     pub light: f32,
     /// Deathmatch arena: one big round field, flat, no shortcuts, no ramp.
     pub arena: bool,
-    /// Cloud Nine: a rainbow road in the sky. Everyone has wings the whole race, and it's fast.
+    /// Cloud Nine: a rocky pass up in the clouds. Everyone has wings the whole race, and it's fast.
     pub cloud: bool,
     /// Chariot race: a wider road with no shortcuts and no ramp.
     pub chariot: bool,
@@ -842,15 +842,15 @@ pub fn map_for(race_index: usize) -> MapDef {
     // real climbs and descents. Polygons run counter-clockwise; the first edge is the start straight.
     match race_index % 6 {
         5 => MapDef {
-            // the finale: up in the clouds, wings for everyone, rainbow underfoot
+            // the finale: a mountain pass up in the clouds, wings for everyone
             name: "Cloud Nine",
             poly: &[
                 [-700.0, -180.0, 110.0], [500.0, -180.0, 110.0], [700.0, 40.0, 90.0], [420.0, 240.0, 80.0], [120.0, 120.0, 70.0],
                 [-160.0, 280.0, 80.0], [-480.0, 160.0, 70.0], [-760.0, 260.0, 90.0], [-820.0, 20.0, 90.0],
             ],
-            hills: 70.0, hill_phase: 1.1, max_grade: 0.2,
-            ground: Color::srgb(0.95, 0.96, 1.0),
-            dirt: Color::WHITE,
+            hills: 95.0, hill_phase: 1.1, max_grade: 0.22,
+            ground: Color::srgb(0.5, 0.45, 0.46),
+            dirt: Color::srgb(0.6, 0.53, 0.49),
             sky: Color::srgb(0.45, 0.7, 1.0),
             light: 1.2,
             arena: false,

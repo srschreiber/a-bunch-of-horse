@@ -601,20 +601,20 @@ fn big_air_ramp(commands: &mut Commands, meshes: &mut Assets<Mesh>, mats: &mut A
 
 const RAMP_TOP: f32 = crate::track::RAMP_H;
 
-/// Cloud Nine: big soft cloud banks below and beside the rainbow, a few drifting up past it.
+/// Cloud Nine: clouds snagged on the peaks.
 fn cloud_banks(commands: &mut Commands, mats: &mut Assets<StandardMaterial>, k: &Kit, track: &Track, rng: &mut impl Rng) {
     let white = mats.add(StandardMaterial { base_color: Color::srgb(1.0, 1.0, 1.0), emissive: LinearRgba::rgb(0.25, 0.25, 0.28), perceptual_roughness: 1.0, ..default() });
     let grey = mats.add(StandardMaterial { base_color: Color::srgb(0.88, 0.9, 0.96), perceptual_roughness: 1.0, ..default() });
-    for i in 0..260 {
+    for i in 0..110 {
         let s = rng.gen_range(0.0..track.len);
         let (p, t) = track.point_at(s);
         let side = if rng.gen_bool(0.5) { 1.0 } else { -1.0 };
-        let lat = track.hw_s(s) + rng.gen_range(6.0..140.0);
+        let lat = track.hw_s(s) + rng.gen_range(70.0..230.0);
         let q = p + normal(t) * side * lat;
-        if track.dist(q) < track.hw_s(s) + 5.0 {
+        if track.dist(q) < 65.0 {
             continue;
         }
-        let y = track.elev_s(s) + rng.gen_range(-18.0..6.0);
+        let y = ground(q) + rng.gen_range(8.0..45.0);
         let size = rng.gen_range(5.0..14.0);
         let m = if i % 3 == 0 { grey.clone() } else { white.clone() };
         root(commands, Transform::from_translation(v3(q, y))).with_children(|c| {
