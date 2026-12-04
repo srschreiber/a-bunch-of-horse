@@ -42,6 +42,18 @@ pub struct Track {
     /// Where the road goes through the rock: (from, to).
     pub tunnel: Option<(f32, f32)>,
     pub crossings: Vec<crate::rail::Crossing>,
+    /// Narrow stretches of hard bends: brake or drift. And wide open country, where all of it is the road.
+    pub twists: Vec<(f32, f32)>,
+    pub open: Vec<(f32, f32)>,
+    /// Boulders out in the open country.
+    pub rocks: Vec<Rock>,
+}
+
+pub struct Rock {
+    pub pos: Vec2,
+    pub r: f32,
+    pub s: f32,
+    pub lat: f32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -396,7 +408,14 @@ fn straighten(pts: &mut Vec<Vec2>) -> Option<f32> {
         i += 4;
     }
     let (score, i, q) = best?;
-    // evenly spaced again
+    let cum = respace(pts, &q);
+    println!("[horse] straight for the big jump from {:.0} m (score {score:.2}), tightest corner {:.0} m radius", cum[i], tightest(pts));
+    Some(cum[i])
+}
+
+/// Make `pts` the loop `q`, evenly spaced again. Returns how far along the new lap each point of `q` is.
+fn respace(pts: &mut Vec<Vec2>, q: &[Vec2]) -> Vec<f32> {
+    let n = q.len();
     let mut cum = vec![0.0];
     for k in 0..n {
         cum.push(cum[k] + q[k].distance(q[(k + 1) % n]));
@@ -409,8 +428,61 @@ fn straighten(pts: &mut Vec<Vec2>) -> Option<f32> {
             q[i].lerp(q[(i + 1) % n], (s - cum[i]) / (cum[i + 1] - cum[i]).max(1e-4))
         })
         .collect();
-    println!("[horse] straight for the big jump from {:.0} m (score {score:.2}), tightest corner {:.0} m radius", cum[i], tightest(pts));
-    Some(cum[i])
+    cum
+}
+
+/// Ordinary corners are averaged over this many metres either way: you can ride them flat out (just).
+const FLOW: f32 = 20.0;
+/// The twisty bits swing this far either side of where the road would have gone, over this many metres a pair of bends.
+const SWING: f32 = 31.0;
+const WAVE: f32 = 175.0;
+/// How far off the dirt you can go there (no cutting straight across the bends).
+const TWIST_RUNOFF: f32 = 9.0;
+/// Half the width of the open country.
+const OPEN: f32 = 62.0;
+
+/// Turn the stretch of the lap that suits it best into `waves` pairs of hard bends, keeping off the stretches in
+/// `keep` (which move along as the lap gets longer).
+fn twist(pts: &mut Vec<Vec2>, keep: &mut Vec<(f32, f32)>, waves: f32) -> Option<(f32, f32)> {
+    let n = pts.len();
+    let total: f32 = (0..n).map(|i| pts[i].distance(pts[(i + 1) % n])).sum();
+    let d = total / n as f32;
+    let span = (waves * WAVE / d) as usize;
+    let dir = |i: usize| (pts[(i + 14) % n] - pts[(i + n - 14) % n]).normalize_or_zero();
+    let mut best: Option<(f32, usize, Vec<Vec2>)> = None;
+    let mut i = (170.0 / d) as usize;
+    while i + span + (150.0 / d) as usize <= n {
+        let (a, b) = (i as f32 * d, (i + span) as f32 * d);
+        if keep.iter().any(|(x, y)| a < *y + 30.0 && b > *x - 30.0) {
+            i += 4;
+            continue;
+        }
+        let bent: f32 = (i..i + span).map(|k| dir(k).angle_to(dir(k + 1)).abs()).sum();
+        for way in [1.0f32, -1.0] {
+            let mut q = pts.clone();
+            for k in i..=i + span {
+                let u = (k - i) as f32 / span as f32;
+                let env = (u.min(1.0 - u) * waves * 2.5).min(1.0);
+                q[k] += normal(dir(k)) * way * SWING * env * env * (3.0 - 2.0 * env) * (u * waves * std::f32::consts::TAU).sin();
+            }
+            let tight = (i..i + span).map(|k| { let (a, b, c) = (q[k - 5], q[k], q[k + 5]); a.distance(b) / (b - a).angle_to(c - b).abs().max(1e-4) }).fold(f32::MAX, f32::min);
+            let gap = (i..i + span).step_by(5).flat_map(|k| (0..n).step_by(4).map(move |o| (k, o))).filter(|(k, o)| { let g = k.abs_diff(*o); g.min(n - g) as f32 * d > 150.0 }).map(|(k, o)| q[k].distance(q[o])).fold(f32::MAX, f32::min);
+            let score = (tight - 24.0).abs() * if tight < 24.0 { 1.0 } else { 0.1 } + bent;
+            if gap > 66.0 && tight > 17.0 && best.as_ref().is_none_or(|b| score < b.0) {
+                best = Some((score, i, q));
+            }
+        }
+        i += 4;
+    }
+    let (_, i, q) = best?;
+    let cum = respace(pts, &q);
+    for (a, b) in keep.iter_mut() {
+        (*a, *b) = (cum[((*a / d) as usize).min(n)], cum[((*b / d) as usize).min(n)]);
+    }
+    let new = (cum[i], cum[i + span]);
+    keep.push(new);
+    println!("[horse] twisty from {:.0} to {:.0} m", new.0, new.1);
+    Some(new)
 }
 
 /// Chariot roads: corners are averaged over this many metres either way.
@@ -454,7 +526,23 @@ impl Track {
             }
             println!("[horse] chariot road: tightest corner {before:.0} m -> {:.0} m radius", tightest(&pts));
         }
-        let jump = if m.arena || m.chariot { None } else { straighten(&mut pts) };
+        let mut jump = None;
+        let mut twists = vec![];
+        if !m.arena && !m.chariot {
+            let w = (FLOW / (total / n as f32)) as usize;
+            for _ in 0..2 {
+                pts = (0..n).map(|i| (0..=2 * w).map(|k| pts[(i + n + k - w) % n]).sum::<Vec2>() / (2 * w + 1) as f32).collect();
+            }
+            jump = straighten(&mut pts);
+            let mut keep: Vec<(f32, f32)> = jump.iter().map(|s| (*s, s + RUN_UP + RAMP_LEN + FLIGHT + LANDING)).collect();
+            for waves in [2.5, 1.5] {
+                twist(&mut pts, &mut keep, waves);
+            }
+            if jump.is_some() {
+                jump = Some(keep.remove(0).0);
+            }
+            twists = keep;
+        }
         let mut tan = Vec::with_capacity(n);
         let mut cum = Vec::with_capacity(n);
         let mut acc = 0.0;
@@ -549,12 +637,52 @@ impl Track {
                 hw[i] = (prev[(i + n - 1) % n] + 2.0 * prev[i] + prev[(i + 1) % n]) * 0.25;
             }
         }
+        for (i, w) in hw.iter_mut().enumerate() {
+            for (a, b) in &twists {
+                let k = 1.0 - ((a - cum[i]).max(cum[i] - b) / 40.0).clamp(0.0, 1.0);
+                *w += (9.5 - *w) * k;
+            }
+        }
+        // Open country: down the far side of the big jump, and along any other long straight.
+        let mut open: Vec<(f32, f32)> = jump.iter().map(|s| (s + RUN_UP + RAMP_LEN + 25.0, s + RUN_UP + RAMP_LEN + FLIGHT + LANDING - 20.0)).collect();
+        if !m.arena {
+            let bend = |i: usize| { let k = (45.0 / (acc / n as f32)) as usize; tan[(i + n - k) % n].angle_to(tan[(i + k) % n]).abs() };
+            let busy = |s: f32| s < 120.0 || s > acc - 110.0 || twists.iter().any(|(a, b)| s > a - 10.0 && s < b + 10.0) || jump.is_some_and(|j| s > j - 30.0 && s < j + RUN_UP + RAMP_LEN + FLIGHT + LANDING + 10.0);
+            let mut from = None;
+            for i in 0..n {
+                if bend(i) < 0.2 && !busy(cum[i]) && i + 1 < n {
+                    from = from.or(Some(cum[i]));
+                } else if let Some(a) = from.take() {
+                    if cum[i] - a > 230.0 {
+                        open.push((a, cum[i]));
+                    }
+                }
+            }
+            for (a, b) in &open {
+                for i in 0..n {
+                    let k = ((cum[i] - a).min(b - cum[i]) / 100.0).clamp(0.0, 1.0);
+                    if k > 0.0 {
+                        // (as wide as there is room for)
+                        let room = (0..n).step_by(3).filter(|o| { let g = (cum[*o] - cum[i]).abs(); g.min(acc - g) > 200.0 }).map(|o| pts[o].distance(pts[i])).fold(f32::MAX, f32::min);
+                        let want = (OPEN + 7.0 * (cum[i] / 31.0).sin()).min(room - 48.0).max(hw[i]);
+                        hw[i] += (want - hw[i]) * k * k * (3.0 - 2.0 * k);
+                    }
+                }
+            }
+            for _ in 0..12 {
+                let prev = hw.clone();
+                for i in 0..n {
+                    hw[i] = (prev[(i + n - 1) % n] + 2.0 * prev[i] + prev[(i + 1) % n]) * 0.25;
+                }
+            }
+            println!("[horse] open country {:?}, twisty {:?}", open.iter().map(|(a, b)| (*a as i32, *b as i32)).collect::<Vec<_>>(), twists.iter().map(|(a, b)| (*a as i32, *b as i32)).collect::<Vec<_>>());
+        }
         // the arena is open ground: the "track" is as wide as the whole field
         let hw = if m.arena { vec![66.0; n] } else { hw };
         let elev = if m.arena { vec![0.0; n] } else { elev };
         let hw = if m.chariot { hw.iter().map(|w| w + 9.0).collect() } else { hw };
         let plain = m.arena || m.chariot;
-        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None, run: 0.0, flight: 0.0, tunnel: None, crossings: vec![] };
+        let mut track = Track { pts, tan, cum, len: acc, half_w: HALF_WIDTH, hw, elev, branches: vec![], ramp: None, run: 0.0, flight: 0.0, tunnel: None, crossings: vec![], twists, open, rocks: vec![] };
         if let Some(s) = jump {
             (track.ramp, track.run, track.flight) = (Some((s + RUN_UP, RAMP_LEN)), RUN_UP - 20.0, FLIGHT);
         }
@@ -566,7 +694,45 @@ impl Track {
         if !m.arena && !m.cloud {
             crate::rail::place(&mut track);
         }
+        // (nobody could steer a chariot round them in time)
+        if !m.chariot {
+            track.scatter_rocks();
+        }
         track
+    }
+
+    /// Boulders across the open country, so there are lines to pick between. The same ones for everyone online.
+    fn scatter_rocks(&mut self) {
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64((self.len * 100.0) as u64 + 11);
+        for (a, b) in self.open.clone() {
+            for _ in 0..((b - a) / 6.0) as usize {
+                let s = rng.gen_range(a + 45.0..b - 70.0);
+                let w = self.hw_s(s) - 7.0;
+                if w < 22.0 {
+                    continue;
+                }
+                let (lat, r) = (rng.gen_range(-w..w), rng.gen_range(2.2..6.0f32));
+                let (p, t) = self.point_at(s);
+                let pos = p + normal(t) * lat;
+                // (the way down from the big jump is clear down the middle, and there is always room to get between them)
+                if (self.jumping(s) && lat.abs() < 15.0) || self.rocks.iter().any(|o| o.pos.distance(pos) < o.r + r + 14.0) {
+                    continue;
+                }
+                self.rocks.push(Rock { pos, r, s, lat });
+            }
+        }
+    }
+
+    /// A way past any boulders between here and `s + far`, for someone riding along `lane`.
+    pub fn dodge(&self, s: f32, far: f32, lane: f32, lat: f32) -> f32 {
+        let next = self.rocks.iter().filter(|r| (-3.0..far).contains(&(r.s - s)) && (r.lat - lane).abs() < r.r + 3.0).min_by(|a, b| a.s.total_cmp(&b.s));
+        next.map_or(lane, |r| r.lat + (r.r + 4.0) * if lat > r.lat { 1.0 } else { -1.0 })
+    }
+
+    /// Is this in one of the twisty bits?
+    pub fn twisty(&self, s: f32) -> bool {
+        self.twists.iter().any(|(a, b)| s > *a && s < *b)
     }
 
     /// Find room for shortcuts: a twisty goat trail across the inside of a big detour, and a long fast
@@ -574,7 +740,6 @@ impl Track {
     fn build_branches(&mut self) {
         let n = self.n();
         // widest the dirt gets: shortcuts must clear it everywhere
-        let hw = self.hw.iter().cloned().fold(0.0f32, f32::max);
         let step = 8;
         // (no shortcuts anywhere near the big jump)
         let mut taken: Vec<(f32, f32)> = self.ramp.iter().map(|(r, l)| (r - self.run, r + l + self.flight + LANDING - 60.0)).collect();
@@ -588,22 +753,23 @@ impl Track {
                     continue;
                 }
                 let p = w[1];
-                let mut bd = f32::MAX;
-                for j in (0..track.n()).step_by(2) {
-                    bd = bd.min(track.pts[j].distance_squared(p));
-                }
-                if bd.sqrt() < hw + 16.0 {
+                if (0..track.n()).step_by(2).any(|j| track.pts[j].distance_squared(p) < (track.hw[j].max(15.0) + 16.0).powi(2)) {
                     return false;
                 }
             }
             true
         };
-        let overlaps = |a: f32, b: f32, taken: &[(f32, f32)]| taken.iter().any(|(x, y)| a < *y + 60.0 && b > *x - 60.0);
+        let open = self.open.clone();
+        let wide = move |s: f32| open.iter().any(|(a, b)| s > a - 30.0 && s < b + 30.0);
+        let overlaps = |a: f32, b: f32, taken: &[(f32, f32)]| wide(a) || wide(b) || taken.iter().any(|(x, y)| a < *y + 60.0 && b > *x - 60.0);
         let edge = |track: &Track, i: usize, side: f32, off: f32| track.pts[i] + normal(track.tan[i]) * side * off;
 
         // Shortcuts are a different way round, not a faster one: a horse covers about 0.7 m of trail or
         // planks in the time it does 1 m of main road, so each one is as long as that makes it.
         let fair = |len: f32, arc: f32| (0.64..=0.76).contains(&(len / arc));
+        // (the twisty bits take a good deal longer than their length, so skipping one costs more)
+        let twists = self.twists.clone();
+        let slow = move |a: f32, b: f32| b - a + 0.27 * twists.iter().map(|(x, y)| (b.min(*y) - a.max(*x)).max(0.0)).sum::<f32>();
 
         // ---- goat trail: twisty all the way, for horses that corner
         let mut cands: Vec<(f32, usize, usize, f32)> = vec![];
@@ -616,7 +782,7 @@ impl Track {
                 }
                 let side = (self.pts[j] - self.pts[i]).dot(normal(self.tan[i])).signum();
                 // prefer the ones that need the least padding out
-                cands.push(((arc * 0.7 - chord * 1.12).abs(), i, j, side));
+                cands.push(((slow(self.cum[i], self.cum[j]) * 0.7 - chord * 1.12).abs(), i, j, side));
             }
         }
         cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
@@ -645,7 +811,7 @@ impl Track {
                 poly.push(b0);
                 let pts = smooth_resample(poly, 2.0);
                 let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-                if !fair(len, self.cum[j] - self.cum[i]) || !clear(&pts, self) {
+                if !fair(len, slow(self.cum[i], self.cum[j])) || !clear(&pts, self) {
                     continue;
                 }
                 taken.push((self.cum[i], self.cum[j]));
@@ -670,11 +836,11 @@ impl Track {
             }
         }
         cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
-        'outer: for &(_, i, j) in cands.iter().take(80) {
+        'outer: for &(_, i, j) in cands.iter().take(1500) {
             if overlaps(self.cum[i], self.cum[j], &taken) {
                 continue;
             }
-            let arc = self.cum[j] - self.cum[i];
+            let arc = slow(self.cum[i], self.cum[j]);
             for side in [1.0f32, -1.0] {
                 let a0 = edge(self, i, side, self.hw[i] - 1.0);
                 let a1 = edge(self, i, side, self.hw[i] + 28.0) + self.tan[i] * 45.0;
@@ -682,7 +848,11 @@ impl Track {
                 let b0 = edge(self, j, side, self.hw[j] - 1.0);
                 let mid = (a1 + b1) * 0.5;
                 let out = (normal(self.tan[i]) * side + normal(self.tan[j]) * side).normalize_or_zero();
-                for bulge in [20.0f32, 30.0, 40.0, 60.0, 100.0, 140.0, 190.0] {
+                for bulge in [20.0f32, 40.0, 60.0, 100.0, 140.0, 190.0, 240.0] {
+                    // (a highway bends gently: no doubling back on itself)
+                    if bulge > 0.5 * a1.distance(b1) {
+                        continue;
+                    }
                     let c = mid + out * bulge;
                     let mut poly = vec![a0, a1];
                     for q in 1..40 {
@@ -694,7 +864,7 @@ impl Track {
                     poly.push(b0);
                     let pts = smooth_resample(poly, 2.0);
                     let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-                    if len < arc * 1.02 || len > arc * 1.2 || !clear(&pts, self) {
+                    if len < arc * 0.9 || len > arc * 1.06 || !clear(&pts, self) {
                         continue;
                     }
                     taken.push((self.cum[i], self.cum[j]));
@@ -714,7 +884,7 @@ impl Track {
                     continue;
                 }
                 let side = (self.pts[j] - self.pts[i]).dot(normal(self.tan[i])).signum();
-                cands.push(((arc * 0.7 - chord).abs(), i, j, side));
+                cands.push(((slow(self.cum[i], self.cum[j]) * 0.7 - chord).abs(), i, j, side));
             }
         }
         cands.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
@@ -738,7 +908,7 @@ impl Track {
                 poly.push(b0);
                 let pts = smooth_resample(poly, 2.0);
                 let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-                if !fair(len, self.cum[j] - self.cum[i]) || !clear(&pts, self) {
+                if !fair(len, slow(self.cum[i], self.cum[j])) || !clear(&pts, self) {
                     continue;
                 }
                 taken.push((self.cum[i], self.cum[j]));
@@ -791,11 +961,8 @@ impl Track {
 
     /// Where the row of hurdles goes.
     pub fn hurdle_s(&self) -> f32 {
-        let mut s = self.len * 0.55;
-        while self.jumping(s - 40.0) || self.jumping(s + 40.0) {
-            s += 10.0;
-        }
-        s
+        let ok = |s: &f32| s.clamp(150.0, self.len - 80.0) == *s && [-40.0, 0.0, 40.0].iter().all(|d| !self.jumping(s + d) && !self.twisty(s + d) && self.hw_s(s + d) < 20.0);
+        (0..400).map(|k| (self.len * 0.55 + 10.0 * k as f32) % self.len).find(ok).unwrap_or(self.len * 0.55)
     }
 
     /// Height of the ramp's surface above the track at distance s (0 off the ramp): a ski-jump curve.
@@ -811,9 +978,8 @@ impl Track {
 
     /// How far off the dirt you can go here: all over the grass, except that a tunnel has walls.
     pub fn runoff(&self, s: f32) -> f32 {
-        let Some((a, b)) = self.tunnel else { return RUNOFF };
-        let out = (a - s).max(s - b).max(0.0);
-        1.0 + (RUNOFF - 1.0) * (out / 70.0).min(1.0)
+        let near = |(a, b): &(f32, f32), room: f32| room + (RUNOFF - room) * ((a - s).max(s - b).max(0.0) / 70.0).min(1.0);
+        self.tunnel.iter().map(|t| near(t, 1.0)).chain(self.twists.iter().map(|t| near(t, TWIST_RUNOFF))).fold(RUNOFF, f32::min)
     }
 
     /// Would something solid here be in the way of a train?
@@ -865,9 +1031,10 @@ impl Track {
         let origin = Vec2::splat(-size * 0.5);
         let mut elev = vec![0.0f32; gn * gn];
         let mut dist = vec![f32::MAX; gn * gn];
-        let r = 130.0;
+        let mut near = vec![f32::MAX; gn * gn];
         let n = self.n();
         for i in 0..n {
+            let r = 130.0 + (self.hw[i] - self.half_w).max(0.0);
             let p = self.pts[i];
             let t = self.tan[i];
             let slope = (self.elev[(i + 1) % n] - self.elev[(i + n - 1) % n]) / (self.pts[(i + 1) % n].distance(self.pts[(i + n - 1) % n])).max(0.1);
@@ -877,15 +1044,19 @@ impl Track {
                 for x in (lo.x.max(0.0) as usize)..(hi.x.min(gn as f32 - 1.0) as usize) {
                     let c = origin + Vec2::new(x as f32, y as f32) * cell;
                     // distance as if the track were nominal width, so terrain code can use one half-width
-                    let d = c.distance(p) + (self.half_w - self.hw[i]);
+                    let off = c.distance(p);
+                    let d = off + (self.half_w - self.hw[i]);
                     let k = y * gn + x;
-                    if d < dist[k] {
-                        dist[k] = d;
+                    dist[k] = dist[k].min(d);
+                    // (the height comes from the nearest bit of road, however wide the rest of it is)
+                    if off < near[k] {
+                        near[k] = off;
                         elev[k] = self.elev[i] + slope * (c - p).dot(t);
                     }
                 }
             }
         }
+        let r = 130.0;
         // (the sky road floats: it doesn't shape the ground)
         for b in self.branches.iter().filter(|b| b.kind != Shortcut::SkyRoad) {
             for i in 0..b.n() {
@@ -955,6 +1126,35 @@ impl Track {
         for k in 0..n as u32 {
             let (l0, r0, l1, r1) = (2 * k, 2 * k + 1, 2 * k + 2, 2 * k + 3);
             idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
+        }
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, nor)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
+            .with_inserted_indices(Indices::U32(idx))
+    }
+
+    /// The road itself. Where it opens up, the same dirt carries on across all of it.
+    fn surface(&self, stretch: bool) -> Mesh {
+        const COLS: usize = 22;
+        let n = self.n();
+        let (mut pos, mut nor, mut uv, mut idx) = (vec![], vec![], vec![], vec![]);
+        for k in 0..=n {
+            let i = k % n;
+            let s = if k == n { self.len } else { self.cum[i] };
+            for c in 0..=COLS {
+                let lat = self.hw[i] * (2.0 * c as f32 / COLS as f32 - 1.0);
+                pos.push(v3(self.pts[i] + normal(self.tan[i]) * lat, self.elev[i]).to_array());
+                nor.push([0.0, 1.0, 0.0]);
+                uv.push([0.5 + 0.5 * lat / if stretch { self.hw[i] } else { self.hw[i].min(15.0) }, s / 8.0]);
+            }
+        }
+        let w = COLS as u32 + 1;
+        for k in 0..n as u32 {
+            for c in 0..COLS as u32 {
+                let (l0, r0, l1, r1) = (k * w + c, k * w + c + 1, (k + 1) * w + c, (k + 1) * w + c + 1);
+                idx.extend_from_slice(&[l0, r0, l1, r0, r1, l1]);
+            }
         }
         Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
             .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, pos)
@@ -1141,7 +1341,7 @@ pub fn spawn_track(
     });
     let (dirt_tex, dirt_nrm) = dirt_maps(images);
     let edges: &[f32] = if map.arena { &[] } else { &[-1.0, 1.0] };
-    let mut dirt_mesh = if map.arena { arena_disc() } else { track.ribbon_w(|w| (-w, w), 0.0) };
+    let mut dirt_mesh = if map.arena { arena_disc() } else { track.surface(map.cloud) };
     let _ = dirt_mesh.generate_tangents();
     // Large-scale light/dark patches (world-space, non-repeating) so the 8 m texture tile doesn't
     // read as a pattern at speed: damp and dry dirt, worn patches.
@@ -1263,7 +1463,7 @@ pub fn spawn_track(
                 let (p2, _) = track.point_at(s + 20.0);
                 let inside = (p2 - p).dot(normal(t)).signum();
                 let side = -inside;
-                let q = p + normal(t) * side * (track.hw_s(s) + 5.0);
+                let q = p + normal(t) * side * (track.hw_s(s) + if track.twisty(s) { TWIST_RUNOFF + 2.5 } else { 8.0 });
                 if track.branch_mouth(s, side).is_none() {
                     let gy = ground(q);
                     // face the riders coming in; one root so the whole sign can be knocked flat
@@ -1377,6 +1577,51 @@ pub fn spawn_track(
     let canopies: Vec<Handle<Mesh>> = (0..6).map(|s| meshes.add(canopy_mesh(s))).collect();
     let pines: Vec<Handle<Mesh>> = (0..4).map(|s| meshes.add(pine_mesh(s))).collect();
     let rocks: Vec<Handle<Mesh>> = (0..5).map(|s| meshes.add(rock_mesh(300 + s))).collect();
+    // The twisty bits run through thick woods, right up to the road: it all goes past very close.
+    for (a, b) in track.twists.iter().filter(|_| !map.cloud) {
+        let mut s = *a;
+        while s < *b {
+            let (p, t) = track.point_at(s);
+            for side in [-1.0f32, 1.0] {
+                let q = p + normal(t) * side * (track.hw_s(s) + TWIST_RUNOFF + rng.gen_range(3.0..11.0));
+                let room = track.hw_s(s) + TWIST_RUNOFF + 2.5;
+                if track.pts.iter().any(|o| o.distance_squared(q) < room * room) || track.on_rails(q, 4.0) || track.branches.iter().any(|b| b.pts.iter().step_by(2).any(|o| o.distance(q) < b.half_w + 7.0)) {
+                    continue;
+                }
+                let k = rng.gen_range(0.9..1.7);
+                commands
+                    .spawn((Transform::from_translation(v3(q, ground(q) - 0.2)).with_scale(Vec3::new(k, k * rng.gen_range(1.0..1.4), k)), Visibility::default(), DespawnOnExit(GameState::Race)))
+                    .with_children(|c| {
+                        c.spawn((Mesh3d(trunk.clone()), MeshMaterial3d(trunk_m.clone()), Transform::from_xyz(0.0, 1.5, 0.0)));
+                        c.spawn((Mesh3d(pines[rand::thread_rng().gen_range(0..pines.len())].clone()), MeshMaterial3d(greens[rand::thread_rng().gen_range(0..greens.len())].clone()), Transform::default()));
+                    });
+            }
+            s += 5.5;
+        }
+    }
+    let boulder = flat(mats, if map.cloud { Color::WHITE } else { map.dirt.mix(&Color::srgb(0.5, 0.47, 0.45), 0.55) });
+    for (k, r) in track.rocks.iter().enumerate() {
+        // (a couple of metres of it under the ground)
+        commands.spawn((
+            Mesh3d(rocks[k % rocks.len()].clone()),
+            MeshMaterial3d(boulder.clone()),
+            Transform::from_translation(v3(r.pos, ground(r.pos) + r.r * 0.35)).with_rotation(Quat::from_rotation_y(k as f32 * 1.9)).with_scale(Vec3::new(2.1, 1.7 + 0.5 * (k % 3) as f32, 2.1) * r.r),
+            DespawnOnExit(GameState::Race),
+        ));
+    }
+    // Something enormous died out there. You can ride through its ribs.
+    if let Some((a, b)) = track.open.iter().filter(|_| !map.cloud).max_by(|x, y| (track.jumping(x.0) as u8, x.1 - x.0).partial_cmp(&(track.jumping(y.0) as u8, y.1 - y.0)).unwrap().reverse()) {
+        let bone = flat(mats, Color::srgb(0.93, 0.9, 0.8));
+        let s0 = if track.jumping(*a) { b - 150.0 } else { (a + b) * 0.5 - 35.0 };
+        for k in 0..8 {
+            let (p, t) = track.point_at(s0 + 9.0 * k as f32);
+            let r = 15.0 - 0.28 * (k as f32 - 3.0).powi(2);
+            let y = ground(p) + 1.0;
+            let turn = Quat::from_rotation_y(heading_of(t));
+            commands.spawn((Mesh3d(meshes.add(Torus::new(r - 0.8, r + 0.8))), MeshMaterial3d(bone.clone()), Transform::from_translation(v3(p, y)).with_rotation(turn * Quat::from_rotation_x(1.32)), DespawnOnExit(GameState::Race)));
+            commands.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(bone.clone()), Transform::from_translation(v3(p, y + r)).with_rotation(turn).with_scale(Vec3::new(3.2, 3.4, 7.5)), DespawnOnExit(GameState::Race)));
+        }
+    }
     let mut placed = 0;
     let mut tries = 0;
     // (no trees, rocks or cows up in the clouds)

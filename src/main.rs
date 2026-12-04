@@ -89,8 +89,18 @@ impl FromWorld for SkyMat {
 fn main() {
     // HORSE_TRACKCHECK: generate every track, print overlap / climb stats, and quit.
     if std::env::var("HORSE_TRACKCHECK").is_ok() {
-        for i in 0..5 {
+        for i in 0..6 {
             let t = track::Track::generate(&data::map_for(i));
+            // (HORSE_TRACKCHECK=<folder>: the layouts, to draw)
+            let dir = std::env::var("HORSE_TRACKCHECK").unwrap_or_default();
+            if dir.len() > 2 {
+                let rows = (0..t.n()).map(|k| format!("{},{},{},{}", t.pts[k].x, t.pts[k].y, t.hw[k], t.cum[k])).collect::<Vec<_>>().join("\n");
+                let more = t.branches.iter().map(|b| b.pts.iter().map(|p| format!("B,{},{},{}", p.x, p.y, b.half_w)).collect::<Vec<_>>().join("\n")).collect::<Vec<_>>().join("\n");
+                let c = t.crossings.iter().map(|c| format!("C,{},{},8", c.pos.x, c.pos.y)).collect::<Vec<_>>().join("\n");
+                let u = t.tunnel.iter().flat_map(|&(a, b)| { let t = &t; (0..20).map(move |k| t.point_at(a + (b - a) * k as f32 / 20.0).0) }).map(|p| format!("T,{},{},7", p.x, p.y)).collect::<Vec<_>>().join("\n");
+                let r = t.rocks.iter().map(|r| format!("R,{},{},{}", r.pos.x, r.pos.y, r.r)).collect::<Vec<_>>().join("\n");
+                let _ = std::fs::write(format!("{dir}/{i}.csv"), [rows, more, c, u, r].join("\n"));
+            }
             println!("[horse]   branches: {}", t.branches.len());
         }
         return;

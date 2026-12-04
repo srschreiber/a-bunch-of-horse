@@ -1025,7 +1025,9 @@ fn minimap(
             for i in (0..n).step_by(step) {
                 let p = if arena { Vec2::from_angle(i as f32 / n as f32 * std::f32::consts::TAU) * crate::track::ARENA_R } else { track.pts[i] };
                 let q = to_px(p, &mm);
-                c.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(q.x - 2.5), top: Val::Px(q.y - 2.5), width: Val::Px(5.0), height: Val::Px(5.0), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() }, BackgroundColor(Color::srgba(1.0, 0.93, 0.8, 0.8))));
+                // (open country shows as wide as it is)
+                let r = if arena { 2.5 } else { (track.hw[i] * mm.scale).max(2.5) };
+                c.spawn((Node { position_type: PositionType::Absolute, left: Val::Px(q.x - r), top: Val::Px(q.y - r), width: Val::Px(2.0 * r), height: Val::Px(2.0 * r), border_radius: BorderRadius::all(Val::Percent(50.0)), ..default() }, BackgroundColor(Color::srgb(0.9, 0.83, 0.7))));
             }
             let q = to_px(track.pts[0], &mm);
             if !arena {

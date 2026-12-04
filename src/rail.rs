@@ -68,7 +68,7 @@ impl Crossing {
 pub fn place(track: &mut Track) {
     let gap = |a: f32, b: f32| ((a - b + track.len * 1.5).rem_euclid(track.len) - track.len * 0.5).abs();
     let off_limits = |s: f32, room: f32| {
-        s < 220.0 || s > track.len - 160.0 || gap(s, track.hurdle_s()) < room + 30.0 || track.ramp.is_some_and(|(r, l)| s > r - track.run - room - 60.0 && s < r + l + track.flight + 170.0 + room)
+        s < 170.0 || s > track.len - 130.0 || track.open.iter().chain(&track.twists).any(|(a, b)| s > a - room && s < b + room) || gap(s, track.hurdle_s()) < room + 30.0 || track.ramp.is_some_and(|(r, l)| s > r - track.run - room - 60.0 && s < r + l + track.flight + 170.0 + room)
     };
     let clear = |q: Vec2, room: f32| !track.branches.iter().any(|b| b.pts.iter().step_by(2).any(|p| p.distance(q) < b.half_w + room));
     let bend = |s: f32, r: f32| track.point_at(s - r).1.angle_to(track.point_at(s + r).1).abs();

@@ -1255,6 +1255,18 @@ fn spawn_pickups(commands: &mut Commands, ma: &ModelAssets, mats: &mut Assets<St
             }
             // (the run-up to the big jump is one long booster already)
             _ if track.ramp.is_some_and(|(r, l)| s > r - track.run && s < r + l) => {}
+            // open country: boosters down one side, carrots down the other, horseshoes spread across the middle
+            _ if track.hw_s(s) > 32.0 => {
+                let w = track.hw_s(s) * if track.open.iter().position(|(a, b)| s > *a && s < *b).unwrap_or(0) % 2 == 0 { 0.62 } else { -0.62 };
+                match k % 3 {
+                    0 => items.extend([(PickupKind::BoostPad, w), (PickupKind::Carrot, -w)]),
+                    1 => items.extend([-0.36, -0.12, 0.12, 0.36].map(|l| (PickupKind::ItemBox, l * w))),
+                    _ => items.push((PickupKind::BoostPad, w * 0.85)),
+                }
+                for (_, l) in &mut items {
+                    *l = track.dodge(s - 4.0, 8.0, *l, *l);
+                }
+            }
             // (one booster every so often, over at one side: you have to go and get it)
             0 => items.push((PickupKind::BoostPad, (track.hw_s(s) - 4.0) * if rng.gen_bool(0.5) { 1.0 } else { -1.0 })),
             3 | 4 => {}
@@ -1373,7 +1385,7 @@ fn spawn_cows(commands: &mut Commands, track: &Track) {
     while index < 2 && tries < 200 {
         tries += 1;
         let s = rng.gen_range(0.1..0.95) * track.len;
-        if track.jumping(s) || hurdle_s.iter().chain(placed.iter()).any(|h| (h - s).abs() < 45.0) {
+        if track.jumping(s) || track.twisty(s) || hurdle_s.iter().chain(placed.iter()).any(|h| (h - s).abs() < 45.0) {
             continue;
         }
         placed.push(s);
@@ -2003,7 +2015,8 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
         }
         let h = &mut *h;
         // the dirt's half-width here (it varies along the lap)
-        let hw = track.hw[h.idx];
+        // (and where it narrows again up ahead: get back over in good time)
+        let hw = track.hw[h.idx].min(track.hw_s(track.cum[h.idx] + 30.0 + h.speed.abs()));
         // (rivals ride sharper when a human is out front: see press)
         let sk = (h.stats.ai_skill + 0.25 * press).clamp(0.0, 1.0);
         let b = &mut h.brain;
@@ -2013,6 +2026,11 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             let spread = 0.55 + 0.6 * (1.0 - sk);
             b.lane_target = rng.gen_range(-hw * spread..hw * spread);
             b.timer = rng.gen_range(1.5..4.0);
+            // open country: pick a line and stick to it
+            if hw > 22.0 {
+                b.lane_target = rng.gen_range(-0.7..0.7) * if rng.gen_bool(0.5) { hw } else { 18.0 };
+                b.timer += 3.0;
+            }
             // sharp riders sometimes look for a tow: line up behind a rival a few lengths ahead
             // (not always: right behind a rival is where its haybales and mule kicks land)
             if rng.gen::<f32>() < 0.4 * sk {
@@ -2106,6 +2124,9 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                 let k = (0.75 * sk) * ((bend.abs() - 0.08) * 4.0).min(1.0);
                 lane_now += (inside - lane_now) * k;
             }
+        }
+        if on_br.is_none() && b.take.is_none() {
+            lane_now = track.dodge(s_main, 20.0 + h.speed.abs(), lane_now, lat);
         }
         let target = p + normal(t) * lane_now;
         let desired = heading_of(target - h.pos);
@@ -2976,6 +2997,36 @@ fn horse_physics(
             }
         }
         let _ = &tan_here;
+        // ---- boulders: you go round them, one way or another
+        if h.on.is_none() && h.lep_t <= 0.0 && h.fall_t <= 0.0 {
+            for rock in &track.rocks {
+                let d = h.pos - rock.pos;
+                let reach = rock.r * 0.95 + 0.8 * st.scale;
+                if d.length_squared() > reach * reach || h.air() > rock.r * 1.3 {
+                    continue;
+                }
+                let out = d.normalize_or(nn);
+                h.pos = rock.pos + out * reach;
+                let into = -fwd(h.move_h).dot(out) * h.speed.signum();
+                if into > 0.0 {
+                    let side = normal(out);
+                    let along = side * if fwd(h.move_h).dot(side) >= 0.0 { 1.0 } else { -1.0 };
+                    let th = heading_of(along + out * 0.2);
+                    h.heading = th;
+                    h.move_h = th;
+                    h.drifting = false;
+                    if into > 0.35 && h.speed > 12.0 {
+                        h.speed *= 1.0 - 0.7 * into;
+                        sfx.0.push((Sfx::Thud, h.pos));
+                        debris_burst(&mut commands, &fx, &ma, gv3(h.pos, 0.8), 8, 6.0);
+                        if h.human {
+                            shake.add(h.slot, 1.0 * into);
+                            callout.say_to(h.slot, pick(&["the rock won", "ROCK: 1. HORSE: 0.", "that rock has been there for 10,000 years"]), RED, 1.0);
+                        }
+                    }
+                }
+            }
+        }
         // ---- big-air ramp: boosters all the way up, then off the lip and a long, long way through the air
         if let (None, Some((s0, rlen))) = (h.on, track.ramp) {
             let s_here = track.cum[ni] + along;
@@ -4477,7 +4528,7 @@ fn camera_follow(
     let boosting = h.pad_t > 0.0 || h.gold_t > 0.0 || h.flying() || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on;
     let dist = if race.chariot { 11.5 } else { 8.5 } + sp * 0.02 + bf * 3.0 + if boosting { 0.8 } else { 0.0 };
     // High enough to see hurdles and cows coming; dips a little at speed for the rush.
-    let height = if race.chariot { 6.3 } else { 5.4 } + bf * 1.5 - fast * 0.8 + look.1 * 6.0;
+    let height = if race.chariot { 6.3 } else { 5.1 } + bf * 1.5 - fast * 1.5 + look.1 * 6.0;
     let t = time.elapsed_secs();
     let side3 = Vec3::new(f3.z, 0.0, -f3.x);
     let drunk = h.drunk_t.min(1.0);
@@ -4512,7 +4563,7 @@ fn camera_follow(
     tr.rotate_local_z(steady.1 + drunk * 0.13 * (t * 1.9).sin());
     if let Projection::Perspective(p) = &mut *proj {
         let kick = if boosting { 10.0 } else { 0.0 };
-        let fov = (68.0 + (sp - 25.0).max(0.0) * 0.3 + kick).min(104.0).to_radians();
+        let fov = (67.0 + (sp - 25.0).max(0.0) * 0.4 + kick).min(108.0).to_radians();
         let rate = if fov > p.fov { 7.0 } else { 3.0 };
         p.fov += (fov - p.fov) * (rate * dt).min(1.0);
     }

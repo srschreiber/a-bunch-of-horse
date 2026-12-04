@@ -333,6 +333,7 @@ fn sign_hits(
     mut sfx: ResMut<crate::audio::SfxQueue>,
     mut commands: Commands,
     fx: Option<Res<PropFx>>,
+    mut hurt: Local<std::collections::HashMap<Entity, f32>>,
 ) {
     let dt = time.delta_secs();
     let mut rng = rand::thread_rng();
@@ -347,12 +348,17 @@ fn sign_hits(
             continue;
         }
         let p = tr.translation.xz();
-        for (_, mut h) in &mut horses {
+        for (e, mut h) in &mut horses {
             let reach = s.r + 0.8 * h.stats.scale;
             if h.fall_t > 0.0 || h.air() > 1.6 || h.pos.distance(p) > reach {
                 continue;
             }
             s.down = true;
+            // (one sign is enough: the next few just fall over)
+            let now = time.elapsed_secs();
+            if now - hurt.insert(e, now).unwrap_or(-9.0) < 4.0 {
+                break;
+            }
             let crash = h.speed.abs() > 8.0;
             // shoved into it? the crash (and its points) belong to whoever shoved
             let pusher = h.bumped_by.filter(|_| h.bumped_t > 0.0);
