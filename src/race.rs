@@ -4526,9 +4526,9 @@ fn camera_follow(
     // At speed the camera drops low and hangs back: the ground rushes by.
     let fast = ((sp - 35.0) / 55.0).clamp(0.0, 1.0);
     let boosting = h.pad_t > 0.0 || h.gold_t > 0.0 || h.flying() || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on;
-    let dist = if race.chariot { 11.5 } else { 8.5 } + sp * 0.02 + bf * 3.0 + if boosting { 0.8 } else { 0.0 };
-    // High enough to see hurdles and cows coming; dips a little at speed for the rush.
-    let height = if race.chariot { 6.3 } else { 5.1 } + bf * 1.5 - fast * 1.5 + look.1 * 6.0;
+    let dist = if race.chariot { 11.5 } else { 8.5 } + sp * 0.02 + bf * 4.5 + if boosting { 0.8 } else { 0.0 };
+    // High enough to see the road over the rider's hat, whatever they're riding.
+    let height = if race.chariot { 6.3 } else { 6.2 } + bf * 5.2 - fast * 0.3 + look.1 * 6.0;
     let t = time.elapsed_secs();
     let side3 = Vec3::new(f3.z, 0.0, -f3.x);
     let drunk = h.drunk_t.min(1.0);
