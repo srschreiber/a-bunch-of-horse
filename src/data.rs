@@ -33,9 +33,11 @@ pub enum Breed {
     Bull,
     /// "Real Horse": a man in a horse costume, on all fours.
     Costume,
+    /// No legs. Rides two skateboards.
+    Skater,
 }
 
-pub const BREEDS: [Breed; 17] = [
+pub const BREEDS: [Breed; 18] = [
     Breed::Thoroughbred,
     Breed::Mustang,
     Breed::Clydesdale,
@@ -53,6 +55,7 @@ pub const BREEDS: [Breed; 17] = [
     Breed::Greaser,
     Breed::Bull,
     Breed::Costume,
+    Breed::Skater,
 ];
 
 pub struct BreedInfo {
@@ -272,6 +275,16 @@ impl Breed {
                 stripes,
                 antlers,
             },
+            Breed::Skater => BreedInfo {
+                name: "Skateboard Horse",
+                blurb: "No legs. Two skateboards. Has never once fallen off.",
+                top_speed: 29.5, accel: 9.5, handling: 2.9, health: 85.0, gut: 1.0, scale: 1.0,
+                coat: Color::srgb(0.62, 0.42, 0.24),
+                mane: Color::srgb(0.2, 0.12, 0.06),
+                big_ears: false,
+                stripes,
+                antlers,
+            },
             Breed::Costume => BreedInfo {
                 name: "Real Horse",
                 blurb: "Please do not check.",
@@ -485,7 +498,10 @@ pub struct RiderLook {
     pub coat: u8,
 }
 
-pub const BODIES: [&str; 2] = ["Cowboy", "Cowgirl"];
+pub const BODIES: [&str; 4] = ["Cowboy", "Cowgirl", "Hot dog suit", "Hobbit"];
+/// The bodies that are a whole outfit of their own.
+pub const BODY_HOTDOG: u8 = 2;
+pub const BODY_HOBBIT: u8 = 3;
 
 impl Default for RiderLook {
     fn default() -> Self {
@@ -567,6 +583,10 @@ impl RiderLook {
         if rng.gen_bool(0.65) {
             l.back = 0;
         }
+        // the outfits are rare (and the hobbit is somebody in particular)
+        if l.body >= BODY_HOTDOG {
+            l.body = if rng.gen_bool(0.06) { BODY_HOTDOG } else { rng.gen_range(0..2) };
+        }
         // cowgirls mostly skip the handlebar moustache
         if l.body == 1 && rng.gen_bool(0.85) {
             l.stache = 0;
@@ -587,6 +607,14 @@ impl RiderLook {
     }
     pub fn hat_c(&self) -> Color {
         rgb(HAT_COLORS[self.hat_color as usize % HAT_COLORS.len()])
+    }
+    /// What the outfits need underneath: no hat on a hot dog, curls and bare feet on a hobbit.
+    pub fn dressed(&self) -> Self {
+        match self.body {
+            BODY_HOTDOG => RiderLook { hat: 5, back: 0, head: 0, ..*self },
+            BODY_HOBBIT => RiderLook { hat: 5, back: 0, head: 0, face: 0, stache: 0, bandana: 0, shirt: 6, pants: 8, ..*self },
+            _ => *self,
+        }
     }
     pub fn head_size(&self) -> f32 {
         [1.0, 1.35, 1.9, 0.65][self.head as usize % HEADS.len()]
@@ -1157,7 +1185,7 @@ pub const RIVAL_NAMES: [&str; 20] = [
 
 /// What each rival says back when you shout: (name, phrase, pitch %, rate %, woman's voice).
 /// Recorded by tools/make_rivals.ps1 into assets/voice/rivals/<index>.wav.
-pub const RIVAL_PHRASES: [(&str, &str, i32, i32, bool); 22] = [
+pub const RIVAL_PHRASES: [(&str, &str, i32, i32, bool); 23] = [
     ("Political Pete", "I will be looking into that.", -10, -10, false),
     ("Abraham Lincoln", "Four score and seven horses ago.", -35, -25, false),
     ("Dale Earnhoof", "Left.", -20, 10, false),
@@ -1180,6 +1208,7 @@ pub const RIVAL_PHRASES: [(&str, &str, i32, i32, bool); 22] = [
     ("Hoof Hearted", "Say it slowly.", 0, -20, false),
     ("Spaghetti Legs", "The legs are fine.", 50, 35, false),
     ("Mr. Clip-Clop", "Clip. Clop.", -25, 0, false),
+    ("Hobbit on a Pony", "Have you had second breakfast?", 45, 15, false),
 ];
 
 /// The commentator's title screen speech, looped. Recorded into assets/voice/intro/<index>.wav

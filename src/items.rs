@@ -37,6 +37,11 @@ impl Plugin for ItemsPlugin {
 #[derive(Resource, Default)]
 pub struct ItemUses(pub Vec<(Entity, Item)>);
 
+/// Horse flies: how long the cloud hangs about, how big it is, and how long the flies stay on you.
+const FLY_CLOUD_LIFE: f32 = 15.0;
+const FLY_CLOUD_R: f32 = 6.5;
+const FLY_TIME: f32 = 4.0;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum FxKind {
     Rope,
@@ -48,6 +53,8 @@ pub enum FxKind {
     Ram,
     Crackers,
     Cushion,
+    /// A cloud of horse flies hanging over the road.
+    Flies,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug)]
@@ -237,7 +244,7 @@ pub fn roll_item(place: usize, rng: &mut impl Rng) -> Item {
     if std::env::var("HORSE_ITEM_CYCLE").is_ok() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static N: AtomicUsize = AtomicUsize::new(0);
-        const ALL: [Item; 13] = [Item::Ufo, Item::Pegasus, Item::Firecracker, Item::Ram, Item::MuleCurse, Item::Stampede, Item::Tornado, Item::Lasso, Item::Pigeon, Item::GhostPepper(3), Item::Haybale, Item::Moonshine, Item::WhoopieCushion];
+        const ALL: [Item; 14] = [Item::Ufo, Item::Pegasus, Item::Firecracker, Item::Ram, Item::MuleCurse, Item::Stampede, Item::Tornado, Item::Lasso, Item::Pigeon, Item::GhostPepper(3), Item::Haybale, Item::Moonshine, Item::WhoopieCushion, Item::FlySwarm];
         // (HORSE_ITEM_CYCLE=c2: always that one)
         let only = std::env::var("HORSE_ITEM_CYCLE").ok().and_then(|s| s.strip_prefix('c')?.parse::<usize>().ok());
         return ALL[only.unwrap_or_else(|| N.fetch_add(1, Ordering::Relaxed)) % ALL.len()];
@@ -329,6 +336,20 @@ pub fn pre_physics(time: Res<Time>, mut q: Query<&mut Horse>) {
             h.ctl.drift = false;
             h.ctl.nitrous = false;
             continue;
+        }
+        // transformed: it drives itself (see horse_physics), flat out, and you can't shoot, carrot or spur
+        if h.plowing() {
+            h.ctl.throttle = 1.0;
+            h.ctl.shoot = false;
+            h.ctl.nitrous = false;
+            h.ctl.spur = false;
+            h.ctl.drift = false;
+        }
+        // horse flies: the horse flinches about (not much: still yours to steer)
+        if h.flies_t > 0.0 {
+            let ph = h.roster_idx as f32 * 2.3;
+            let twitch = (t * 4.1 + ph).sin() * 0.16 + (t * 9.7 + ph).sin() * 0.08;
+            h.ctl.steer = (h.ctl.steer * 0.85 + twitch).clamp(-1.0, 1.0);
         }
         if h.spin_t > 0.0 {
             h.ctl.steer = 0.0;
@@ -538,6 +559,18 @@ pub fn apply_item_uses(
                     if th.human {
                         callout.say_to(th.slot, "A DYNAMITE PIGEON IS COMING FOR YOU. BOOST WHEN IT DIVES!", RED, 2.5);
                     }
+                }
+            }
+            Item::FlySwarm => {
+                // a cloud of horse flies, left hanging over the road behind you
+                let mut ent = ItemEnt::new(race.alloc_id(), FxKind::Flies, gv3(me.pos - f * 6.0, 0.0), heading);
+                ent.owner = Some(e);
+                ent.life = FLY_CLOUD_LIFE;
+                spawn_visual(&mut commands, &ma, &im, ent);
+                if human {
+                    callout.say_to(slot, "HORSE FLIES: released behind you", Color::srgb(0.5, 1.0, 0.3), 1.2);
+                } else {
+                    feed.push(format!("{my_name} let the horse flies out"));
                 }
             }
             Item::WhoopieCushion => {
@@ -822,6 +855,23 @@ pub fn item_sim(
                     sfx.0.push((Sfx::Boom, p2));
                 }
             }
+            FxKind::Flies => {
+                // ride into it and they come with you: flies on your screen, and the horse twitchy for a bit
+                let p2 = Vec2::new(it.pos.x, it.pos.z);
+                for (he, mut h) in &mut horses {
+                    if Some(he) == it.owner && it.age < 3.0 || h.safe() || h.fall_t > 0.0 || h.air() > 3.0 || h.pos.distance(p2) > FLY_CLOUD_R {
+                        continue;
+                    }
+                    h.flies_t = h.flies_t.max(FLY_TIME);
+                    if !it.hit.contains(&he) {
+                        it.hit.push(he);
+                        if h.human {
+                            shake.add(h.slot, 0.3);
+                            callout.say_to(h.slot, ["BZZZZZZZ", "HORSE FLIES. on the horse. and you.", "the flies have chosen you"][rng.gen_range(0..3)], Color::srgb(0.2, 0.2, 0.2), 1.4);
+                        }
+                    }
+                }
+            }
             FxKind::Cushion => {
                 let p2 = Vec2::new(it.pos.x, it.pos.z);
                 for (he, mut h) in &mut horses {
@@ -1078,6 +1128,13 @@ pub fn spawn_visual(commands: &mut Commands, ma: &ModelAssets, im: &ItemMats, en
                 }
             });
         }
+        FxKind::Flies => {
+            ec.with_children(|c| {
+                for k in 0..60 {
+                    c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(im.cow_black.clone()), Transform::from_scale(Vec3::splat(0.16)), bevy::light::NotShadowCaster, ItemPart { k: 6, i: k }));
+                }
+            });
+        }
         FxKind::Cushion => {
             ec.with_children(|c| {
                 c.spawn((Mesh3d(ma.sphere.clone()), MeshMaterial3d(im.cow_pink.clone()), Transform::from_xyz(0.0, 0.45, 0.0).with_scale(Vec3::new(4.2, 1.1, 4.2))));
@@ -1302,6 +1359,16 @@ pub fn item_visuals(
             }
             5 => {
                 tr.scale = Vec3::splat(0.1 + 0.06 * (t * 30.0).sin().abs());
+            }
+            6 => {
+                // flies: each on its own buzzing loop round the cloud, thinning out at the end
+                let i = pt.i as f32;
+                let (a, b) = (i * 2.399, i * 0.731);
+                let r = FLY_CLOUD_R * (0.25 + 0.75 * (b.sin() * 0.5 + 0.5));
+                let sp = 1.5 + (i * 0.37).fract() * 2.5;
+                tr.translation = Vec3::new((t * sp + a).cos() * r, 1.0 + 1.6 * (b.cos() * 0.5 + 0.5) + 0.4 * (t * 7.0 + a).sin(), (t * sp * 1.3 + a).sin() * r);
+                let left = (it.life / 2.0).clamp(0.0, 1.0);
+                tr.scale = Vec3::splat(if (i / 60.0) < left { 0.16 } else { 0.0 });
             }
             _ => {}
         }

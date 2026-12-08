@@ -191,6 +191,57 @@ impl Branch {
 }
 
 /// Resample a polyline at ~step m after a couple of rounds of corner-cutting smoothing.
+/// A shortcut's rough outline (road edge, out, ..., back in, road edge) made smooth: it leaves and rejoins
+/// running alongside the road (an S-bend out, not a kink), and the corners where it sets off across
+/// country are rounded off.
+fn soften(poly: Vec<Vec2>, t_in: Vec2, t_out: Vec2, step: f32) -> Vec<Vec2> {
+    let n = poly.len();
+    if n < 4 {
+        return poly;
+    }
+    let (a0, b0) = (poly[0], poly[n - 1]);
+    // a smooth curve (cubic B-spline) through the outline: through the road edge at each end, running along
+    // the road there, and everywhere else as gentle as the outline's spacing allows
+    let body = smooth_resample(poly[1..n - 1].to_vec(), step);
+    let mut c = vec![a0 - t_in * 40.0, a0 - t_in * 20.0, a0, a0 + t_in * 20.0];
+    c.extend(body.iter().filter(|p| p.distance(a0) > 45.0 && p.distance(b0) > 45.0));
+    c.extend([b0 - t_out * 20.0, b0, b0 + t_out * 20.0, b0 + t_out * 40.0]);
+    let (start, end) = (2, c.len() - 3);
+    let mut v = vec![];
+    for k in start..end {
+        let (p0, p1, p2, p3) = (c[k - 1], c[k], c[k + 1], c[k + 2]);
+        for q in 0..10 {
+            let u = q as f32 / 10.0;
+            let (u2, u3) = (u * u, u * u * u);
+            v.push((p0 * (1.0 - u).powi(3) + p1 * (3.0 * u3 - 6.0 * u2 + 4.0) + p2 * (-3.0 * u3 + 3.0 * u2 + 3.0 * u + 1.0) + p3 * u3) / 6.0);
+        }
+    }
+    v.push(b0);
+    v
+}
+
+/// Radius of the tightest bend along a path (measured across about 12 m, so it's the bend you ride, not noise).
+pub fn tightest_path(pts: &[Vec2]) -> f32 {
+    let mut r = f32::MAX;
+    let mut acc = vec![0.0];
+    for w in pts.windows(2) {
+        acc.push(acc.last().unwrap() + w[0].distance(w[1]));
+    }
+    let at = |s: f32| pts[acc.partition_point(|&c| c < s).min(pts.len() - 1)];
+    let len = *acc.last().unwrap();
+    let mut s = 6.0;
+    while s < len - 6.0 {
+        let (a, b, c) = (at(s - 6.0), at(s), at(s + 6.0));
+        let (ab, bc, ca) = (a.distance(b), b.distance(c), c.distance(a));
+        let area2 = ((b - a).perp_dot(c - a)).abs();
+        if area2 > 1e-4 {
+            r = r.min(ab * bc * ca / (2.0 * area2));
+        }
+        s += 2.0;
+    }
+    r
+}
+
 fn smooth_resample(mut v: Vec<Vec2>, step: f32) -> Vec<Vec2> {
     for _ in 0..3 {
         let mut o = vec![v[0]];
@@ -646,7 +697,7 @@ impl Track {
                 }
             }
             let climb = elev.iter().cloned().fold(0.0f32, f32::max) - elev.iter().cloned().fold(f32::MAX, f32::min);
-            println!("[horse] trackcheck {}: len={:.0}m min_gap={:.1}m (at {:?} / {:?}) climb={:.1}m", m.name, acc, worst.0, pts[worst.1], pts[worst.2], climb);
+            println!("[horse] trackcheck {}: len={:.0}m min_gap={:.1}m (at {:?} / {:?}) climb={:.1}m tightest={:.0}m", m.name, acc, worst.0, pts[worst.1], pts[worst.2], climb, tightest(&pts));
         }
         // Width: swells and pinches along the lap, opens up through sharp bends, wide on the start straight.
         let mut hw: Vec<f32> = (0..n)
@@ -821,8 +872,8 @@ impl Track {
             }
             let a0 = edge(self, i, side, self.hw[i] - 1.0);
             // peel off at a shallow angle (no handbrake turn to get in), rejoin the same way
-            let a1 = edge(self, i, side, self.hw[i] + 22.0) + self.tan[i] * 40.0;
-            let b1 = edge(self, j, side, self.hw[j] + 22.0) - self.tan[j] * 40.0;
+            let a1 = edge(self, i, side, self.hw[i] + 22.0) + self.tan[i] * 60.0;
+            let b1 = edge(self, j, side, self.hw[j] + 22.0) - self.tan[j] * 60.0;
             let b0 = edge(self, j, side, self.hw[j] - 1.0);
             let dir = (b1 - a1).normalize();
             let perp = Vec2::new(-dir.y, dir.x);
@@ -838,7 +889,10 @@ impl Track {
                 }
                 poly.push(b1);
                 poly.push(b0);
-                let pts = smooth_resample(poly, 2.0);
+                let pts = smooth_resample(soften(poly, self.tan[i], self.tan[j], 14.0), 2.0);
+                if tightest_path(&pts) < 17.0 {
+                    continue;
+                }
                 let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
                 if !fair(len, slow(self.cum[i], self.cum[j])) || !clear(&pts, self) {
                     continue;
@@ -872,8 +926,8 @@ impl Track {
             let arc = slow(self.cum[i], self.cum[j]);
             for side in [1.0f32, -1.0] {
                 let a0 = edge(self, i, side, self.hw[i] - 1.0);
-                let a1 = edge(self, i, side, self.hw[i] + 28.0) + self.tan[i] * 45.0;
-                let b1 = edge(self, j, side, self.hw[j] + 28.0) - self.tan[j] * 45.0;
+                let a1 = edge(self, i, side, self.hw[i] + 28.0) + self.tan[i] * 65.0;
+                let b1 = edge(self, j, side, self.hw[j] + 28.0) - self.tan[j] * 65.0;
                 let b0 = edge(self, j, side, self.hw[j] - 1.0);
                 let mid = (a1 + b1) * 0.5;
                 let out = (normal(self.tan[i]) * side + normal(self.tan[j]) * side).normalize_or_zero();
@@ -891,7 +945,11 @@ impl Track {
                     }
                     poly.push(b1);
                     poly.push(b0);
-                    let pts = smooth_resample(poly, 2.0);
+                    let pts = smooth_resample(soften(poly, self.tan[i], self.tan[j], 30.0), 2.0);
+                    let r = tightest_path(&pts);
+                    if r < 40.0 {
+                        continue;
+                    }
                     let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
                     if len < arc * 0.9 || len > arc * 1.06 || !clear(&pts, self) {
                         continue;
@@ -923,8 +981,8 @@ impl Track {
             }
             // take off right above the dirt edge, a few metres past the trampoline
             let a0 = edge(self, i, side, self.hw[i] - 2.0);
-            let a1 = edge(self, i, side, self.hw[i] + 18.0) + self.tan[i] * 30.0;
-            let b1 = edge(self, j, side, self.hw[j] + 22.0) - self.tan[j] * 40.0;
+            let a1 = edge(self, i, side, self.hw[i] + 18.0) + self.tan[i] * 55.0;
+            let b1 = edge(self, j, side, self.hw[j] + 22.0) - self.tan[j] * 60.0;
             let b0 = edge(self, j, side, self.hw[j] - 1.0);
             let perp = normal((b1 - a1).normalize());
             for bulge in [0.0f32, 25.0, -25.0, 50.0, -50.0, 80.0, -80.0] {
@@ -935,7 +993,11 @@ impl Track {
                 }
                 poly.push(b1);
                 poly.push(b0);
-                let pts = smooth_resample(poly, 2.0);
+                let pts = smooth_resample(soften(poly, self.tan[i], self.tan[j], 26.0), 2.0);
+                let r = tightest_path(&pts);
+                if r < 35.0 {
+                    continue;
+                }
                 let len: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
                 if !fair(len, slow(self.cum[i], self.cum[j])) || !clear(&pts, self) {
                     continue;
@@ -946,7 +1008,7 @@ impl Track {
             }
         }
         for b in &self.branches {
-            println!("[horse] shortcut {:?}: {:.0} m (skips {:.0} m) side {}", b.kind, b.len, b.s_b - b.s_a, b.side);
+            println!("[horse] shortcut {:?}: {:.0} m (skips {:.0} m) side {} tightest {:.0} m", b.kind, b.len, b.s_b - b.s_a, b.side, tightest_path(&b.pts));
         }
     }
 

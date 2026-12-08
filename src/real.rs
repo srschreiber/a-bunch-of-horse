@@ -16,7 +16,7 @@ use bevy::gltf::{Gltf, GltfAssetLabel, GltfMaterialName};
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 
-use crate::data::{Breed, RiderLook};
+use crate::data::{Breed, RiderLook, BODY_HOBBIT, BODY_HOTDOG};
 use crate::model::{rider_hop, whip_arm, HorseAnim, ModelAssets, Part};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -104,6 +104,13 @@ pub struct RealModels {
     rider_f_scene: Handle<WorldAsset>,
     rider_f_graph: Option<(Handle<AnimationGraph>, AnimationNodeIndex)>,
     torus: Handle<Mesh>,
+    /// For the skateboard horse's boards.
+    cube: Handle<Mesh>,
+    wheel: Handle<Mesh>,
+    board_deck: Handle<StandardMaterial>,
+    board_grip: Handle<StandardMaterial>,
+    board_wheel: Handle<StandardMaterial>,
+    board_truck: Handle<StandardMaterial>,
 }
 
 impl RealModels {
@@ -115,6 +122,15 @@ impl RealModels {
 impl FromWorld for RealModels {
     fn from_world(world: &mut World) -> Self {
         let torus = world.resource_mut::<Assets<Mesh>>().add(Torus::new(0.42, 0.5));
+        let (cube, wheel) = {
+            let mut m = world.resource_mut::<Assets<Mesh>>();
+            (m.add(Cuboid::new(1.0, 1.0, 1.0)), m.add(Cylinder::new(1.0, 1.0)))
+        };
+        let [board_deck, board_grip, board_wheel, board_truck] = {
+            let mut m = world.resource_mut::<Assets<StandardMaterial>>();
+            [(Color::srgb(0.75, 0.2, 0.12), 0.6, 0.0), (Color::srgb(0.06, 0.06, 0.06), 0.95, 0.0), (Color::srgb(1.0, 0.85, 0.2), 0.4, 0.0), (Color::srgb(0.7, 0.7, 0.72), 0.3, 0.9)]
+                .map(|(c, r, metal)| m.add(StandardMaterial { base_color: c, perceptual_roughness: r, metallic: metal, ..default() }))
+        };
         let server = world.resource::<AssetServer>();
         RealModels {
             gltf: FILES.map(|f| server.load(f)),
@@ -127,6 +143,12 @@ impl FromWorld for RealModels {
             rider_f_scene: server.load(GltfAssetLabel::Scene(0).from_asset(RIDER_F_FILE)),
             rider_f_graph: None,
             torus,
+            cube,
+            wheel,
+            board_deck,
+            board_grip,
+            board_wheel,
+            board_truck,
         }
     }
 }
@@ -170,7 +192,7 @@ impl Plugin for RealModelsPlugin {
             .add_systems(PostUpdate, (build_graphs, attach_real, attach_rider, hook_players, recolor, tag_bones, dress_rider, drive_anims).chain().before(bevy::app::AnimationSystems))
             .add_systems(PostUpdate, (reveal_static, hop_seahorses).chain().after(attach_real).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(Update, (lace_up, show_sneakers, fit_blinders, (show_blinders, gild), saw_off, find_necks))
-            .add_systems(PostUpdate, (turn_heads, pose_rider).after(bevy::app::AnimationSystems).before(bevy::transform::TransformSystems::Propagate));
+            .add_systems(PostUpdate, (turn_heads, pose_rider, (tag_stumps, shrink_stumps).chain()).after(bevy::app::AnimationSystems).before(bevy::transform::TransformSystems::Propagate));
     }
 }
 
@@ -245,10 +267,17 @@ fn attach_real(
                 // the extra goes out the back
                 Species::Long => Transform::from_translation(FIT_OFFSET - Vec3::Z * crate::hair::LONG).with_scale(Vec3::splat(FIT_SCALE)),
                 // stubby: the rider's boots nearly touch the ground
+                // no legs: down on the boards
+                _ if w.breed == Breed::Skater => Transform::from_translation(FIT_OFFSET - Vec3::Y * crate::model::SKATER_DROP).with_scale(Vec3::splat(FIT_SCALE)),
                 _ if w.breed == Breed::MiniHorse => Transform::from_translation(FIT_OFFSET).with_scale(FIT_SCALE * Vec3::new(1.0, 0.64, 0.88)),
                 _ => Transform::from_translation(FIT_OFFSET).with_scale(Vec3::splat(FIT_SCALE)),
             };
             let mut body = c.spawn((WorldAssetRoot(rm.scenes[i].clone()), tf, RealBody { root: part.root, breed: w.breed, species: sp, coat: w.coat, mane: w.mane }));
+            if w.breed == Breed::Skater {
+                // (under the body itself: the old procedural parts get hidden)
+                let inv = tf.compute_affine().inverse();
+                body.with_children(|b| skateboards(b, &rm, inv));
+            }
             if sp == Species::Seahorse {
                 body.insert(Hopper { base: tf, phase: rand::random::<f32>() * 6.28, shown: false });
             }
@@ -322,6 +351,50 @@ fn hop_seahorses(time: Res<Time>, roots: Query<&HorseAnim>, mut q: Query<(&RealB
         tf.translation = base.translation + Vec3::Y * hop;
         tf.rotation = Quat::from_rotation_x(lean) * Quat::from_rotation_z(wiggle) * base.rotation;
         tf.scale = base.scale * Vec3::new(1.0 / squash.sqrt(), squash, 1.0 / squash.sqrt());
+    }
+}
+
+/// The skateboard horse's legs: shrunk to nothing every frame, after the gallop has posed them.
+#[derive(Component)]
+struct Stump;
+#[derive(Component)]
+struct StumpChecked;
+
+fn tag_stumps(mut commands: Commands, skins: Query<(Entity, &bevy::mesh::skinning::SkinnedMesh), Without<StumpChecked>>, names: Query<&Name>, parents: Query<&ChildOf>, bodies: Query<&RealBody>) {
+    for (e, sk) in &skins {
+        let Some(body) = find_body(e, &parents, &bodies) else { continue };
+        commands.entity(e).try_insert(StumpChecked);
+        if body.breed != Breed::Skater {
+            continue;
+        }
+        for j in &sk.joints {
+            if names.get(*j).is_ok_and(|n| n.contains("Leg") || n.starts_with("FF") || n.starts_with("PoleTarget")) {
+                commands.entity(*j).try_insert(Stump);
+            }
+        }
+    }
+}
+
+fn shrink_stumps(mut q: Query<&mut Transform, With<Stump>>) {
+    for mut tr in &mut q {
+        tr.scale = Vec3::splat(0.02);
+    }
+}
+
+/// Two skateboards, front and back, under a horse with no legs (horse space: +Z forward, ground at 0).
+fn skateboards(c: &mut ChildSpawnerCommands, rm: &RealModels, inv: bevy::math::Affine3A) {
+    let (deck, grip, wheel, truck) = (rm.board_deck.clone(), rm.board_grip.clone(), rm.board_wheel.clone(), rm.board_truck.clone());
+    for z in [0.75f32, -0.95] {
+        c.spawn((Transform::from_matrix(Mat4::from(inv) * Mat4::from_translation(Vec3::new(0.0, 0.0, z))), Visibility::default())).with_children(|b| {
+            b.spawn((Mesh3d(rm.cube.clone()), MeshMaterial3d(deck.clone()), Transform::from_xyz(0.0, 0.2, 0.0).with_scale(Vec3::new(0.62, 0.05, 1.45))));
+            b.spawn((Mesh3d(rm.cube.clone()), MeshMaterial3d(grip.clone()), Transform::from_xyz(0.0, 0.228, 0.0).with_scale(Vec3::new(0.6, 0.01, 1.4))));
+            for zz in [-0.5f32, 0.5] {
+                b.spawn((Mesh3d(rm.cube.clone()), MeshMaterial3d(truck.clone()), Transform::from_xyz(0.0, 0.14, zz).with_scale(Vec3::new(0.5, 0.05, 0.08))));
+                for x in [-0.27f32, 0.27] {
+                    b.spawn((Mesh3d(rm.wheel.clone()), MeshMaterial3d(wheel.clone()), Transform::from_xyz(x, 0.08, zz).with_rotation(Quat::from_rotation_z(std::f32::consts::FRAC_PI_2)).with_scale(Vec3::new(0.16, 0.08, 0.16))));
+                }
+            }
+        });
     }
 }
 
@@ -737,8 +810,9 @@ fn attach_rider(mut commands: Commands, rm: Res<RealModels>, wants: Query<(Entit
         ec.remove::<WantsRider>().with_children(|c| {
             c.spawn((
                 WorldAssetRoot(if w.look.body == 1 { rm.rider_f_scene.clone() } else { rm.rider_scene.clone() }),
-                Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::splat(if w.costume.is_some() { COSTUME_SCALE } else { RIDER_SCALE })),
-                RiderBody { root: part.root, look: w.look, spur: w.spur, passenger: w.passenger, costume: w.costume },
+                // (hobbits are smaller)
+                Transform::from_translation(SEAT).with_rotation(flip()).with_scale(Vec3::splat(if w.costume.is_some() { COSTUME_SCALE } else if w.look.body == BODY_HOBBIT { RIDER_SCALE * 0.74 } else { RIDER_SCALE })),
+                RiderBody { root: part.root, look: w.look.dressed(), spur: w.spur, passenger: w.passenger, costume: w.costume },
             ));
         });
     }
@@ -898,6 +972,27 @@ fn dress_rider(
                     });
                 });
             }
+            BoneKind::Torso if body.costume.is_none() && l.body == BODY_HOTDOG => {
+                commands.entity(e).insert(Dressed);
+                let a = anchor(e, bone.scene, Vec3::ZERO, unit, &parents, &tfs);
+                // (torso space: +Y up, +Z forward; the head sits about 1.6 up)
+                    // a person in a hot dog: sausage round them, bun either side, face out the front, mustard down the back
+                    let sausage = m(&mut mats, Color::srgb(0.72, 0.26, 0.15), 0.45);
+                    let bun = m(&mut mats, Color::srgb(0.93, 0.72, 0.42), 0.8);
+                    let mustard = m(&mut mats, Color::srgb(1.0, 0.82, 0.08), 0.35);
+                    commands.entity(e).with_children(|c| {
+                        c.spawn((a, Visibility::default())).with_children(|c| {
+                            p(c, &ma.capsule, &sausage, t(0.0, 0.55, -0.35, 1.75, 2.0, 1.5));
+                            for s in [-1.0f32, 1.0] {
+                                p(c, &ma.capsule, &bun, t(s * 0.85, 0.3, -0.4, 0.85, 1.65, 1.7).with_rotation(Quat::from_rotation_z(s * 0.05)));
+                            }
+                            for k in 0..12 {
+                                let tilt = if k % 2 == 0 { -1.1 } else { 1.1 };
+                                p(c, &ma.capsule, &mustard, t(0.0, -0.9 + k as f32 * 0.27, -1.1, 0.12, 0.22, 0.12).with_rotation(Quat::from_rotation_z(tilt)));
+                            }
+                        });
+                    });
+            }
             BoneKind::Torso => {
                 commands.entity(e).insert(Dressed);
                 if body.costume.is_some() || l.back == 0 {
@@ -964,6 +1059,20 @@ fn dress_rider(
                 let bandana = l.bandana_c().map(|c| m(&mut mats, c, 0.9));
                 commands.entity(e).insert(Dressed).with_children(|c| {
                     c.spawn((a, Visibility::default())).with_children(|c| {
+                        match l.body {
+                            // curls
+                            BODY_HOBBIT => {
+                                for k in 0..22 {
+                                    let (u, v) = (k as f32 * 2.4, (k as f32 / 22.0) * 1.3);
+                                    let d = Vec3::new(u.sin() * v.sin(), v.cos(), u.cos() * v.sin() - 0.25).normalize();
+                                    if d.z > 0.45 && d.y < 0.55 {
+                                        continue;
+                                    }
+                                    p(c, &ma.sphere, &hair, Transform::from_translation(d * 0.5 + Vec3::Y * 0.05).with_scale(Vec3::splat(0.26)));
+                                }
+                            }
+                            _ => {}
+                        }
                         match l.hat {
                             0 | 1 => {
                                 let tall = if l.hat == 1 { 1.6 } else { 1.0 };
@@ -1128,6 +1237,20 @@ fn dress_rider(
                 let Some(foot) = foot else { continue };
                 let leg_p = Vec3::from(in_scene(e, bone.scene, &parents, &tfs).translation);
                 let foot_p = Vec3::from(in_scene(foot, bone.scene, &parents, &tfs).translation);
+                if l.body == BODY_HOBBIT {
+                    // no boots: big bare hairy feet
+                    let a = anchor(e, bone.scene, foot_p - leg_p, unit, &parents, &tfs);
+                    let skin = m(&mut mats, l.skin_c(), 0.7);
+                    commands.entity(e).insert(Dressed).with_children(|c| {
+                        c.spawn((a, Visibility::default())).with_children(|c| {
+                            p(c, &ma.sphere, &skin, t(0.0, -0.05, 0.3, 0.62, 0.34, 1.25));
+                            for k in 0..5 {
+                                p(c, &ma.sphere, &hair, t((k as f32 - 2.0) * 0.1, 0.1, 0.2 + 0.12 * (k % 2) as f32, 0.2, 0.14, 0.2));
+                            }
+                        });
+                    });
+                    continue;
+                }
                 let k = body.spur.clamp(0.25, 1.0);
                 let a = anchor(e, bone.scene, foot_p - leg_p + Vec3::new(0.0, unit * 0.12, -unit * 0.15), unit, &parents, &tfs);
                 // Stock spurs: big, black iron, jagged. Upgraded: small, polished, dainty.

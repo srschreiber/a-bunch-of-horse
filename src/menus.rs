@@ -1530,6 +1530,10 @@ fn rider_input(
                 let n = (time.elapsed_secs() / 2.0) as u8;
                 run.look = RiderLook { hat: 5 + n % 11, face: n % 8, back: n % 7, head: [0, 0, 1, 2, 3][n as usize % 5], stache: n % 8, ..run.look }.sanitized();
             }
+            // ("outfits": the whole-body ones, in turn)
+            if std::env::var("HORSE_RIDER_DEMO").as_deref() == Ok("outfits") {
+                run.look.body = 2 + ((time.elapsed_secs() / 2.0) as u8) % 2;
+            }
             sel.dirty = true;
         }
         return;

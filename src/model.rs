@@ -126,6 +126,9 @@ fn back_height(b: Breed) -> f32 {
     }
 }
 
+/// The skateboard horse: how much lower it sits than a horse with legs.
+pub const SKATER_DROP: f32 = 1.35;
+
 /// How much lower than usual the rider sits.
 fn sunk(b: Breed) -> f32 {
     match b {
@@ -135,6 +138,7 @@ fn sunk(b: Breed) -> f32 {
         Breed::Raptor => 0.55,
         Breed::Shiba => 0.35,
         Breed::MiniHorse => 0.95,
+        Breed::Skater => SKATER_DROP,
         _ => 0.0,
     }
 }

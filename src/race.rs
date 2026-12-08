@@ -18,11 +18,19 @@ use crate::{AutoPlay, GameState, MainCamera, SkyMat};
 pub const FALL_TIME: f32 = 2.0;
 pub const NUM_RACERS: usize = 20;
 /// Global pace multiplier: everything goes this much faster than the breed stats say.
-pub const PACE: f32 = 1.35;
+pub const PACE: f32 = 0.81;
 /// Momentum: speed above this many times your gallop drops off quickly; below it, it bleeds away slowly.
 const COAST: f32 = 1.7;
 /// Top-speed loss when fully out on the grass.
-const OFFROAD_SLOW: f32 = 0.42;
+const OFFROAD_SLOW: f32 = 0.38;
+/// Running onto the grass faster than you can go on it: how quickly you come down to its top speed (m/s per second).
+const GRASS_DECEL: f32 = 6.0;
+/// Extra slowdown in the deep rough, well off the road (on top of the grass): a full 1.0 of `offroad` costs OFFROAD_SLOW.
+const DEEP_ROUGH: f32 = 0.45;
+/// How far from the middle of the map you can ride.
+const WORLD_EDGE: f32 = 1150.0;
+/// Ground steeper than this (rise per metre) is a cliff: you can't ride up it.
+const CLIFF: f32 = 1.1;
 
 pub struct RacePlugin;
 
@@ -146,7 +154,7 @@ impl Item {
             Item::BearTrap => "BEAR TRAP",
             Item::BeanCan => "CAN OF BEANS",
             Item::GoldenCarrot => "GOLDEN CARROT",
-            Item::FlySwarm => "JAR OF FLIES",
+            Item::FlySwarm => "HORSE FLIES",
             Item::PoopBomb => "EXPLOSIVE POOP",
             Item::Leprechaun => "DANCING LEPRECHAUN",
             Item::Lasso => "LASSO",
@@ -241,7 +249,7 @@ const ROCKET_BONUS: f32 = 0.2;
 const CHARIOT_PACE: f32 = 1.87;
 /// Carrot-on-a-stick boost: energy burned per second, energy needed to start (see HorseStats::carrot_power).
 /// Cornering grip: flat out, the tighter bends are too tight. Brake for them, or drift.
-const CORNER_GRIP: f32 = 26.0;
+const CORNER_GRIP: f32 = 15.6;
 
 /// How fast a horse can turn (radians a second). `pace` is how much faster than usual this kind of race is.
 fn turn_rate(handling: f32, speed: f32, drifting: bool, pace: f32) -> f32 {
@@ -449,10 +457,11 @@ pub struct Horse {
     pub move_h: f32,
     /// Swarmed by flies: steering goes haywire.
     pub flies_t: f32,
-    swarm_now: bool,
     poop_now: bool,
     /// Spinning out (tornado, trample, pigeon): no steering.
     pub spin_t: f32,
+    /// How fast a knock from a rival is turning the horse (rad/s, + = clockwise); grip stops it.
+    pub yaw: f32,
     /// Last time you were on the course: track point, shortcut and its point, lap (R puts you back there).
     good: Option<(usize, Option<usize>, usize, i32)>,
     /// Speed a hit is still taking off you, bit by bit, and the speed you had before it (see soften_hits).
@@ -949,7 +958,16 @@ pub fn build_roster(humans: &[(String, Breed, HorseStats, u8, RiderLook)], race_
         });
         ai_k += 1;
     }
-    out.into_iter().map(|o| o.unwrap()).collect()
+    let mut out: Vec<RosterEntry> = out.into_iter().map(|o| o.unwrap()).collect();
+    // somewhere in every field: a hobbit on a pony
+    let named = ["Political Pete", "Abraham Lincoln"];
+    let mut extras = out.iter_mut().filter(|r| !r.human && !named.contains(&r.name.as_str()));
+    if let Some(r) = extras.nth(5) {
+        r.name = "Hobbit on a Pony".into();
+        r.look.body = crate::data::BODY_HOBBIT;
+        r.stats.scale *= 0.8;
+    }
+    out
 }
 
 fn setup_race(
@@ -1129,9 +1147,9 @@ fn setup_race(
                     drift_t: 0.0,
                     move_h: heading,
                     flies_t: 0.0,
-                    swarm_now: false,
                     poop_now: false,
                     spin_t: 0.0,
+                    yaw: 0.0,
                     good: None,
                     jolt: 0.0,
                     was_speed: 0.0,
@@ -1625,6 +1643,19 @@ fn score_points(time: Res<Time>, race: Res<RaceState>, mut q: Query<(Entity, &mu
             }
         }
     }
+}
+
+/// A shove of `f` landing at `at` (on our circle `mine`, from their circle `theirs`: 0 is the nose) sets us rotating.
+fn twist(h: &mut Horse, f: Vec2, at: Vec2, mine: usize, theirs: usize) {
+    if h.lep_t > 0.0 || h.safe() || h.speed < 8.0 {
+        return;
+    }
+    let r = (at - h.pos).clamp_length_max(2.0);
+    // (heading runs clockwise, so a turning force anticlockwise takes it down)
+    let torque = r.x * f.y - r.y * f.x;
+    let k = if mine > 0 && theirs == 0 { 1.0 } else { 0.4 };
+    let kick = -YAW_KICK * k * torque / h.stats.scale;
+    h.yaw = (h.yaw + kick).clamp(-YAW_MAX, YAW_MAX);
 }
 
 pub(crate) fn knock_down(h: &mut Horse, race: &mut RaceState, callout: &mut Callout, feed: &mut Feed) {
@@ -2224,7 +2255,11 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
                     Item::WhoopieCushion => true,
                     // wait until there's a crowd to scare
                     Item::Firecracker => progs.iter().filter(|&&o| (o - h.progress).abs() < 30.0).count() >= 2 || rng.gen::<f32>() < dt * 0.2,
-                    Item::FlySwarm => rival_ahead || rng.gen::<f32>() < dt * 0.3,
+                    // (a cloud left behind you: for whoever's on your tail)
+                    Item::FlySwarm => progs.iter().any(|&o| {
+                        let g = h.progress - o;
+                        g > 4.0 && g < 40.0
+                    }) || rng.gen::<f32>() < dt * 0.15,
                     Item::BearTrap => progs.iter().any(|&o| {
                         let g = h.progress - o;
                         g > 5.0 && g < 35.0
@@ -2278,16 +2313,25 @@ fn ai_control(time: Res<Time>, track: Res<Track>, race: Res<RaceState>, auto: Re
             1.0
         } else {
             let gap = player_prog - h.progress;
-            // Ease off hard when ahead of the human; only a gentle push when behind.
+            // Rubber band: well behind the human, a real push to get back in it; well ahead, ease right off, so
+            // there's nearly always someone to race. Ramps in over a few hundred metres, so close racing is
+            // still down to who rides better.
+            let band = if gap > 0.0 { (gap - 60.0).max(0.0) / 300.0 * 0.06 } else { 0.0 };
             // Pack pressure: AI riders well behind the leading AI dig in a little, so an all-AI front
             // doesn't string out. Small, so the sharper rider still pulls clear.
             let pack = ((ai_lead - h.progress - 40.0) / 1800.0).clamp(0.0, 0.035);
             let push = (gap / 900.0).clamp(-0.025 * (1.0 - press), 0.055 + 0.055 * press) + 0.025 * press;
             // better riders are simply a touch quicker
-            (1.0 + push + pack + 0.03 * h.stats.ai_skill) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
+            (1.0 + push + band.min(0.06) + pack + 0.03 * h.stats.ai_skill) * if h.blind_t > 0.0 { 0.85 } else { 1.0 }
         };
     }
 }
+
+/// How hard a knock from a rival turns you (rad/s per unit of turning force), the most it can, and how fast the
+/// hooves' grip stops the turn (1/s). Hit square on, nothing; on the corner of the rump, a good nudge round.
+const YAW_KICK: f32 = 0.35;
+const YAW_MAX: f32 = 1.6;
+const YAW_GRIP: f32 = 3.5;
 
 /// A chariot comes round in a long, wide slide, not on the spot.
 const CHARIOT_SLIDE: f32 = 0.55;
@@ -2379,7 +2423,6 @@ fn horse_physics(
         h.kick_anim = (h.kick_anim - dt / 0.85).max(0.0);
         h.shoot_anim = (h.shoot_anim - dt * 1.8).max(0.0);
         h.fire_now = false;
-        h.swarm_now = false;
         h.poop_now = false;
         if race.started {
             h.gun_cd = (h.gun_cd - dt).max(0.0);
@@ -2652,14 +2695,6 @@ fn horse_physics(
                             }
                         }
                         Item::BeanCan => eat(PickupKind::Beans, h, e, &mut commands, &fx, &ma, &mut callout, &mut shake),
-                        Item::FlySwarm => {
-                            h.swarm_now = true;
-                            if h.human {
-                                callout.say_to(h.slot, "JAR OF FLIES: opened. everyone else: BZZZZZZ", GREEN, 1.4);
-                            } else {
-                                feed.push(format!("{} released the flies", h.name));
-                            }
-                        }
                         Item::PoopBomb => {
                             h.poop_now = true;
                             h.kick_anim = 1.0;
@@ -2731,7 +2766,7 @@ fn horse_physics(
             (h.fart_t > 0.0, 0.4),
             (h.surge > 0.0, 0.3 + SURGE * h.surge),
             (h.rocket_t > 0.0, 0.9),
-            (h.plowing(), 0.2),
+            (h.plowing(), 0.4),
             // (on Cloud Nine everybody has wings all race: no extra there)
             (h.flying(), if race.cloud { 0.15 } else { 0.6 }),
             (h.gold_t > 0.0, 0.55),
@@ -2755,7 +2790,8 @@ fn horse_physics(
         if h.mule_t > 0.0 {
             cap = cap.min(st.top_speed * 0.78);
         }
-        // grass off the dirt: a real speed tax
+        // grass off the dirt: a lower top speed (and slower to pick up speed). Run onto it fast and you
+        // ease down to that, not stop dead, so a well-timed corner cut can pay.
         cap *= 1.0 - OFFROAD_SLOW * h.offroad;
         cap *= PACE;
         cap *= race.pace();
@@ -2780,13 +2816,14 @@ fn horse_physics(
                     let fh = fwd(h.heading);
                     let grade = if h.jump_t > 0.0 { 0.0 } else { (ground(h.pos + fh * 2.0) - ground(h.pos - fh * 2.0)) / 4.0 };
                     let hill = (1.0 - grade * 6.0).clamp(0.3, 2.2);
-                    h.speed += st.accel * PACE * if h.spur_t > 0.0 || h.surge > 0.0 { 8.0 } else if boosting { 3.0 } else if h.mercy_t > MERCY - 4.0 { 2.2 } else { 1.0 } * hill * dt;
+                    let grass = 1.0 - 0.4 * h.offroad.min(1.0);
+                    h.speed += grass * st.accel * PACE * if h.spur_t > 0.0 || h.surge > 0.0 { 8.0 } else if boosting { 3.0 } else if h.mercy_t > MERCY - 4.0 { 2.2 } else { 1.0 } * hill * dt;
                     h.speed = h.speed.min(target);
                 } else if h.launch_t <= 0.0 || h.on.is_some() {
-                    // momentum: what a boost gave you bleeds away slowly (slower still in a well-handled drift)
+                    // momentum: what a boost gave you bleeds away slowly, over several seconds (slower still in a well-handled drift)
                     let keep = if h.drifting { 1.0 - 0.3 - 0.5 * ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0) } else { 1.0 };
-                    let fast = slowed || h.offroad > 0.3 || h.mule_t > 0.0 || h.speed > COAST * st.top_speed * PACE * race.pace();
-                    let drop = if fast { 18.0 } else { (0.8 + 0.2 * (h.speed - target)) * keep };
+                    let fast = slowed || h.mule_t > 0.0 || h.speed > COAST * st.top_speed * PACE * race.pace();
+                    let drop = if fast { 18.0 } else if h.offroad > 0.3 { GRASS_DECEL } else { (0.6 + 0.12 * (h.speed - target)) * keep };
                     h.speed = (h.speed - drop * dt).max(target);
                 }
             } else if throttle < 0.0 {
@@ -2849,8 +2886,8 @@ fn horse_physics(
             h.heading -= steer * turn * dt * dir * grip;
         }
 
-        // Leprechaun: on rails. It knows the way (it's magic).
-        if h.lep_t > 0.0 && h.fall_t <= 0.0 {
+        // Leprechaun: on rails. It knows the way (it's magic). (So does a transformed horse: it just charges.)
+        if (h.lep_t > 0.0 || h.plowing() && h.on.is_none()) && h.fall_t <= 0.0 {
             let (al, _) = track.project(h.pos, h.idx);
             let (p, _) = track.point_at(track.cum[h.idx] + al + 12.0 + h.speed.abs() * 0.15);
             let want = heading_of(p - h.pos);
@@ -2861,6 +2898,12 @@ fn horse_physics(
         // Travel direction chases the facing direction: instantly with grip, lazily mid-drift.
         // poor handling: the slide hangs on longer and swings wider before the hooves bite
         let dq = ((st.handling - 1.8) / 2.4 + st.drift_grip).clamp(0.0, 1.0);
+        // a knock from a rival turns you a bit (see twist); the hooves grip and stop it
+        h.heading += h.yaw * dt;
+        h.yaw *= (-YAW_GRIP * dt).exp();
+        if h.yaw.abs() < 0.02 {
+            h.yaw = 0.0;
+        }
         let grip_rate = if h.drifting { (1.1 + 2.2 * dq) * if race.chariot { 0.75 } else { 1.0 } } else { 14.0 };
         let slip = wrap(h.heading - h.move_h);
         h.move_h += slip * (grip_rate * dt).min(1.0);
@@ -2868,11 +2911,19 @@ fn horse_physics(
         let slip = wrap(h.heading - h.move_h).clamp(-max_slip, max_slip);
         h.move_h = h.heading - slip;
         let f = fwd(h.move_h);
+        let was = h.pos;
         h.pos += f * h.speed * dt;
         // being bumped: slide sideways, bleeding it off
         let sh = h.shove;
         h.pos += sh * dt;
         h.shove *= (-3.5 * dt).exp();
+        // a cliff stops you (crags, mountainsides): no riding up a wall
+        let step = h.pos.distance(was);
+        if step > 1e-3 && h.on.is_none() && h.air() < 0.5 && !h.flying() && h.offroad > 1.0 && ground(h.pos) - ground(was) > CLIFF * step {
+            h.pos = was;
+            h.speed *= (1.0 - 4.0 * dt).max(0.0);
+            h.shove = Vec2::ZERO;
+        }
 
         // ---- track (main loop or a shortcut)
         let mut contact: Option<(f32, f32, Vec2, Vec2)> = None; // (lat, lim, normal, tangent) of the path we're on
@@ -3100,18 +3151,25 @@ fn horse_physics(
                 }
             }
         } else if h.on.is_none() {
-            // ---- open course: no fence. Past the dirt edge you're on the grass, which slows you
-            // (see `offroad` in the speed section). Way out past the run-off an invisible limit
-            // turns you back so nobody cuts across the infield.
+            // ---- open course: no fence, go wherever you like. Past the dirt edge you're on the grass, which
+            // slows you (see `offroad` in the speed section); out past the run-off (or into the woods in the
+            // twisty bits) it's deep rough, slower again, so cutting across the infield doesn't pay.
             let out = lat.abs() - lim;
-            // flying: the grass can't touch you
-            // flying: the grass can't touch you (except on Cloud Nine, where off the rainbow is thin air)
-            h.offroad = if h.flying() && !race.cloud { 0.0 } else { (out / 3.0).clamp(0.0, 1.0) };
+            let s_here = track.cum[h.idx];
+            let deep = ((out - track.runoff(s_here)) / 25.0).clamp(0.0, 1.0);
+            // flying: the grass can't touch you (except on Cloud Nine)
+            h.offroad = if h.flying() && !race.cloud { 0.0 } else { (out / 3.0).clamp(0.0, 1.0) + DEEP_ROUGH * deep };
             h.out_warn_t -= dt;
             if h.offroad > 0.5 && h.finished.is_none() {
                 h.grass_t += dt;
             }
-            let hard = lim + track.runoff(track.cum[h.idx]);
+            // the only walls are real ones: inside a tunnel, and the edge of the world
+            let walled = track.tunnel.iter().any(|&(a, b)| s_here > a - 5.0 && s_here < b + 5.0);
+            let hard = if walled { lim + track.runoff(s_here) } else { f32::MAX };
+            if h.pos.length() > WORLD_EDGE {
+                h.pos = h.pos.normalize() * WORLD_EDGE;
+                h.speed *= (1.0 - 3.0 * dt).max(0.0);
+            }
             if lat.abs() > hard {
                 h.pos -= nn * (lat - lat.signum() * hard);
                 // (slower, never stuck: it points you back at the road, and you can always trot)
@@ -3124,6 +3182,14 @@ fn horse_physics(
                 if h.human && h.out_warn_t <= 0.0 {
                     h.out_warn_t = 4.0;
                     callout.say_to(h.slot, pick(&["WRONG FIELD, PARTNER", "the race is THAT way", "you're grazing. RACE."]), RED, 1.2);
+                }
+            }
+            // never turned round for you: just told how to get back
+            if h.human && h.out_warn_t <= 0.0 && h.finished.is_none() && h.fall_t <= 0.0 {
+                let backwards = fwd(h.heading).dot(tan_here) < -0.4 && h.speed.abs() > 3.0;
+                if backwards || deep > 0.9 {
+                    h.out_warn_t = 4.0;
+                    callout.say_to(h.slot, if backwards { "WRONG WAY  -  [R] to reset" } else { "lost?  [R] puts you back on the road" }, RED, 1.6);
                 }
             }
             if h.human && h.offroad > 0.5 && h.speed > 12.0 {
@@ -3139,12 +3205,9 @@ fn horse_physics(
             h.offroad = if h.flying() { 0.0 } else { (out / 2.0).clamp(0.0, 1.0) };
             let hard = lim + 5.0;
             if lat.abs() > hard {
+                // (the posts stop you; they don't steer you)
                 h.pos -= nn * (lat - lat.signum() * hard);
                 h.speed *= (1.0 - 3.0 * dt).max(0.0);
-                let t = tan_here;
-                let th = if f.dot(t) >= 0.0 { heading_of(t) } else { heading_of(-t) };
-                h.heading += wrap(th - h.heading) * (3.0 * dt).min(1.0);
-                h.move_h += wrap(th - h.move_h) * (3.0 * dt).min(1.0);
             }
             if h.human && h.offroad > 0.5 && h.speed > 12.0 {
                 shake.add(h.slot, 0.25 * dt);
@@ -3314,20 +3377,20 @@ fn horse_collisions(
         let ra = 0.8 * a.stats.scale * if a.plowing() { 1.95 } else if a.lep_t > 0.0 { 1.6 } else { 1.0 };
         let rb = 0.8 * b.stats.scale * if b.plowing() { 1.95 } else if b.lep_t > 0.0 { 1.6 } else { 1.0 };
         let (fa, fb) = (fwd(a.heading) * 0.95 * a.stats.scale, fwd(b.heading) * 0.95 * b.stats.scale);
-        let mut best: Option<(Vec2, f32)> = None;
+        let mut best: Option<(Vec2, f32, usize, usize, Vec2)> = None;
         // (and in a chariot race the chariot is a third one)
         let tail = if race.chariot { 3.6 } else { 1.0 };
-        for ca in [a.pos + fa, a.pos - fa, a.pos - fa * tail] {
-            for cb in [b.pos + fb, b.pos - fb, b.pos - fb * tail] {
+        for (ia, ca) in [a.pos + fa, a.pos - fa, a.pos - fa * tail].into_iter().enumerate() {
+            for (ib, cb) in [b.pos + fb, b.pos - fb, b.pos - fb * tail].into_iter().enumerate() {
                 let d = cb - ca;
                 let dist = d.length();
                 let ov = ra + rb - dist;
-                if ov > 0.0 && dist > 1e-4 && best.map_or(true, |(_, o)| ov > o) {
-                    best = Some((d / dist, ov));
+                if ov > 0.0 && dist > 1e-4 && best.map_or(true, |(_, o, ..)| ov > o) {
+                    best = Some((d / dist, ov, ia, ib, (ca + cb) * 0.5));
                 }
             }
         }
-        let Some((nrm, overlap)) = best else { continue };
+        let Some((nrm, overlap, ia, ib, at)) = best else { continue };
         // Bump: an impulse from how fast you're closing on them, shared between the two. Hit a slow horse
         // at speed and it gets sent sideways (onto the grass, into a sign) and hurt; same speed, a nudge.
         let va = fwd(a.move_h) * a.speed + a.shove;
@@ -3340,6 +3403,9 @@ fn horse_collisions(
             let (ka, kb) = (1.0 + 0.3 * a.stats.joust as f32, 1.0 + 0.3 * b.stats.joust as f32);
             b.shove += nrm * j * ka * ma_ / (ma_ + mb_);
             a.shove -= nrm * j * kb * mb_ / (ma_ + mb_);
+            // ... and twists them (see TRACTION): your nose into their back end, off-centre, swings it right out
+            twist(&mut a, -nrm * j * kb * mb_ / (ma_ + mb_), at, ia, ib);
+            twist(&mut b, nrm * j * ka * ma_ / (ma_ + mb_), at, ib, ia);
             // the one shoved harder (the lighter one, or whoever got rammed) remembers who did it: a bump
             // itself does no damage and scores nothing, but run them into a sign and that crash is yours
             // (whoever was moving into the other is the one doing the shoving)
@@ -3830,21 +3896,7 @@ fn flies_and_poop(
 ) {
     let dt = time.delta_secs().min(0.05);
     let t = time.elapsed_secs();
-
     // --- releases
-    let swarmers: Vec<(Entity, String)> = horses.iter().filter(|(_, h)| h.swarm_now).map(|(e, h)| (e, h.name.clone())).collect();
-    for (owner, owner_name) in &swarmers {
-        for (e, mut h) in &mut horses {
-            if e == *owner || h.fall_t > 0.0 {
-                continue;
-            }
-            h.flies_t = 4.5;
-            if h.human {
-                shake.add(h.slot, 0.3);
-                callout.say_to(h.slot, format!("BZZZZZ - {owner_name} unleashed FLIES (can't see!)"), Color::srgb(0.2, 0.2, 0.2), 1.6);
-            }
-        }
-    }
     let bombers: Vec<(Entity, Vec2, f32, f32, f32)> = horses
         .iter()
         .filter(|(_, h)| h.poop_now)
@@ -4521,7 +4573,8 @@ fn camera_follow(
     mouse_look.0 = wrap(yaw - h.heading);
     mouse_look.1 = look.1;
     let f3 = v3(fwd(yaw), 0.0);
-    let sp = h.speed.max(0.0);
+    // (the camera works in what the speeds were before they came down: it's how fast you feel you're going)
+    let sp = h.speed.max(0.0) * (1.35 / PACE);
     let bf = if h.plowing() { 1.0 } else { 0.0 };
     // At speed the camera drops low and hangs back: the ground rushes by.
     let fast = ((sp - 35.0) / 55.0).clamp(0.0, 1.0);
@@ -4761,6 +4814,7 @@ pub struct HorseSnapExtra {
     pub weapon: u8,
     pub form: u8,
     pub on: Option<u8>,
+    pub yaw: f32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Default, Debug)]
@@ -4935,6 +4989,7 @@ impl Horse {
                 form: self.stats.form,
                 rev: self.rev,
                 on: self.on.map(|b| b as u8),
+                yaw: self.yaw,
             },
         }
     }
@@ -5036,6 +5091,7 @@ impl Horse {
         self.stats.form = x.form;
         self.rev = x.rev;
         self.on = x.on.map(|b| b as usize);
+        self.yaw = x.yaw;
     }
 }
 

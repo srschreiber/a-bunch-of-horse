@@ -209,7 +209,8 @@ fn player(horses: &Query<&Horse>) -> Option<Horse2> {
     horses.iter().find(|h| h.is_player).map(|h| Horse2 {
         pos: h.pos,
         heading: h.heading,
-        speed: h.speed,
+        // (effects go by how fast it felt before the speeds came down)
+        speed: h.speed * (1.35 / PACE),
         boosting: h.pad_t > 0.0 || h.gold_t > 0.0 || h.flying() || h.spur_t > 0.0 || h.lep_t > 0.0 || h.drunk_t > 0.0 || h.fart_t > 0.0 || h.nitrous_on,
         drafting: h.draft_t > 0.15,
         drunk: h.drunk_t,
