@@ -30,6 +30,9 @@ impl Plugin for MenusPlugin {
             .add_systems(OnEnter(GameState::BreedSelect), (menu_scene, setup_breed_select).chain())
             .add_systems(OnEnter(GameState::Results), (menu_scene, setup_results).chain())
             .add_systems(OnEnter(GameState::Shop), (menu_scene, setup_shop).chain())
+            .init_resource::<RouteUi>()
+            .add_systems(OnEnter(GameState::Route), (menu_scene, setup_route).chain())
+            .add_systems(Update, (build_route, route_tick, route_refresh).chain().run_if(in_state(GameState::Route)))
             .add_systems(OnEnter(GameState::Rider), (menu_scene, setup_rider).chain())
             .add_systems(Update, (rider_input, rider_refresh).chain().run_if(in_state(GameState::Rider)))
             .add_systems(Update, (breed_input, breed_refresh).chain().run_if(in_state(GameState::BreedSelect)))
@@ -58,6 +61,7 @@ fn auto_advance(
     mut next: ResMut<NextState<GameState>>,
     mut sel: ResMut<MenuSel>,
     mut net: ResMut<Net>,
+    mut vote: ResMut<crate::net::RouteVote>,
 ) {
     if !auto.0 {
         return;
@@ -81,6 +85,7 @@ fn auto_advance(
             // HORSE_MAP=<n>: start the run on that track (debug)
             if let Some(m) = std::env::var("HORSE_MAP").ok().and_then(|v| v.parse::<usize>().ok()) {
                 run.race_index = m;
+                run.track = m % 6;
             }
             if std::env::var("HORSE_HOST").is_ok() {
                 net.intent = Intent::Host;
@@ -102,7 +107,19 @@ fn auto_advance(
                 }
                 next.set(GameState::BreedSelect);
             } else {
-                next.set(GameState::Shop);
+                next.set(GameState::Route);
+            }
+        }
+        GameState::Route => {
+            // vote for a random road
+            let n = vote.options.len();
+            if n > 0 && vote.picked.is_none() && !vote.votes.iter().any(|v| v.0 == net.local_slot()) {
+                let k = rand::random::<u8>() % n as u8;
+                vote.cast(net.local_slot(), k);
+                if net.is_client() {
+                    vote.send_votes = false;
+                    vote.out_vote = Some(k);
+                }
             }
         }
         GameState::Shop => {
@@ -123,7 +140,7 @@ fn auto_advance(
             }
             for i in 0..NUM_UPGRADES {
                 let lvl = run.levels[i];
-                if lvl >= UPGRADES[i].max {
+                if lvl >= UPGRADES[i].max || UPGRADES[i].currency == Currency::Money && !run.hub_due() {
                     continue;
                 }
                 let c = upgrade_cost(i, lvl);
@@ -674,6 +691,7 @@ fn breed_input(
         run.levels[UP_SADDLE] = 1;
         run.levels[UP_BLINDERS] = 1;
         run.owned[GEAR_BAGS] = true;
+        run.race_index = 2;
         if std::env::var("HORSE_SHOP").as_deref() == Ok("2") {
             run.levels[UP_RIG..UP_RIG + RIG].fill(3);
         }
@@ -845,7 +863,7 @@ fn setup_results(mut commands: Commands, run: Res<Run>) {
             )
         }
     } else {
-        "CONTINUE TO THE TACK SHOP  (ENTER)".to_string()
+        "ON TO THE FORK IN THE ROAD  (ENTER)".to_string()
     };
     commands
         .spawn((panel(), BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)), DespawnOnExit(GameState::Results)))
@@ -889,7 +907,7 @@ fn results_input(
         next.set(GameState::BreedSelect);
     } else {
         sel.idx = 0;
-        next.set(GameState::Shop);
+        next.set(GameState::Route);
     }
 }
 
@@ -1015,7 +1033,7 @@ fn currency_chip(p: &mut ChildSpawnerCommands, f: &MenuFonts, label: &str, color
     });
 }
 
-fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>, mut images: ResMut<Assets<Image>>) {
+fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>, mut images: ResMut<Assets<Image>>, run: Res<Run>) {
     use bevy::render::render_resource::TextureFormat;
     let f = &*fonts;
     // the shop covers the turntable, so a second camera films your horse into a frame of its own
@@ -1038,8 +1056,18 @@ fn setup_shop(mut commands: Commands, fonts: Res<MenuFonts>, mut images: ResMut<
         // header: title left, wallet right
         p.spawn(Node { flex_direction: FlexDirection::Row, align_items: AlignItems::FlexEnd, width: Val::Px(1440.0), column_gap: Val::Px(14.0), ..default() }).with_children(|h| {
             h.spawn(Node { flex_direction: FlexDirection::Column, flex_grow: 1.0, ..default() }).with_children(|t| {
-                shadow_title(t, &f.western, "TACK SHOP", 56.0, ACCENT);
-                t.spawn(ft(&f.display, "& OUTFITTER  \u{2022}  SPEND YOUR WINNINGS BEFORE THE HORSE DOES", 20.0, MUTED));
+                let w = run.world();
+                if run.hub_due() {
+                    shadow_title(t, &f.western, "TRADING POST", 56.0, ACCENT);
+                    t.spawn(ft(&f.display, format!("WELCOME TO WORLD {}: {}  \u{2022}  SPEND YOUR CASH HERE, BEFORE THE HORSE DOES", w + 1, WORLD_NAMES[w].to_uppercase()), 20.0, MUTED));
+                } else {
+                    shadow_title(t, &f.western, "PIT STOP", 56.0, SP_BLUE);
+                    let when = match run.next_hub_after() {
+                        Some(n) => format!("CASH WAITS FOR THE TRADING POST AFTER RACE {n}"),
+                        None => "NO TRADING POSTS LEFT THIS RUN".to_string(),
+                    };
+                    t.spawn(ft(&f.display, format!("SKILL POINTS ONLY  \u{2022}  {when}"), 20.0, MUTED));
+                }
             });
             currency_chip(h, f, "BANK", ACCENT, ShopMoney);
             currency_chip(h, f, "SKILL POINTS", SP_BLUE, ShopSp);
@@ -1207,6 +1235,10 @@ fn shop_input(
         }
         return;
     }
+    if cash_row(&run, i) && !run.hub_due() {
+        sel.msg = hub_msg(&run);
+        return;
+    }
     if i >= ROW_BET0 {
         let b = i - ROW_BET0;
         if run.money < BET_STEP {
@@ -1272,6 +1304,27 @@ fn shop_input(
     sel.msg = format!("{} upgraded to level {}!", def.name, run.levels[i]);
 }
 
+/// Rows that spend cash (only allowed at a trading post). Equipping gear you own is free.
+fn cash_row(run: &Run, i: usize) -> bool {
+    if i >= ROW_NEXT {
+        return false;
+    }
+    if i >= ROW_BET0 {
+        return true;
+    }
+    if i >= ROW_GEAR0 {
+        return !run.owned[i - ROW_GEAR0];
+    }
+    UPGRADES[i].currency == Currency::Money
+}
+
+fn hub_msg(run: &Run) -> String {
+    match run.next_hub_after() {
+        Some(n) => format!("Cash is spent at the trading post, after race {n}."),
+        None => "No more trading posts this run. Cash is just for bragging now.".into(),
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn shop_refresh(
     mut commands: Commands,
@@ -1318,8 +1371,12 @@ fn shop_refresh(
         bg.0 = if run.skill_points >= cost { if cost > 1 { Color::srgb(0.75, 0.55, 1.0) } else { SP_BLUE } } else { Color::srgba(1.0, 1.0, 1.0, 0.12) };
     }
     // badge label + colour per row
+    let hub = run.hub_due();
     let badge = |i: usize| -> (String, Color, Color) {
         let green = Color::srgb(0.35, 0.85, 0.45);
+        if !hub && cash_row(&run, i) && !(i < NUM_UPGRADES && run.levels[i] >= UPGRADES[i].max) {
+            return ("AT HUB".into(), Color::srgba(1.0, 1.0, 1.0, 0.35), Color::srgba(1.0, 1.0, 1.0, 0.05));
+        }
         if (ROW_BET0..ROW_NEXT).contains(&i) {
             let b = i - ROW_BET0;
             let odds = run.bet_odds()[b];
@@ -1375,6 +1432,7 @@ fn shop_refresh(
         i if (ROW_GEAR0..ROW_BET0).contains(&i) => (GEAR[i - ROW_GEAR0].name.to_string(), GEAR[i - ROW_GEAR0].desc.to_string()),
         _ => ("Next Race".to_string(), "Onward. The horse is ready. Mostly.".to_string()),
     };
+    let desc = if !hub && cash_row(&run, cur) { format!("{desc}  {}", hub_msg(&run)) } else { desc };
     let st = run.player_stats();
     let footer = format!(
         "IN HAND: {}   \u{2022}   STRIKES {}/{}",
@@ -1383,7 +1441,7 @@ fn shop_refresh(
         MAX_STRIKES
     );
     let mode = run.mode(net.active());
-    let place = if mode == GameMode::Deathmatch { "THE DUST BOWL".to_string() } else { map_for(run.race_index).name.to_uppercase() };
+    let place = if mode == GameMode::Deathmatch { "THE DUST BOWL".to_string() } else { map_for(run.track).name.to_uppercase() };
     let what = match mode {
         GameMode::Race => "RACE",
         GameMode::Eliminator => "ELIMINATOR",
@@ -1395,6 +1453,8 @@ fn shop_refresh(
     let (label, show_btn) = if cur == ROW_NEXT {
         (String::new(), false)
     } else if cur < NUM_UPGRADES && run.levels[cur] >= UPGRADES[cur].max {
+        (String::new(), false)
+    } else if !hub && cash_row(&run, cur) {
         (String::new(), false)
     } else if (ROW_BET0..ROW_NEXT).contains(&cur) {
         ("BET  $50".to_string(), true)
@@ -1671,4 +1731,286 @@ fn rider_refresh(
         commands.entity(e).despawn();
     }
     spawn_show_horse(&mut commands, &ma, &mut mats, run.breed, &run.look, DespawnOnExit(GameState::Rider), spur_size(&run.player_stats()));
+}
+// ============================================================ the fork in the road
+
+/// Seconds the riders get to vote online.
+const VOTE_SECS: f32 = 20.0;
+/// How long the wheel spins before it lands on the picked road.
+const SPIN_SECS: f32 = 2.4;
+
+#[derive(Component)]
+struct RouteCard(usize);
+
+#[derive(Component)]
+struct RouteVoters(usize);
+
+#[derive(Component)]
+struct RouteFooter;
+
+#[derive(Component)]
+struct RouteTitle;
+
+/// Screen state: the highlighted card and the reveal animation.
+#[derive(Resource, Default)]
+struct RouteUi {
+    cursor: usize,
+    /// Seconds since the pick came in.
+    reveal: f32,
+    built_for: usize,
+    built_n: usize,
+}
+
+fn event_blurb(m: GameMode) -> (&'static str, &'static str) {
+    match m {
+        GameMode::Race => ("RACE", "A plain race. First past the post takes it."),
+        GameMode::Eliminator => ("ELIMINATOR", "Every 12 seconds, whoever is last is knocked out."),
+        GameMode::Chariot => ("CHARIOT RACE", "Everyone pulls a chariot. Whips for spurs, rockets for carrots."),
+        GameMode::Deathmatch => ("DEATHMATCH", "Chariots and guns in the arena. Last one standing wins."),
+    }
+}
+
+fn setup_route(mut commands: Commands, run: Res<Run>, net: Res<Net>, mut vote: ResMut<crate::net::RouteVote>, mut ui: ResMut<RouteUi>) {
+    *ui = RouteUi { built_for: usize::MAX, ..default() };
+    if !net.is_client() {
+        let mut rng = rand::thread_rng();
+        *vote = crate::net::RouteVote { race_index: run.race_index, options: run.route_options(&mut rng), send_opts: net.is_host(), ..default() };
+        // one road (the finale): nothing to vote on
+        if vote.options.len() == 1 {
+            vote.roll(&mut rng);
+        }
+    } else if vote.race_index != run.race_index {
+        // the host hasn't posted this fork yet
+        *vote = crate::net::RouteVote { race_index: run.race_index, ..default() };
+    }
+    commands.spawn((menu_panel(1560.0), DespawnOnExit(GameState::Route), RouteRoot));
+}
+
+#[derive(Component)]
+struct RouteRoot;
+
+/// (Re)builds the cards once the roads are known.
+fn build_route(
+    mut commands: Commands,
+    fonts: Res<MenuFonts>,
+    run: Res<Run>,
+    vote: Res<crate::net::RouteVote>,
+    mut ui: ResMut<RouteUi>,
+    root: Query<Entity, With<RouteRoot>>,
+) {
+    let n = vote.options.len();
+    if ui.built_for == vote.race_index && ui.built_n == n {
+        return;
+    }
+    let Ok(root) = root.single() else { return };
+    ui.built_for = vote.race_index;
+    ui.built_n = n;
+    ui.cursor = ui.cursor.min(n.saturating_sub(1));
+    let f = &*fonts;
+    commands.entity(root).despawn_children();
+    let w = run.world();
+    let hub = run.hub_due();
+    commands.entity(root).with_children(|p| {
+        shadow_title(p, &f.western, if n == 1 { "THE ROAD TO THE FINALE" } else { "A FORK IN THE ROAD" }, 56.0, ACCENT);
+        let mut sub = format!("WORLD {}: {}  \u{2022}  RACE {} OF {}", w + 1, WORLD_NAMES[w].to_uppercase(), run.race_index + 1, RACES_PER_RUN);
+        if hub {
+            sub += "  \u{2022}  TRADING POST AHEAD: SPEND YOUR CASH";
+        }
+        p.spawn((ft(&f.display, sub, 22.0, MUTED), RouteTitle));
+        p.spawn(Node { flex_direction: FlexDirection::Row, column_gap: Val::Px(28.0), margin: UiRect::top(Val::Px(26.0)), ..default() }).with_children(|row| {
+            for (k, o) in vote.options.iter().enumerate() {
+                let (ev, blurb) = event_blurb(o.mode);
+                let dm = o.mode == GameMode::Deathmatch;
+                let map = if dm { arena_map() } else { map_for(o.map as usize) };
+                row.spawn((
+                    button(),
+                    Node { flex_direction: FlexDirection::Column, width: Val::Px(520.0), padding: UiRect::all(Val::Px(18.0)), row_gap: Val::Px(8.0), border: UiRect::all(Val::Px(3.0)), border_radius: BorderRadius::all(Val::Px(10.0)), ..default() },
+                    BackgroundColor(CARD),
+                    BorderColor::all(LINE),
+                    RouteCard(k),
+                ))
+                .with_children(|c| {
+                    c.spawn(ft(&f.display, if n == 1 { "THE ONLY WAY ON".to_string() } else { format!("ROAD {}", ["A", "B", "C"][k.min(2)]) }, 20.0, ACCENT));
+                    c.spawn(ft(&f.western, o.place().to_uppercase(), 32.0, Color::WHITE));
+                    // the course, drawn from its outline, on its own sky and grass
+                    c.spawn((
+                        Node { width: Val::Px(480.0), height: Val::Px(210.0), border_radius: BorderRadius::all(Val::Px(6.0)), ..default() },
+                        BackgroundGradient(vec![Gradient::Linear(LinearGradient::new(
+                            std::f32::consts::PI,
+                            vec![ColorStop::new(map.sky, Val::Percent(0.0)), ColorStop::new(map.ground, Val::Percent(100.0))],
+                        ))]),
+                    ))
+                    .with_children(|m| {
+                        let pts: Vec<Vec2> = if dm {
+                            (0..64).map(|i| Vec2::from_angle(i as f32 / 64.0 * std::f32::consts::TAU) * 100.0).collect()
+                        } else {
+                            map.poly.iter().map(|q| Vec2::new(q[0], q[1])).collect()
+                        };
+                        let (lo, hi) = pts.iter().fold((Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)), |(a, b), p| (a.min(*p), b.max(*p)));
+                        let span = (hi - lo).max(Vec2::splat(1.0));
+                        let s = (440.0 / span.x).min(170.0 / span.y);
+                        let off = Vec2::new(240.0, 105.0) - (lo + span * 0.5) * s;
+                        let np = pts.len();
+                        for i in 0..np {
+                            let (a, b) = (pts[i], pts[(i + 1) % np]);
+                            let steps = ((b - a).length() * s / 6.0).ceil().max(1.0) as usize;
+                            for j in 0..steps {
+                                let q = a.lerp(b, j as f32 / steps as f32) * s + off;
+                                let start = i == 0 && j == 0;
+                                let d = if start { 12.0 } else { 6.0 };
+                                m.spawn((
+                                    Node { position_type: PositionType::Absolute, left: Val::Px(q.x - d * 0.5), top: Val::Px(210.0 - q.y - d * 0.5), width: Val::Px(d), height: Val::Px(d), border_radius: BorderRadius::all(Val::Px(d)), ..default() },
+                                    BackgroundColor(if start { ACCENT } else { map.dirt.lighter(0.15) }),
+                                ));
+                            }
+                        }
+                    });
+                    c.spawn(ft(&f.display, ev, 30.0, if dm { Color::srgb(1.0, 0.45, 0.35) } else { SP_BLUE }));
+                    c.spawn(ft(&f.display, blurb, 20.0, MUTED));
+                    c.spawn((ft(&f.display, "", 20.0, Color::WHITE), RouteVoters(k)));
+                });
+            }
+        });
+        p.spawn(Node { flex_grow: 1.0, ..default() });
+        p.spawn((ft(&f.display, "", 24.0, Color::WHITE), RouteFooter));
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_tick(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    cards: Query<(&Interaction, &RouteCard), Changed<Interaction>>,
+    mut run: ResMut<Run>,
+    net: Res<Net>,
+    mut vote: ResMut<crate::net::RouteVote>,
+    mut ui: ResMut<RouteUi>,
+    mut next: ResMut<NextState<GameState>>,
+    mut sel: ResMut<MenuSel>,
+) {
+    let n = vote.options.len();
+    if n == 0 {
+        return;
+    }
+    let me = net.local_slot();
+    let mut choose = None;
+    if vote.picked.is_none() {
+        let hit = |a, b| keys.any_just_pressed([a, b]) as i32;
+        let dx = hit(KeyCode::KeyD, KeyCode::ArrowRight) - hit(KeyCode::KeyA, KeyCode::ArrowLeft);
+        if dx != 0 {
+            ui.cursor = (ui.cursor as i32 + dx).rem_euclid(n as i32) as usize;
+        }
+        if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter, KeyCode::Space]) {
+            choose = Some(ui.cursor);
+        }
+        for (i, c) in &cards {
+            match i {
+                Interaction::Pressed => choose = Some(c.0),
+                Interaction::Hovered => ui.cursor = c.0,
+                _ => {}
+            }
+        }
+    }
+    if let Some(k) = choose {
+        ui.cursor = k;
+        vote.cast(me, k as u8);
+        if net.is_client() {
+            vote.send_votes = false;
+            vote.out_vote = Some(k as u8);
+        }
+    }
+    // the host (or the offline game) rolls the road once everybody has voted, or time is up
+    if !net.is_client() && vote.picked.is_none() {
+        vote.clock += time.delta_secs();
+        let everyone = if net.active() { net.players.iter().all(|p| vote.votes.iter().any(|v| v.0 == p.slot)) } else { !vote.votes.is_empty() };
+        if everyone || vote.clock >= VOTE_SECS {
+            let k = vote.roll(&mut rand::thread_rng());
+            println!("[horse] route: picked {} ({:?}) from {:?} votes={:?}", vote.options[k as usize].place(), vote.options[k as usize].mode, vote.options.iter().map(|o| o.place()).collect::<Vec<_>>(), vote.votes);
+        }
+    }
+    if let Some(k) = vote.picked {
+        ui.reveal += time.delta_secs();
+        // solo picks don't need the wheel
+        let spin = if net.active() && n > 1 { SPIN_SECS } else { 0.0 };
+        if ui.reveal >= spin + 1.4 {
+            let o = vote.options[k as usize];
+            run.take_route(o);
+            sel.idx = 0;
+            next.set(GameState::Shop);
+        }
+    }
+}
+
+fn route_refresh(
+    net: Res<Net>,
+    vote: Res<crate::net::RouteVote>,
+    ui: Res<RouteUi>,
+    mut cards: Query<(&RouteCard, &mut BackgroundColor, &mut BorderColor)>,
+    mut texts: Query<(&mut Text, Option<&RouteVoters>, Has<RouteFooter>), Without<RouteTitle>>,
+) {
+    let n = vote.options.len();
+    let name = |slot: u8| -> String {
+        if !net.active() {
+            return "YOU".into();
+        }
+        net.players.iter().find(|p| p.slot == slot).map(|p| p.name.clone()).unwrap_or_else(|| format!("Rider {}", slot + 1))
+    };
+    let votes_for = |k: usize| vote.votes.iter().filter(|v| v.1 as usize == k).count();
+    let total = vote.votes.len();
+    let spin = if net.active() && n > 1 { SPIN_SECS } else { 0.0 };
+    // the wheel: the highlight runs over the roads, slowing down, and stops on the pick
+    let lit = match vote.picked {
+        Some(k) if ui.reveal < spin => {
+            let t = ui.reveal / spin;
+            // hops still to go: fast at first, then slowing to a stop on the pick
+            let left = (14.0 * (1.0 - t).powi(2)).round() as usize;
+            (k as usize + left) % n
+        }
+        Some(k) => k as usize,
+        None => ui.cursor,
+    };
+    let landed = vote.picked.is_some() && ui.reveal >= spin;
+    for (c, mut bg, mut bc) in &mut cards {
+        let on = c.0 == lit;
+        let mine = vote.votes.iter().any(|v| v.0 == net.local_slot() && v.1 as usize == c.0);
+        bg.0 = if on && landed { Color::srgba(1.0, 0.78, 0.22, 0.32) } else if on { CARD_SEL } else { CARD };
+        *bc = BorderColor::all(if on { ACCENT } else if mine { SP_BLUE } else { LINE });
+    }
+    for (mut t, voters, footer) in &mut texts {
+        let s = if let Some(v) = voters {
+            let who: Vec<String> = vote.votes.iter().filter(|x| x.1 as usize == v.0).map(|x| name(x.0)).collect();
+            if who.is_empty() {
+                if n > 1 && net.active() { "No votes yet".to_string() } else { String::new() }
+            } else if net.active() {
+                format!("VOTES: {}  ({}%)", who.join(", "), votes_for(v.0) * 100 / total.max(1))
+            } else {
+                "YOUR PICK".to_string()
+            }
+        } else if footer {
+            match vote.picked {
+                Some(k) if landed => {
+                    let o = vote.options[k as usize];
+                    if n == 1 {
+                        format!("Next stop: {}.", o.place())
+                    } else if net.active() {
+                        format!("THE DICE HAVE SPOKEN: {} ({} of {} votes).", o.place().to_uppercase(), votes_for(k as usize), total)
+                    } else {
+                        format!("Onward to {}.", o.place())
+                    }
+                }
+                Some(_) => "Rolling the dice...".to_string(),
+                None if net.active() => {
+                    let left = (VOTE_SECS - vote.clock).max(0.0).ceil();
+                    let clock = if net.is_host() { format!("Voting closes in {left:.0}s.  ") } else { String::new() };
+                    format!("{clock}A/D or click to vote.  The road is picked at random, weighted by the votes.")
+                }
+                None => "A/D to choose, ENTER to take the road.".to_string(),
+            }
+        } else {
+            continue;
+        };
+        if t.0 != s {
+            t.0 = s;
+        }
+    }
 }

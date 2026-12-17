@@ -990,7 +990,7 @@ fn setup_race(
     let mode = run.mode(net.active());
     let dm = mode == GameMode::Deathmatch;
     let chariot = mode.chariots();
-    let mut map = if dm { arena_map() } else { map_for(if run.solo.is_some() { run.seed as usize } else { run.race_index }) };
+    let mut map = if dm { arena_map() } else { map_for(if run.solo.is_some() { run.seed as usize } else { run.track }) };
     map.chariot = chariot;
     crate::items::set_deathmatch(dm);
     let track = Track::generate(&map);
@@ -4737,6 +4737,10 @@ pub fn finish_run(run: &mut Run, race: &RaceState, mut standings: Vec<Standing>,
         run.strikes += 1;
     }
     run.placings.push(place);
+    if !crate::items::is_deathmatch() && !run.played.contains(&run.track) {
+        let t = run.track;
+        run.played.push(t);
+    }
     run.race_index += 1;
     println!(
         "[horse] race done: map={} place={} time={:.1}s earned=${} farts={} traps={} hits={} falls={} bank=${} sp={} mp={}",

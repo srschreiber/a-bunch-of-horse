@@ -49,6 +49,8 @@ pub enum GameState {
     Lobby,
     Race,
     Results,
+    /// The fork in the road: pick (or vote on) the next race.
+    Route,
     Shop,
 }
 

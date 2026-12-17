@@ -58,13 +58,21 @@ enum ClientMsg {
     Input(NetInput),
     /// T/Y pressed: None = my catchphrase, Some(i) = stock taunt i.
     Shout { taunt: Option<u8> },
+    /// My vote at the fork in the road.
+    Vote(u8),
 }
 
 #[derive(Serialize, Deserialize)]
 enum ServerMsg {
     Welcome { slot: u8 },
     Lobby { players: Vec<LobbyPlayer> },
-    StartRace { race_index: u32, roster: Vec<RosterEntry> },
+    StartRace { race_index: u32, roster: Vec<RosterEntry>, track: u8, mode: GameMode },
+    /// The fork before race `race_index`: the roads to vote on.
+    Route { race_index: u32, options: Vec<RouteOpt> },
+    /// Who voted for which road: (slot, option).
+    Votes(Vec<(u8, u8)>),
+    /// The road the dice picked.
+    RoutePick(u8),
     Snapshot(Snapshot),
     Callout { text: String, color: [f32; 4], secs: f32 },
     Feed(String),
@@ -80,7 +88,61 @@ pub struct Shout {
     pub taunt: Option<u8>,
 }
 
-const VERSION: u32 = 25;
+const VERSION: u32 = 26;
+
+/// The vote at the fork in the road between races. The host (or the offline game) rolls the pick,
+/// weighted by votes; clients mirror it.
+#[derive(Resource, Default)]
+pub struct RouteVote {
+    /// The race these roads lead to (Run::race_index when they were drawn).
+    pub race_index: usize,
+    pub options: Vec<RouteOpt>,
+    /// (slot, option)
+    pub votes: Vec<(u8, u8)>,
+    pub picked: Option<u8>,
+    /// Host: seconds since the roads were posted.
+    pub clock: f32,
+    /// Host: things to broadcast. Client: a vote to send.
+    pub send_opts: bool,
+    pub send_votes: bool,
+    pub send_pick: bool,
+    pub out_vote: Option<u8>,
+}
+
+impl RouteVote {
+    pub fn cast(&mut self, slot: u8, k: u8) {
+        if self.picked.is_some() || k as usize >= self.options.len() {
+            return;
+        }
+        self.votes.retain(|v| v.0 != slot);
+        self.votes.push((slot, k));
+        self.send_votes = true;
+    }
+
+    /// Roll the road: each option's chance is its share of the votes (all equal if nobody voted).
+    pub fn roll(&mut self, rng: &mut impl rand::Rng) -> u8 {
+        let n = self.options.len().max(1);
+        let w: Vec<usize> = (0..n).map(|k| self.votes.iter().filter(|v| v.1 as usize == k).count()).collect();
+        let total: usize = w.iter().sum();
+        let k = if total == 0 {
+            rng.gen_range(0..n)
+        } else {
+            let mut r = rng.gen_range(0..total);
+            let mut pick = 0;
+            for (i, c) in w.iter().enumerate() {
+                if r < *c {
+                    pick = i;
+                    break;
+                }
+                r -= c;
+            }
+            pick
+        } as u8;
+        self.picked = Some(k);
+        self.send_pick = true;
+        k
+    }
+}
 
 #[derive(Resource, Default)]
 pub struct Net {
@@ -231,6 +293,7 @@ pub struct NetPlugin;
 impl Plugin for NetPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Net>()
+            .init_resource::<RouteVote>()
             .add_systems(PreUpdate, (pump_host, pump_client))
             .add_systems(Startup, steam_name)
             .add_systems(Update, (host_try_start, client_race_over, drop_disconnected, handle_escape, status_overlay))
@@ -345,6 +408,7 @@ fn pump_host(
     mut feed: ResMut<Feed>,
     state: Res<State<GameState>>,
     mut next: ResMut<NextState<GameState>>,
+    mut route: ResMut<RouteVote>,
 ) {
     let Some(mut s) = server else {
         feed.out.clear();
@@ -417,6 +481,11 @@ fn pump_host(
                         net.inputs.insert(slot, i);
                     }
                 }
+                ClientMsg::Vote(k) => {
+                    if let Some(slot) = net.client_slots.get(&cid).copied() {
+                        route.cast(slot, k);
+                    }
+                }
                 ClientMsg::Shout { taunt } => {
                     if let Some(slot) = net.client_slots.get(&cid).copied() {
                         let t = time.elapsed_secs();
@@ -458,6 +527,17 @@ fn pump_host(
     for line in feed.out.drain(..) {
         s.server.broadcast_message(DefaultChannel::ReliableOrdered, enc(&ServerMsg::Feed(line)));
     }
+    if std::mem::take(&mut route.send_opts) {
+        s.server.broadcast_message(DefaultChannel::ReliableOrdered, enc(&ServerMsg::Route { race_index: route.race_index as u32, options: route.options.clone() }));
+    }
+    if std::mem::take(&mut route.send_votes) {
+        s.server.broadcast_message(DefaultChannel::ReliableOrdered, enc(&ServerMsg::Votes(route.votes.clone())));
+    }
+    if std::mem::take(&mut route.send_pick) {
+        if let Some(k) = route.picked {
+            s.server.broadcast_message(DefaultChannel::ReliableOrdered, enc(&ServerMsg::RoutePick(k)));
+        }
+    }
     if let Some(st) = net.race_over.take() {
         s.server.broadcast_message(DefaultChannel::ReliableOrdered, enc(&ServerMsg::RaceOver(st)));
         for p in net.players.iter_mut() {
@@ -482,6 +562,7 @@ fn pump_client(
     state: Res<State<GameState>>,
     mut next: ResMut<NextState<GameState>>,
     phrase: Res<crate::catchphrase::Catchphrase>,
+    mut route: ResMut<RouteVote>,
 ) {
     let Some(mut c) = client else { return };
     let c = &mut *c;
@@ -515,8 +596,19 @@ fn pump_client(
                 println!("[horse] net: joined as slot {slot}");
             }
             ServerMsg::Lobby { players } => net.players = players,
-            ServerMsg::StartRace { race_index, roster } => {
+            ServerMsg::Route { race_index, options } => {
+                *route = RouteVote { race_index: race_index as usize, options, ..default() };
+            }
+            ServerMsg::Votes(v) => {
+                if route.picked.is_none() {
+                    route.votes = v;
+                }
+            }
+            ServerMsg::RoutePick(k) => route.picked = Some(k),
+            ServerMsg::StartRace { race_index, roster, track, mode } => {
                 run.race_index = race_index as usize;
+                run.track = track as usize;
+                run.next_mode = mode;
                 next_roster.0 = Some(roster);
                 net.waiting = false;
                 net.my_presses = [0; 7];
@@ -553,6 +645,9 @@ fn pump_client(
     callout.remote.clear();
     for sh in std::mem::take(&mut net.out_shouts) {
         c.client.send_message(DefaultChannel::ReliableOrdered, enc(&ClientMsg::Shout { taunt: sh.taunt }));
+    }
+    if let Some(k) = route.out_vote.take() {
+        c.client.send_message(DefaultChannel::ReliableOrdered, enc(&ClientMsg::Vote(k)));
     }
     if let Some((breed, stats)) = net.send_ready.take() {
         c.client.send_message(DefaultChannel::ReliableOrdered, enc(&ClientMsg::Ready { breed, stats }));
@@ -594,7 +689,7 @@ fn host_try_start(
     }
     let humans: Vec<(String, Breed, HorseStats, u8, RiderLook)> = players.iter().map(|p| (p.name.clone(), p.breed, p.stats, p.slot, p.look)).collect();
     let roster = build_roster(&humans, run.race_index);
-    s.server.broadcast_message(DefaultChannel::ReliableOrdered, enc(&ServerMsg::StartRace { race_index: run.race_index as u32, roster: roster.clone() }));
+    s.server.broadcast_message(DefaultChannel::ReliableOrdered, enc(&ServerMsg::StartRace { race_index: run.race_index as u32, roster: roster.clone(), track: run.track as u8, mode: run.next_mode }));
     next_roster.0 = Some(roster);
     net.host_ready = false;
     net.inputs.clear();
@@ -685,7 +780,7 @@ fn spawn_status_overlay(mut commands: Commands) {
 
 /// Small online-status line on menus (lobby has its own screen; races have the HUD).
 fn status_overlay(net: Res<Net>, state: Res<State<GameState>>, mut q: Query<&mut Text, With<StatusOverlay>>) {
-    let show = net.active() && matches!(state.get(), GameState::Results | GameState::Shop);
+    let show = net.active() && matches!(state.get(), GameState::Results | GameState::Route | GameState::Shop);
     let s = if show {
         let mut s = format!("ONLINE ({} riders)  {}", net.players.len(), net.status);
         if net.waiting {

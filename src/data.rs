@@ -4,6 +4,24 @@ use bevy::prelude::*;
 
 pub const LAPS: i32 = 2;
 pub const RACES_PER_RUN: usize = 6;
+/// A run is three worlds of two races. Cash is only spent at the trading post when you reach a new world.
+pub const RACES_PER_WORLD: usize = 2;
+pub const WORLD_NAMES: [&str; 3] = ["The Flatlands", "The Badlands", "The Big Time"];
+/// Cloud Nine is always the last race.
+pub const FINALE_MAP: usize = 5;
+
+/// One fork in the road: which track, and what kind of event is held there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct RouteOpt {
+    pub map: u8,
+    pub mode: GameMode,
+}
+
+impl RouteOpt {
+    pub fn place(&self) -> String {
+        if self.mode == GameMode::Deathmatch { "The Dust Bowl".to_string() } else { map_for(self.map as usize).name.to_string() }
+    }
+}
 pub const MAX_STRIKES: u32 = 3;
 pub const MAX_GAS: f32 = 100.0;
 
@@ -831,7 +849,7 @@ pub struct MapDef {
 }
 
 /// What kind of event a race is. The run picks one per race; plain races are the most common.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum GameMode {
     Race,
     /// A normal race, but every 12 s whoever is in last place is knocked out.
@@ -1030,6 +1048,11 @@ pub struct Run {
     pub bets: [u32; 2],
     /// Per-run seed for picking each race's mode.
     pub seed: u32,
+    /// The track and event of the next race (picked at the fork after each race).
+    pub track: usize,
+    pub next_mode: GameMode,
+    /// Tracks already raced this run (the forks prefer new ones).
+    pub played: Vec<usize>,
 }
 
 impl Default for Run {
@@ -1051,6 +1074,9 @@ impl Default for Run {
             solo: None,
             bets: [0; 2],
             seed: rand::random(),
+            track: 0,
+            next_mode: GameMode::Race,
+            played: vec![],
         }
     }
 }
@@ -1060,9 +1086,8 @@ impl Run {
         Run { breed, ..default() }
     }
 
-    /// This race's mode. The first race is always a plain race; after that about 60% races, 20%
-    /// eliminators, 20% deathmatches. Online, everyone derives the same mode from the race number.
-    pub fn mode(&self, online: bool) -> GameMode {
+    /// This race's mode: whatever the fork picked (the first race and the finale are plain races).
+    pub fn mode(&self, _online: bool) -> GameMode {
         if let Some(m) = self.solo {
             return m;
         }
@@ -1074,17 +1099,63 @@ impl Run {
             Ok("race") => return GameMode::Race,
             _ => {}
         }
-        // the first race and the final are always proper races
-        if self.race_index == 0 || self.race_index == RACES_PER_RUN - 1 {
-            return GameMode::Race;
+        self.next_mode
+    }
+
+    /// Which world the next race is in (0-based).
+    pub fn world(&self) -> usize {
+        (self.race_index / RACES_PER_WORLD).min(WORLD_NAMES.len() - 1)
+    }
+
+    /// The shop before this race is a trading post (cash can be spent): the first race of every world after the first.
+    pub fn hub_due(&self) -> bool {
+        self.race_index > 0 && self.race_index < RACES_PER_RUN && self.race_index % RACES_PER_WORLD == 0
+    }
+
+    /// The race number (1-based) after which the next trading post opens, if there is one this run.
+    pub fn next_hub_after(&self) -> Option<usize> {
+        let n = (self.race_index / RACES_PER_WORLD + 1) * RACES_PER_WORLD;
+        (n < RACES_PER_RUN).then_some(n)
+    }
+
+    /// The fork before the next race: two roads, each a track and an event. Unraced tracks come
+    /// first; the finale is always Cloud Nine.
+    pub fn route_options(&self, rng: &mut impl rand::Rng) -> Vec<RouteOpt> {
+        use rand::seq::SliceRandom;
+        if self.race_index + 1 >= RACES_PER_RUN {
+            return vec![RouteOpt { map: FINALE_MAP as u8, mode: GameMode::Race }];
         }
-        let seed = if online { 0x9e37_79b9 } else { self.seed };
-        let h = (self.race_index as u32 ^ seed).wrapping_mul(2_654_435_761).rotate_left(13).wrapping_mul(2_246_822_519);
-        match h % 100 {
-            0..=44 => GameMode::Race,
-            45..=62 => GameMode::Eliminator,
-            63..=82 => GameMode::Chariot,
-            _ => GameMode::Deathmatch,
+        let mut fresh: Vec<usize> = (0..FINALE_MAP).filter(|m| !self.played.contains(m)).collect();
+        let mut old: Vec<usize> = (0..FINALE_MAP).filter(|m| self.played.contains(m)).collect();
+        fresh.shuffle(rng);
+        old.shuffle(rng);
+        fresh.extend(old);
+        let mut out: Vec<RouteOpt> = vec![];
+        for m in fresh.into_iter().take(2) {
+            // roughly: 45% races, 20% eliminators, 20% chariot races, 15% deathmatches, but the two roads differ
+            let mut mode = GameMode::Race;
+            for _ in 0..8 {
+                mode = match rng.gen_range(0..100) {
+                    0..=44 => GameMode::Race,
+                    45..=64 => GameMode::Eliminator,
+                    65..=84 => GameMode::Chariot,
+                    _ => GameMode::Deathmatch,
+                };
+                if !out.iter().any(|o| o.mode == mode) {
+                    break;
+                }
+            }
+            out.push(RouteOpt { map: m as u8, mode });
+        }
+        out
+    }
+
+    /// Take a road: it becomes the next race.
+    pub fn take_route(&mut self, o: RouteOpt) {
+        self.track = o.map as usize;
+        self.next_mode = o.mode;
+        if o.mode != GameMode::Deathmatch && !self.played.contains(&self.track) {
+            self.played.push(self.track);
         }
     }
 
